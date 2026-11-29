@@ -524,7 +524,9 @@ readout controls and the em-relative station signs use the `support*` radii.
   date), the description and tags. The master bar sits on the
   picture's top edge, above the frame, so the comparison this page exists for is in
   the first screen; on desktop the player is sized by the window height so the bar
-  and the whole frame fit together. In fullscreen the bar fades with the controls.
+  and the whole frame fit together. Every master stays in view on the page: the bar
+  wraps, two per row on phones, and never hides a master past the screen edge; only
+  fullscreen keeps a single scrolling row. In fullscreen the bar fades with the controls.
   Playback Info labels are Chinese; values keep their source spellings, and a field
   the CMS never recorded shows "—". A failed master states the problem in Chinese,
   keeps the decoder's message as a monospaced detail, and offers 重试.

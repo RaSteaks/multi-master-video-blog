@@ -10437,11 +10437,14 @@ html[data-watching="fullscreen"] .create-menu { opacity: 0; pointer-events: none
 .info-toggle-row { gap: 8px; }
 .player-shell[data-player-fullscreen="true"][data-controls-idle="true"] :is(.player-controls-row, .master-bar) { opacity: 0; pointer-events: none; }
 .player-fullscreen-button { min-width: 88px; min-height: 44px; justify-content: center; }
+/* Fullscreen keeps one scrolling row so the picture keeps its height; buttons take their
+   own width there, so the next one peeks in at the edge instead of hiding behind it. */
 .player-shell[data-player-fullscreen="true"] .master-bar { flex-wrap: nowrap; overflow-x: auto; }
-.player-shell[data-player-fullscreen="true"] .master-button { flex-shrink: 0; }
+.player-shell[data-player-fullscreen="true"] .master-button { flex: 0 0 auto; }
+/* On the page every master stays in view: the bar wraps (two per row at 900px and below)
+   rather than scrolling, so a phone never hides HLG or Dolby Vision past the edge. */
 @media (pointer: coarse) {
-  .player-shell .master-bar { flex-wrap: nowrap; overflow-x: auto; }
-  .player-shell .master-button { min-height: 44px; flex-shrink: 0; }
+  .player-shell .master-button { min-height: 44px; }
   .player-shell :is(.master-add, .info-toggle) { min-height: 44px; }
 }
 @media (pointer: coarse) and (orientation: portrait) {
