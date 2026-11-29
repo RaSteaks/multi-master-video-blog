@@ -520,11 +520,12 @@ readout controls and the em-relative station signs use the `support*` radii.
   formats as neutral monospaced chips (`masterFormatLabels`), never hued, like the
   player's own master dots. Covers are never zoomed on hover: the card lifts and the
   picture holds. A coverless laboratory card names its host until its frame paints.
-- The video page header is compact: title, then a meta line (category, master count,
-  date), the description and tags. The master bar sits on the
-  picture's top edge, above the frame, so the comparison this page exists for is in
-  the first screen; on desktop the player is sized by the window height so the bar
-  and the whole frame fit together. Every master stays in view on the page: the bar
+- The video page leads with the stage: title and a meta line (category, master count,
+  date), then the master bar on the picture's top edge, then the frame. The
+  description and tags follow the player like a wall label and fade with the other
+  chrome while watching. On desktop the player is sized by the window height (less
+  the ~330px above the frame) so the title, the bar and the whole frame fit the first
+  screen together. Every master stays in view on the page: the bar
   wraps, two per row on phones, and never hides a master past the screen edge; only
   fullscreen keeps a single scrolling row. In fullscreen the bar fades with the controls.
   Each master button reads: the author's label, then a monospaced readout of what the

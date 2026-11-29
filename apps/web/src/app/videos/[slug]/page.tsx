@@ -53,12 +53,6 @@ export default async function VideoPage({ params }: VideoPageProps) {
             {date ? <> · <time dateTime={date}>{date}</time></> : null}
           </p>
         </div>
-        {video.description ? (
-          <p className="summary">{video.description}</p>
-        ) : null}
-        {video.tags?.length ? (
-          <p className="video-title-tags">标签：{video.tags.join("、")}</p>
-        ) : null}
       </header>
 
       {/* Bind follow-up uploads to this project's stable ID instead of re-entering its metadata. */}
@@ -71,6 +65,16 @@ export default async function VideoPage({ params }: VideoPageProps) {
           label: video.masters?.some(master => master.type === "sdr") ? "添加母版" : "补充 SDR 母版",
         }}
       />
+
+      {/* The stage leads; the description reads under the picture like a wall label. */}
+      {video.description || video.tags?.length ? (
+        <section className="video-notes" aria-label="作品说明">
+          {video.description ? <p className="summary">{video.description}</p> : null}
+          {video.tags?.length ? (
+            <p className="video-title-tags">标签：{video.tags.join("、")}</p>
+          ) : null}
+        </section>
+      ) : null}
     </main>
   );
 }

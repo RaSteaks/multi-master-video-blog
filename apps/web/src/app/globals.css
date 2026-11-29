@@ -1179,7 +1179,7 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
 }
 
 /* ---- Video title: compact, so the master bar and the picture lead the first screen.
-   Title → meta (category, masters, date) with the formats → description → tags. ---- */
+   Title → meta (category, masters, date); the description and tags follow the player. ---- */
 .video-title {
   max-width: 880px;
 }
@@ -1203,9 +1203,13 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
   margin: 0;
 }
 
-.video-title .summary {
+.video-notes {
+  max-width: 880px;
+}
+
+.video-notes .summary {
   max-width: 62ch;
-  margin-top: 14px;
+  margin: 0;
 }
 
 .video-title-tags {
@@ -4226,11 +4230,12 @@ body:has(main[data-route-status]) .create-menu {
   gap: 10px;
 }
 
-/* Short desktop windows: size the picture by the window's height so the master bar
-   above it and the whole frame fit on one screen together. Fullscreen is untouched. */
+/* Short desktop windows: size the picture by the window's height so everything above
+   it (site header, back link, one-line title, meta, master bar: about 330px) and the
+   whole frame fit on the first screen together. Fullscreen is untouched. */
 @media (min-width: 901px) {
   .video-detail .player-shell:not([data-player-fullscreen="true"]) {
-    width: min(1120px, 100%, calc((100dvh - 160px) * 16 / 9));
+    width: min(1120px, 100%, calc((100dvh - 330px) * 16 / 9));
     margin: 0;
   }
 }
@@ -10420,14 +10425,16 @@ object {
 .orbit-lab-entry strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Watching changes only chrome opacity: its layout footprint stays reserved. */
-.site-header, .video-detail > .back-link, .video-detail > .video-title,
+.site-header, .video-detail > .back-link, .video-detail > .video-title, .video-detail > .video-notes,
 .player-controls-row { transition: opacity var(--motion-panel-duration); }
 html[data-watching="idle"] .site-header:not(:focus-within),
 html[data-watching="idle"] .video-detail > .back-link:not(:focus-within),
 html[data-watching="idle"] .video-detail > .video-title:not(:focus-within),
+html[data-watching="idle"] .video-detail > .video-notes:not(:focus-within),
 html[data-watching="fullscreen"] .site-header,
 html[data-watching="fullscreen"] .video-detail > .back-link,
 html[data-watching="fullscreen"] .video-detail > .video-title,
+html[data-watching="fullscreen"] .video-detail > .video-notes,
 html[data-watching="fullscreen"] .create-menu { opacity: 0; pointer-events: none; }
 .player-shell:fullscreen, .player-shell.player-immersive {
   position: fixed; inset: 0; z-index: 100; width: 100%; height: 100dvh; max-width: none;
@@ -10460,7 +10467,7 @@ html[data-watching="fullscreen"] .create-menu { opacity: 0; pointer-events: none
 }
 @media (prefers-reduced-motion: reduce) {
   .page-tools-swatches rect { transition: none; }
-  .site-header, .video-detail > .back-link, .video-detail > .video-title, .player-controls-row { transition-duration: var(--motion-reduced-duration, 100ms); }
+  .site-header, .video-detail > .back-link, .video-detail > .video-title, .video-detail > .video-notes, .player-controls-row { transition-duration: var(--motion-reduced-duration, 100ms); }
 }
 @media print { .author-menu, .author-drop-layer { display: none; } }
 
