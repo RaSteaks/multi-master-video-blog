@@ -25,12 +25,34 @@ colors:
   supportFocus: "#86B8DC"
   supportLinePlayback: "#D9A35E"
   supportLineColor: "#74C290"
+  white: "#FFFFFF"
+  textReading: "#B6C4D2"
+  scrim: "#050607"
+  masterDotSdr: "#7A8A96"
+  masterDotHdr10: "#5C6E7C"
+  masterDotHlg: "#596878"
+  masterDotDolby: "#4A5A68"
+  masterDotCustom: "#3E4E5A"
+  toolToneMid: "#A9B3BD"
+  toolToneLow: "#737D88"
+  darkroomAmberBase: "#D7A052"
+  darkroomAmber: "#E4B675"
+  darkroomGold: "#F0B86D"
+  darkroomRose: "#EFA49A"
+  darkroomCopper: "#C98945"
+  darkroomCyan: "#48B8D7"
+  darkroomCyanLight: "#82DEF0"
+  darkroomIce: "#E9F8FF"
+  darkroomGreen: "#83D5A8"
+  splatInk: "#CAD8E2"
+  splatBlack: "#050708"
 typography:
   sans:
     fontFamily: 'Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif'
   mono:
     fontFamily: '"JetBrains Mono", "IBM Plex Mono", ui-monospace, Consolas, monospace'
 rounded:
+  xs: 2px
   sm: 4px
   md: 6px
   lg: 10px
@@ -38,6 +60,7 @@ rounded:
   glass: 20px
   card: 24px
   pill: 999px
+  profile: 32px
   swatch: 8px
   preview: 4px
   supportPlate: 10px
@@ -77,6 +100,16 @@ one raised zone fill, and a single focus blue reserved for "you are here". Colou
 otherwise allowed in only two roles: line identity (amber playback line, green
 colour line, as on a transit map, always paired with line form) and colour that is
 itself the data in the station figures, shown as labelled sRGB approximations.
+
+Repeated colours go through the `:root` tokens in `globals.css`, never literals:
+every white overlay is `rgb(var(--white-rgb) / α)` (hairlines, glass highlights,
+hover fills), scrims use `--scrim-rgb`, long-form text on glass `--text-reading`, and
+the master dots and page-tool tones have their own named greys. The album
+contact-sheet and darkroom interface keeps its safelight palette (`--darkroom-*`:
+amber, gold, rose, copper, cyan, ice, green) and the 3DGS viewer its ink and black
+(`--splat-*`); these stay inside those features. A colour used once may stay literal
+in its rule. Radii use the scale: `--radius-xs` 2px for hairline marks through
+`--radius-profile` 32px for the home profile card.
 
 ## Typography
 

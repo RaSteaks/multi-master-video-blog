@@ -101,6 +101,35 @@
     "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
   --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, "SF Mono", Menlo,
     Consolas, "Liberation Mono", monospace;
+
+  /* Literal channels behind repeated colours (see DESIGN.md Colors): white overlays,
+     the album darkroom palette, scrims and the 3DGS viewer ink. */
+  --white-rgb: 255 255 255;
+  --darkroom-amber-rgb: 215 160 82;
+  --darkroom-gold-rgb: 240 184 109;
+  --darkroom-cyan-rgb: 72 184 215;
+  --darkroom-green-rgb: 131 213 168;
+  --scrim-rgb: 5 6 7;
+  --splat-ink-rgb: 202 216 226;
+  --darkroom-amber: #E4B675;
+  --darkroom-rose: #EFA49A;
+  --darkroom-ice: #E9F8FF;
+  --darkroom-cyan-light: #82DEF0;
+  --darkroom-copper: #C98945;
+  --splat-black: #050708;
+  --text-reading: #B6C4D2;
+  --master-dot-sdr: #7A8A96;
+  --master-dot-hdr10: #5C6E7C;
+  --master-dot-hlg: #596878;
+  --master-dot-dolby: #4A5A68;
+  --master-dot-custom: #3E4E5A;
+  --tool-tone-mid: #A9B3BD;
+  --tool-tone-low: #737D88;
+  --radius-xs: 2px;
+  --radius-panel: 16px;
+  --radius-glass: 20px;
+  --radius-card: 24px;
+  --radius-profile: 32px;
 }
 
 /* ---- Reset & Base ---- */
@@ -198,7 +227,7 @@ a {
 :focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 3px;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
 }
 
 :focus:not(:focus-visible) {
@@ -292,7 +321,7 @@ a {
 
 ::-webkit-scrollbar-thumb {
   background: var(--line-light);
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -343,7 +372,7 @@ body:has(.orbital-home) .orbital-home {
   align-items: center;
   justify-content: space-between;
   gap: 24px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  border-bottom: 1px solid rgb(var(--white-rgb) / 0.07);
   background: rgba(10, 11, 13, 0.68);
   padding: 13px max(20px, calc((100vw - 1120px) / 2));
   /* Experiment B (docs/performance-optimization-plan.md §6.1): 24px/150%
@@ -351,7 +380,7 @@ body:has(.orbital-home) .orbital-home {
      48px/200%. Re-run visual regression before changing further. */
   -webkit-backdrop-filter: blur(24px) saturate(150%) brightness(1.06);
   backdrop-filter: blur(24px) saturate(150%) brightness(1.06);
-  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.05);
+  box-shadow: inset 0 -1px 0 rgb(var(--white-rgb) / 0.05);
   transition: border-color var(--transition-base);
 }
 
@@ -472,7 +501,7 @@ body::after {
   inset: 0 0 auto;
   z-index: 200;
   height: 2px;
-  background: linear-gradient(90deg, #000000, #ffffff);
+  background: linear-gradient(90deg, #000000, rgb(var(--white-rgb)));
   content: "";
   opacity: 0;
   pointer-events: none;
@@ -494,7 +523,7 @@ body::after {
 
   body::after {
     dynamic-range-limit: no-limit;
-    background: var(--hlg-ramp) 0 0 / 100% 100% no-repeat, linear-gradient(90deg, #000000, #ffffff);
+    background: var(--hlg-ramp) 0 0 / 100% 100% no-repeat, linear-gradient(90deg, #000000, rgb(var(--white-rgb)));
   }
 }
 
@@ -808,7 +837,7 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
   min-height: 34px;
   align-items: center;
   gap: 7px;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid rgb(var(--white-rgb) / 0.1);
   border-radius: 999px;
   background: rgba(12, 14, 16, 0.5);
   -webkit-backdrop-filter: blur(10px);
@@ -831,7 +860,7 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
 
 @media (hover: hover) and (pointer: fine) {
   .back-link:hover {
-    border-color: rgba(255, 255, 255, 0.24);
+    border-color: rgb(var(--white-rgb) / 0.24);
     background: rgba(12, 14, 16, 0.72);
     color: var(--text);
   }
@@ -1048,7 +1077,7 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
   width: 100%;
   min-height: 40px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--radius);
   background: transparent;
   padding: 0 12px;
   color: var(--text);
@@ -1453,10 +1482,10 @@ h3 {
   height: 32px;
   padding: 0;
   place-items: center;
-  border: 1px solid rgba(255, 255, 255, 0.18);
+  border: 1px solid rgb(var(--white-rgb) / 0.18);
   border-radius: 6px;
-  background: rgba(5, 6, 7, 0.68);
-  color: rgba(255, 255, 255, 0.72);
+  background: rgb(var(--scrim-rgb) / 0.68);
+  color: rgb(var(--white-rgb) / 0.72);
   cursor: grab;
   touch-action: none;
   -webkit-backdrop-filter: blur(8px);
@@ -1471,8 +1500,8 @@ h3 {
 }
 
 .sort-handle:hover {
-  border-color: rgba(255, 255, 255, 0.38);
-  color: #ffffff;
+  border-color: rgb(var(--white-rgb) / 0.38);
+  color: rgb(var(--white-rgb));
 }
 
 .sort-handle:focus-visible {
@@ -1518,13 +1547,13 @@ h3 {
 
 .content-grid > li[data-dragging] .sort-handle,
 .album-photo-grid > li[data-dragging] .sort-handle {
-  color: #ffffff;
+  color: rgb(var(--white-rgb));
   cursor: grabbing;
 }
 
 .sortable-error {
   margin: 0 0 16px;
-  color: #efa49a;
+  color: var(--darkroom-rose);
 }
 
 .content-card {
@@ -1731,7 +1760,7 @@ h3 {
 
 @media (hover: hover) and (pointer: fine) {
   .content-card--film:hover {
-    border-color: rgba(215, 160, 82, 0.4);
+    border-color: rgb(var(--darkroom-amber-rgb) / 0.4);
   }
 }
 
@@ -1766,7 +1795,7 @@ h3 {
   top: 22%;
   bottom: 22%;
   width: 2px;
-  border-radius: 0 2px 2px 0;
+  border-radius: 0 var(--radius-xs) var(--radius-xs) 0;
   background: var(--accent-base);
   opacity: 0;
   transform: scaleY(0.4);
@@ -1968,7 +1997,7 @@ body:has(main[data-route-status]) .create-menu {
   background: linear-gradient(
     90deg,
     transparent,
-    rgba(255, 255, 255, 0.07),
+    rgb(var(--white-rgb) / 0.07),
     transparent
   );
   animation: skeleton-shimmer 1.8s ease-in-out infinite;
@@ -2085,14 +2114,14 @@ body:has(main[data-route-status]) .create-menu {
    ========================================================================== */
 
 .content-glass {
-  border: 1px solid rgba(255, 255, 255, 0.10);
+  border: 1px solid rgb(var(--white-rgb) / 0.1);
   border-radius: 20px;
   background: rgba(16, 19, 23, 0.52);
   -webkit-backdrop-filter: blur(28px) saturate(160%);
   backdrop-filter: blur(28px) saturate(160%);
   padding: clamp(24px, 5vw, 48px);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    inset 0 1px 0 rgb(var(--white-rgb) / 0.08),
     0 24px 70px -28px rgba(0, 0, 0, 0.65);
 }
 
@@ -2102,7 +2131,7 @@ body:has(main[data-route-status]) .create-menu {
 
 /* Brighten long-form text inside glass for high contrast over photos */
 .content-glass .markdown-body {
-  color: #B6C4D2;
+  color: var(--text-reading);
 }
 
 /* Compact variant: header chip on list pages */
@@ -2116,7 +2145,7 @@ body:has(main[data-route-status]) .create-menu {
 
 /* ---- Glass content cards (list pages over photo / liquid backdrops) ---- */
 .glass-cards .content-card {
-  border-color: rgba(255, 255, 255, 0.10);
+  border-color: rgb(var(--white-rgb) / 0.1);
   background: rgba(16, 19, 23, 0.55);
   -webkit-backdrop-filter: blur(22px) saturate(160%);
   backdrop-filter: blur(22px) saturate(160%);
@@ -2124,7 +2153,7 @@ body:has(main[data-route-status]) .create-menu {
 
 @media (hover: hover) and (pointer: fine) {
   .glass-cards .content-card:hover {
-    border-color: rgba(255, 255, 255, 0.18);
+    border-color: rgb(var(--white-rgb) / 0.18);
     background: rgba(20, 24, 29, 0.66);
   }
 }
@@ -2198,21 +2227,21 @@ body:has(main[data-route-status]) .create-menu {
 .bg-control-floating .bg-control-toggle {
   width: 44px;
   height: 44px;
-  border: 1px solid rgba(255, 255, 255, 0.13);
-  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgb(var(--white-rgb) / 0.13);
+  background: rgb(var(--white-rgb) / 0.07);
   -webkit-backdrop-filter: blur(24px) saturate(170%);
   backdrop-filter: blur(24px) saturate(170%);
   color: var(--text-secondary);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.12),
+    inset 0 1px 0 rgb(var(--white-rgb) / 0.12),
     0 6px 20px rgba(0, 0, 0, 0.35);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .bg-control-floating .bg-control-toggle:hover {
     color: var(--text);
-    border-color: rgba(255, 255, 255, 0.22);
-    background: rgba(255, 255, 255, 0.11);
+    border-color: rgb(var(--white-rgb) / 0.22);
+    background: rgb(var(--white-rgb) / 0.11);
   }
 }
 
@@ -2254,7 +2283,7 @@ body:has(main[data-route-status]) .create-menu {
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid rgb(var(--white-rgb) / 0.12);
   border-radius: 16px;
   /* Near-solid: the header's backdrop-filter bounds this panel's backdrop
      root, so its own glass blur can't sample the page behind it */
@@ -2262,7 +2291,7 @@ body:has(main[data-route-status]) .create-menu {
     linear-gradient(180deg, rgba(27, 31, 36, 0.985), rgba(17, 20, 24, 0.985));
   padding: 12px;
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.11),
+    inset 0 1px 0 rgb(var(--white-rgb) / 0.11),
     0 20px 56px rgba(0, 0, 0, 0.52);
   visibility: hidden;
   opacity: 0;
@@ -2284,7 +2313,7 @@ body:has(main[data-route-status]) .create-menu {
 .bg-control-panel::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.18);
+  background: rgb(var(--white-rgb) / 0.18);
   background-clip: padding-box;
 }
 
@@ -2349,7 +2378,7 @@ body:has(main[data-route-status]) .create-menu {
   left: 10px;
   width: 42px;
   height: 2px;
-  border-radius: 0 0 3px 3px;
+  border-radius: 0 0 var(--radius-sm) var(--radius-sm);
   background: var(--accent-readable);
   box-shadow: 0 0 14px rgb(var(--accent-rgb) / 0.34);
 }
@@ -2368,7 +2397,7 @@ body:has(main[data-route-status]) .create-menu {
   height: 36px;
   place-items: center;
   border: 0;
-  border-radius: 9px;
+  border-radius: var(--radius-lg);
   background: transparent;
   color: var(--muted);
   cursor: pointer;
@@ -2448,7 +2477,7 @@ body:has(main[data-route-status]) .create-menu {
   position: relative;
   min-height: 36px;
   border: 0;
-  border-radius: 7px;
+  border-radius: var(--radius);
   background: transparent;
   color: var(--muted);
   cursor: pointer;
@@ -2496,8 +2525,8 @@ body:has(main[data-route-status]) .create-menu {
   grid-template-columns: 1fr 1fr;
   gap: 2px;
   border: 1px solid var(--line);
-  border-radius: 9px;
-  background: rgba(255, 255, 255, 0.025);
+  border-radius: var(--radius-lg);
+  background: rgb(var(--white-rgb) / 0.025);
   padding: 3px;
 }
 
@@ -2738,10 +2767,10 @@ body:has(main[data-route-status]) .create-menu {
   gap: 9px;
   min-height: 50px;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: var(--radius-lg);
   background:
     linear-gradient(90deg, rgb(var(--accent-rgb) / 0.065), transparent 52%),
-    rgba(255, 255, 255, 0.022);
+    rgb(var(--white-rgb) / 0.022);
   padding: 7px 9px;
 }
 
@@ -2752,7 +2781,7 @@ body:has(main[data-route-status]) .create-menu {
 .theme-preview-swatch {
   width: 30px;
   height: 30px;
-  border: 1px solid rgba(255, 255, 255, 0.32);
+  border: 1px solid rgb(var(--white-rgb) / 0.32);
   border-radius: 50%;
   box-shadow: 0 3px 12px rgba(0, 0, 0, 0.28);
 }
@@ -2799,8 +2828,8 @@ body:has(main[data-route-status]) .create-menu {
   grid-template-columns: 1fr 1fr;
   gap: 2px;
   border: 1px solid var(--line);
-  border-radius: 9px;
-  background: rgba(255, 255, 255, 0.02);
+  border-radius: var(--radius-lg);
+  background: rgb(var(--white-rgb) / 0.02);
   padding: 3px;
 }
 
@@ -2937,7 +2966,7 @@ body:has(main[data-route-status]) .create-menu {
   min-height: 38px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.02);
+  background: rgb(var(--white-rgb) / 0.02);
   padding-left: 9px;
 }
 
@@ -2955,7 +2984,7 @@ body:has(main[data-route-status]) .create-menu {
 .color-checker-readout-swatch {
   width: 14px;
   height: 14px;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   box-shadow: 0 0 0 1px var(--line-light);
 }
 
@@ -2980,7 +3009,7 @@ body:has(main[data-route-status]) .create-menu {
   min-height: 36px;
   border: 0;
   border-left: 1px solid var(--line);
-  border-radius: 0 7px 7px 0;
+  border-radius: 0 var(--radius) var(--radius) 0;
   background: transparent;
   padding: 0 9px;
   color: var(--text-secondary);
@@ -3040,7 +3069,7 @@ body:has(main[data-route-status]) .create-menu {
 .liquid-slot-actions button { flex: 1; }
 .liquid-editor-toggle {
   min-height: 36px; padding: 8px 10px;
-  border: 1px solid var(--line-light); border-radius: 7px;
+  border: 1px solid var(--line-light); border-radius: var(--radius);
   background: var(--surface); color: var(--text); cursor: pointer; font: inherit; font-size: 0.75rem;
 }
 .liquid-save-feedback { display: flex; align-items: center; gap: 6px; min-height: 32px; color: var(--text-secondary); font-size: 0.75rem; line-height: 1.5; }
@@ -3062,8 +3091,8 @@ body:has(main[data-route-status]) .create-menu {
   min-width: 0;
   overflow: hidden;
   border: 1px solid var(--line);
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.025);
+  border-radius: var(--radius);
+  background: rgb(var(--white-rgb) / 0.025);
 }
 
 .color-encoding-window {
@@ -3122,7 +3151,7 @@ body:has(main[data-route-status]) .create-menu {
   border-radius: 8px;
   background:
     linear-gradient(to top, #000, transparent),
-    linear-gradient(to right, #fff, hsl(var(--picker-hue) 100% 50%));
+    linear-gradient(to right, rgb(var(--white-rgb)), hsl(var(--picker-hue) 100% 50%));
   cursor: crosshair;
   touch-action: none;
 }
@@ -3131,7 +3160,7 @@ body:has(main[data-route-status]) .create-menu {
   position: absolute;
   width: 16px;
   height: 16px;
-  border: 2px solid #fff;
+  border: 2px solid rgb(var(--white-rgb));
   border-radius: 50%;
   box-shadow:
     0 0 0 1px #000,
@@ -3164,15 +3193,15 @@ body:has(main[data-route-status]) .create-menu {
   height: 6px;
   border-radius: 999px;
   background: var(--hue-spectrum);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 0 0 1px rgb(var(--white-rgb) / 0.16);
 }
 
 .bg-control input.hue-slider[type="range"]::-webkit-slider-thumb {
   width: 6px;
   height: 18px;
   margin-top: -6px;
-  border: 1px solid #fff;
-  border-radius: 2px;
+  border: 1px solid rgb(var(--white-rgb));
+  border-radius: var(--radius-xs);
   background: hsl(var(--picker-hue) 100% 50%);
   box-shadow:
     0 0 0 1px #0C0E10,
@@ -3183,14 +3212,14 @@ body:has(main[data-route-status]) .create-menu {
   height: 6px;
   border-radius: 999px;
   background: var(--hue-spectrum);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+  box-shadow: inset 0 0 0 1px rgb(var(--white-rgb) / 0.16);
 }
 
 .bg-control input.hue-slider[type="range"]::-moz-range-thumb {
   width: 4px;
   height: 16px;
-  border: 1px solid #fff;
-  border-radius: 2px;
+  border: 1px solid rgb(var(--white-rgb));
+  border-radius: var(--radius-xs);
   background: hsl(var(--picker-hue) 100% 50%);
   box-shadow:
     0 0 0 1px #0C0E10,
@@ -3224,7 +3253,7 @@ body:has(main[data-route-status]) .create-menu {
   min-height: 40px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: rgba(255, 255, 255, 0.03);
+  background: rgb(var(--white-rgb) / 0.03);
   padding: 0 7px;
   color: var(--text);
   font-family: var(--font-mono);
@@ -3252,14 +3281,14 @@ body:has(main[data-route-status]) .create-menu {
 .background-section .bg-control-note {
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.02);
+  background: rgb(var(--white-rgb) / 0.02);
   padding: 8px 10px;
 }
 
 .background-section .bg-control-slider {
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: rgba(255, 255, 255, 0.02);
+  background: rgb(var(--white-rgb) / 0.02);
   padding: 9px 10px 11px;
 }
 
@@ -3305,14 +3334,14 @@ body:has(main[data-route-status]) .create-menu {
   top: 88px;
   max-height: calc(100dvh - 120px);
   overflow: auto;
-  border: 1px solid rgba(255, 255, 255, 0.10);
+  border: 1px solid rgb(var(--white-rgb) / 0.1);
   border-radius: 16px;
   background: rgba(14, 17, 21, 0.58);
   -webkit-backdrop-filter: blur(24px) saturate(160%);
   backdrop-filter: blur(24px) saturate(160%);
   padding: 16px 14px;
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.07),
+    inset 0 1px 0 rgb(var(--white-rgb) / 0.07),
     0 16px 44px -20px rgba(0, 0, 0, 0.6);
 }
 
@@ -3356,7 +3385,7 @@ body:has(main[data-route-status]) .create-menu {
 
 @media (hover: hover) and (pointer: fine) {
   .article-toc a:hover {
-    background: rgba(255, 255, 255, 0.08);
+    background: rgb(var(--white-rgb) / 0.08);
     color: var(--text);
   }
 }
@@ -3676,7 +3705,7 @@ body:has(main[data-route-status]) .create-menu {
   isolation: isolate;
   border: 1px solid var(--line-light);
   border-radius: var(--radius-lg);
-  background: var(--splat-background, #050708);
+  background: var(--splat-background, var(--splat-black));
   box-shadow:
     0 0 0 1px rgba(0, 0, 0, 0.45),
     0 30px 70px -42px rgba(0, 0, 0, 0.95);
@@ -3686,7 +3715,7 @@ body:has(main[data-route-status]) .create-menu {
   position: absolute;
   inset: 0;
   z-index: 3;
-  border: 1px solid rgba(255, 255, 255, 0.035);
+  border: 1px solid rgb(var(--white-rgb) / 0.035);
   border-radius: inherit;
   content: "";
   pointer-events: none;
@@ -3719,7 +3748,7 @@ body:has(main[data-route-status]) .create-menu {
   overflow: hidden;
   border: 0;
   border-radius: inherit;
-  background: var(--splat-background, #050708);
+  background: var(--splat-background, var(--splat-black));
   color: var(--text);
   cursor: pointer;
   font: inherit;
@@ -3774,7 +3803,7 @@ body:has(main[data-route-status]) .create-menu {
   display: flex;
   align-items: center;
   gap: 14px;
-  border: 1px solid rgba(200, 216, 226, 0.18);
+  border: 1px solid rgb(var(--splat-ink-rgb) / 0.18);
   border-radius: 999px;
   background: rgba(12, 15, 17, 0.72);
   padding: 10px 18px 10px 10px;
@@ -3788,7 +3817,7 @@ body:has(main[data-route-status]) .create-menu {
 
 @media (hover: hover) and (pointer: fine) {
   .gaussian-splat-launch:hover .gaussian-splat-launch-copy {
-    border-color: rgba(200, 216, 226, 0.32);
+    border-color: rgb(var(--splat-ink-rgb) / 0.32);
     background: rgba(18, 22, 25, 0.86);
     transform: translateY(-2px);
   }
@@ -3854,7 +3883,7 @@ body:has(main[data-route-status]) .create-menu {
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
-  border: 1px solid rgba(202, 216, 226, 0.15);
+  border: 1px solid rgb(var(--splat-ink-rgb) / 0.15);
   border-radius: 999px;
   background: rgba(8, 10, 12, 0.66);
   padding: 5px 9px;
@@ -3905,7 +3934,7 @@ body:has(main[data-route-status]) .create-menu {
   gap: 7px;
   min-height: 34px;
   flex: 0 0 auto;
-  border: 1px solid rgba(202, 216, 226, 0.15);
+  border: 1px solid rgb(var(--splat-ink-rgb) / 0.15);
   border-radius: 999px;
   background: rgba(8, 10, 12, 0.7);
   padding: 0 11px;
@@ -3923,7 +3952,7 @@ body:has(main[data-route-status]) .create-menu {
 
 @media (hover: hover) and (pointer: fine) {
   .gaussian-splat-toolbar button:hover {
-    border-color: rgba(202, 216, 226, 0.32);
+    border-color: rgb(var(--splat-ink-rgb) / 0.32);
     background: rgba(20, 24, 27, 0.88);
     color: var(--text);
   }
@@ -3947,7 +3976,7 @@ body:has(main[data-route-status]) .create-menu {
   display: flex;
   align-items: center;
   justify-content: center;
-  background: color-mix(in srgb, var(--splat-background, #050708) 92%, transparent);
+  background: color-mix(in srgb, var(--splat-background, var(--splat-black)) 92%, transparent);
   backdrop-filter: blur(5px);
 }
 
@@ -4428,11 +4457,11 @@ body:has(main[data-route-status]) .create-menu {
   opacity: 0.75;
 }
 
-.master-dot-sdr          { background: #7A8A96; }   /* lighter — standard range */
-.master-dot-hdr10        { background: #5C6E7C; }   /* mid — extended range */
-.master-dot-hlg          { background: #596878; }   /* mid — hybrid log-gamma */
-.master-dot-dolby_vision { background: #4A5A68; }   /* darker — full profile */
-.master-dot-custom       { background: #3E4E5A; }   /* darkest — custom */
+.master-dot-sdr          { background: var(--master-dot-sdr); }   /* lighter — standard range */
+.master-dot-hdr10        { background: var(--master-dot-hdr10); }   /* mid — extended range */
+.master-dot-hlg          { background: var(--master-dot-hlg); }   /* mid — hybrid log-gamma */
+.master-dot-dolby_vision { background: var(--master-dot-dolby); }   /* darker — full profile */
+.master-dot-custom       { background: var(--master-dot-custom); }   /* darkest — custom */
 
 /* ---- Info toggle ---- */
 .info-toggle,
@@ -4512,7 +4541,7 @@ body:has(main[data-route-status]) .create-menu {
   background: color-mix(in srgb, var(--surface) 96%, black);
   padding: 22px;
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.025),
+    inset 0 1px 0 rgb(var(--white-rgb) / 0.025),
     0 18px 42px -30px rgba(0, 0, 0, 0.75);
 }
 
@@ -5612,7 +5641,7 @@ body:has(main[data-route-status]) .create-menu {
   justify-items: center;
   align-content: center;
   /* Hub-specific overrides (beyond .floating-widget base) */
-  border-radius: 32px;
+  border-radius: var(--radius-profile);
   padding: 34px 30px;
   text-align: center;
 }
@@ -5628,7 +5657,7 @@ body:has(main[data-route-status]) .create-menu {
   border: 1px solid rgb(var(--accent-rgb) / 0.45);
   border-radius: 50%;
   background:
-    radial-gradient(circle at 35% 25%, rgba(255, 255, 255, 0.16), transparent 35%),
+    radial-gradient(circle at 35% 25%, rgb(var(--white-rgb) / 0.16), transparent 35%),
     linear-gradient(135deg, rgb(var(--accent-rgb) / 0.35), rgba(72, 144, 194, 0.18)),
     var(--surface-raised);
   color: var(--text);
@@ -5712,13 +5741,13 @@ body:has(main[data-route-status]) .create-menu {
   --motion-x: var(--dx, 0px);
   --motion-y: var(--dy, 0px);
   --motion-scale: 1;
-  background: rgba(255, 255, 255, 0.072);
+  background: rgb(var(--white-rgb) / 0.072);
   -webkit-backdrop-filter: blur(40px) saturate(180%) brightness(1.07);
   backdrop-filter: blur(40px) saturate(180%) brightness(1.07);
-  border: 1px solid rgba(255, 255, 255, 0.13);
+  border: 1px solid rgb(var(--white-rgb) / 0.13);
   border-radius: 24px;
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.13),
+    inset 0 1px 0 rgb(var(--white-rgb) / 0.13),
     0 4px 20px rgba(0, 0, 0, 0.24),
     0 1px 3px rgba(0, 0, 0, 0.16);
   transform:
@@ -5746,11 +5775,11 @@ body:has(main[data-route-status]) .create-menu {
     )
     scale(var(--motion-scale));
     box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.20),
+    inset 0 1px 0 rgb(var(--white-rgb) / 0.2),
     0 16px 44px rgba(0, 0, 0, 0.34),
     0 4px 10px rgba(0, 0, 0, 0.20);
-    border-color: rgba(255, 255, 255, 0.22);
-    background: rgba(255, 255, 255, 0.096);
+    border-color: rgb(var(--white-rgb) / 0.22);
+    background: rgb(var(--white-rgb) / 0.096);
   }
 }
 
@@ -5759,7 +5788,7 @@ body:has(main[data-route-status]) .create-menu {
   -webkit-backdrop-filter: blur(80px) saturate(220%) brightness(1.06);
   backdrop-filter: blur(80px) saturate(220%) brightness(1.06);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.18),
+    inset 0 1px 0 rgb(var(--white-rgb) / 0.18),
     0 20px 60px rgba(0, 0, 0, 0.38),
     0 4px 14px rgba(0, 0, 0, 0.22);
 }
@@ -5827,9 +5856,9 @@ body:has(main[data-route-status]) .create-menu {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.07);
+  border: 1px solid rgb(var(--white-rgb) / 0.07);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.04);
+  background: rgb(var(--white-rgb) / 0.04);
   min-height: 36px;
   padding: 7px 12px;
   cursor: pointer;
@@ -5840,8 +5869,8 @@ body:has(main[data-route-status]) .create-menu {
 
 @media (hover: hover) and (pointer: fine) {
   .collection-links a:hover {
-    border-color: rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.08);
+    border-color: rgb(var(--white-rgb) / 0.14);
+    background: rgb(var(--white-rgb) / 0.08);
   }
 }
 
@@ -6563,14 +6592,14 @@ body:has(main[data-route-status]) .create-menu {
 
   .article-content-grid > .content-glass > * {
     order: 1;
-    border: 1px solid rgba(255, 255, 255, 0.10);
+    border: 1px solid rgb(var(--white-rgb) / 0.1);
     border-radius: 20px;
     background: rgba(16, 19, 23, 0.52);
     -webkit-backdrop-filter: blur(28px) saturate(160%);
     backdrop-filter: blur(28px) saturate(160%);
     padding: clamp(24px, 5vw, 48px);
     box-shadow:
-      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      inset 0 1px 0 rgb(var(--white-rgb) / 0.08),
       0 24px 70px -28px rgba(0, 0, 0, 0.65);
   }
 
@@ -6825,8 +6854,8 @@ body:has(main[data-route-status]) .create-menu {
 
 .album-index,
 .album-detail {
-  --album-amber: #d7a052;
-  --album-amber-soft: rgba(215, 160, 82, 0.12);
+  --album-amber: rgb(var(--darkroom-amber-rgb));
+  --album-amber-soft: rgb(var(--darkroom-amber-rgb) / 0.12);
   --album-red: #b45746;
   --album-paper: #d5d0c6;
 }
@@ -6887,10 +6916,10 @@ body:has(main[data-route-status]) .create-menu {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid rgb(var(--white-rgb) / 0.12);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  background: rgb(var(--white-rgb) / 0.06);
+  box-shadow: inset 0 1px 0 rgb(var(--white-rgb) / 0.06);
   color: var(--text);
   padding: 9px 17px;
   font-size: 0.84rem;
@@ -6905,7 +6934,7 @@ body:has(main[data-route-status]) .create-menu {
 
 @media (hover: hover) and (pointer: fine) {
   .album-action-button:hover:not(:disabled) {
-    border-color: rgba(215, 160, 82, 0.44);
+    border-color: rgb(var(--darkroom-amber-rgb) / 0.44);
     background: var(--album-amber-soft);
     translate: 0 -1px;
   }
@@ -6915,7 +6944,7 @@ body:has(main[data-route-status]) .create-menu {
   border-color: color-mix(in srgb, var(--album-amber) 55%, transparent);
   background: var(--album-amber);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.25),
+    inset 0 1px 0 rgb(var(--white-rgb) / 0.25),
     0 8px 24px rgba(89, 55, 17, 0.22);
   color: #17110a;
 }
@@ -6938,7 +6967,7 @@ body:has(main[data-route-status]) .create-menu {
   position: relative;
   height: 100%;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  border: 1px solid rgb(var(--white-rgb) / 0.11);
   background: #090a0b;
 }
 
@@ -6951,7 +6980,7 @@ body:has(main[data-route-status]) .create-menu {
     repeating-linear-gradient(
       135deg,
       transparent 0 16px,
-      rgba(255, 255, 255, 0.018) 16px 17px
+      rgb(var(--white-rgb) / 0.018) 16px 17px
     ),
     #111315;
   color: var(--muted);
@@ -6979,10 +7008,10 @@ body:has(main[data-route-status]) .create-menu {
   z-index: 2;
   top: 10px;
   left: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.18);
-  border-radius: 2px;
-  background: rgba(5, 6, 7, 0.68);
-  color: rgba(255, 255, 255, 0.8);
+  border: 1px solid rgb(var(--white-rgb) / 0.18);
+  border-radius: var(--radius-xs);
+  background: rgb(var(--scrim-rgb) / 0.68);
+  color: rgb(var(--white-rgb) / 0.8);
   padding: 2px 7px;
   font-family: var(--font-mono);
   font-size: 0.72rem;
@@ -6996,10 +7025,10 @@ body:has(main[data-route-status]) .create-menu {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
+  border: 1px solid rgb(var(--white-rgb) / 0.16);
   border-radius: 999px;
   background: rgba(7, 9, 11, 0.76);
-  color: #e9f8ff;
+  color: var(--darkroom-ice);
   font-family: var(--font-mono);
   font-size: 0.75rem;
   font-weight: 750;
@@ -7012,13 +7041,13 @@ body:has(main[data-route-status]) .create-menu {
   position: absolute;
   right: 10px;
   bottom: 10px;
-  border-color: rgba(72, 184, 215, 0.38);
+  border-color: rgb(var(--darkroom-cyan-rgb) / 0.38);
   padding: 6px 9px;
-  box-shadow: 0 0 20px rgba(72, 184, 215, 0.12);
+  box-shadow: 0 0 20px rgb(var(--darkroom-cyan-rgb) / 0.12);
 }
 
 .album-hdr-badge b {
-  color: #73d8ee;
+  color: var(--darkroom-cyan-light);
 }
 
 /* HDR displays only: the "HDR" label is painted from a 4x4 BT.2020/PQ PNG
@@ -7037,7 +7066,7 @@ body:has(main[data-route-status]) .create-menu {
   }
 
   .album-hdr-glow {
-    background: var(--hdr-glow-swatch) center / cover, #e9f8ff;
+    background: var(--hdr-glow-swatch) center / cover, var(--darkroom-ice);
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
@@ -7050,7 +7079,7 @@ body:has(main[data-route-status]) .create-menu {
   align-items: center;
   justify-content: center;
   gap: 26px;
-  border: 1px dashed rgba(255, 255, 255, 0.14);
+  border: 1px dashed rgb(var(--white-rgb) / 0.14);
   border-radius: var(--radius-lg);
   background: rgba(14, 16, 18, 0.55);
   padding: 36px;
@@ -7067,7 +7096,7 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .album-empty-mark {
-  color: rgba(215, 160, 82, 0.34);
+  color: rgb(var(--darkroom-amber-rgb) / 0.34);
   font-family: var(--font-mono);
   font-size: clamp(2.7rem, 7vw, 5rem);
   font-weight: 800;
@@ -7086,14 +7115,14 @@ body:has(main[data-route-status]) .create-menu {
   margin: auto;
   overflow: hidden;
   box-sizing: border-box;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  border-radius: 14px;
+  border: 1px solid rgb(var(--white-rgb) / 0.14);
+  border-radius: var(--radius-panel);
   background: transparent;
   color: var(--text);
   padding: 0;
   box-shadow:
     0 40px 120px rgba(0, 0, 0, 0.65),
-    0 0 0 1px rgba(215, 160, 82, 0.06);
+    0 0 0 1px rgb(var(--darkroom-amber-rgb) / 0.06);
 }
 
 .album-dialog--wide {
@@ -7114,7 +7143,7 @@ body:has(main[data-route-status]) .create-menu {
   box-sizing: border-box;
   -webkit-overflow-scrolling: touch;
   background:
-    linear-gradient(135deg, rgba(215, 160, 82, 0.045), transparent 24%),
+    linear-gradient(135deg, rgb(var(--darkroom-amber-rgb) / 0.045), transparent 24%),
     rgba(18, 21, 24, 0.98);
   padding: clamp(22px, 4vw, 36px);
 }
@@ -7126,7 +7155,7 @@ body:has(main[data-route-status]) .create-menu {
   gap: 22px;
   margin-bottom: 26px;
   padding-bottom: 18px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  border-bottom: 1px solid rgb(var(--white-rgb) / 0.09);
 }
 
 .album-dialog-header h2 {
@@ -7147,16 +7176,16 @@ body:has(main[data-route-status]) .create-menu {
   height: 40px;
   flex: 0 0 auto;
   place-items: center;
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  border: 1px solid rgb(var(--white-rgb) / 0.11);
   border-radius: 50%;
-  background: rgba(255, 255, 255, 0.05);
+  background: rgb(var(--white-rgb) / 0.05);
   color: var(--text-secondary);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .album-icon-button:hover {
-    border-color: rgba(255, 255, 255, 0.23);
-    background: rgba(255, 255, 255, 0.09);
+    border-color: rgb(var(--white-rgb) / 0.23);
+    background: rgb(var(--white-rgb) / 0.09);
     color: var(--text);
   }
 }
@@ -7206,7 +7235,7 @@ body:has(main[data-route-status]) .create-menu {
   min-height: 44px;
   border: 1px solid var(--line-light);
   border-radius: var(--radius);
-  background: rgba(5, 7, 9, 0.62);
+  background: rgb(var(--scrim-rgb) / 0.62);
   color: var(--text);
   padding: 10px 12px;
   font: inherit;
@@ -7233,7 +7262,7 @@ body:has(main[data-route-status]) .create-menu {
 .album-field select:focus {
   border-color: color-mix(in srgb, var(--album-amber) 70%, transparent);
   background: rgba(7, 9, 11, 0.82);
-  box-shadow: 0 0 0 3px rgba(215, 160, 82, 0.1);
+  box-shadow: 0 0 0 3px rgb(var(--darkroom-amber-rgb) / 0.1);
   outline: none;
 }
 
@@ -7254,9 +7283,9 @@ body:has(main[data-route-status]) .create-menu {
   display: flex;
   align-items: flex-start;
   gap: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  border: 1px solid rgb(var(--white-rgb) / 0.08);
   border-radius: var(--radius);
-  background: rgba(255, 255, 255, 0.025);
+  background: rgb(var(--white-rgb) / 0.025);
   padding: 13px 14px;
   cursor: pointer;
 }
@@ -7311,7 +7340,7 @@ body:has(main[data-route-status]) .create-menu {
 
 .album-text-button {
   width: fit-content;
-  border-bottom: 1px solid rgba(215, 160, 82, 0.35);
+  border-bottom: 1px solid rgb(var(--darkroom-amber-rgb) / 0.35);
   background: transparent;
   color: var(--album-amber);
   padding: 4px 1px;
@@ -7329,9 +7358,9 @@ body:has(main[data-route-status]) .create-menu {
 .album-upload-context {
   display: grid;
   gap: 14px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 9px;
-  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid rgb(var(--white-rgb) / 0.08);
+  border-radius: var(--radius-lg);
+  background: rgb(var(--white-rgb) / 0.025);
   padding: 18px;
 }
 
@@ -7344,16 +7373,16 @@ body:has(main[data-route-status]) .create-menu {
 
 .album-target-row .album-text-button {
   min-height: 44px;
-  border: 1px solid rgba(215, 160, 82, 0.28);
+  border: 1px solid rgb(var(--darkroom-amber-rgb) / 0.28);
   border-radius: var(--radius);
   padding: 8px 13px;
 }
 
 .album-settings {
   overflow: hidden;
-  border: 1px solid rgba(215, 160, 82, 0.17);
-  border-radius: 9px;
-  background: rgba(215, 160, 82, 0.035);
+  border: 1px solid rgb(var(--darkroom-amber-rgb) / 0.17);
+  border-radius: var(--radius-lg);
+  background: rgb(var(--darkroom-amber-rgb) / 0.035);
 }
 
 .album-settings summary {
@@ -7367,7 +7396,7 @@ body:has(main[data-route-status]) .create-menu {
 .album-settings-body {
   display: grid;
   gap: 16px;
-  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  border-top: 1px solid rgb(var(--white-rgb) / 0.07);
   padding: 18px;
 }
 
@@ -7410,13 +7439,13 @@ body:has(main[data-route-status]) .create-menu {
   align-content: center;
   gap: 7px;
   box-sizing: border-box;
-  border: 1px dashed rgba(255, 255, 255, 0.18);
+  border: 1px dashed rgb(var(--white-rgb) / 0.18);
   border-radius: 10px;
   background:
     repeating-linear-gradient(
       135deg,
       transparent 0 16px,
-      rgba(255, 255, 255, 0.012) 16px 17px
+      rgb(var(--white-rgb) / 0.012) 16px 17px
     ),
     rgba(7, 9, 11, 0.42);
   padding: 24px 18px;
@@ -7428,7 +7457,7 @@ body:has(main[data-route-status]) .create-menu {
 
 .album-drop-zone.is-dragging {
   border-color: var(--album-amber);
-  background-color: rgba(215, 160, 82, 0.08);
+  background-color: rgb(var(--darkroom-amber-rgb) / 0.08);
 }
 
 .album-drop-zone > strong {
@@ -7450,7 +7479,7 @@ body:has(main[data-route-status]) .create-menu {
   width: 42px;
   height: 42px;
   place-items: center;
-  border: 1px solid rgba(215, 160, 82, 0.25);
+  border: 1px solid rgb(var(--darkroom-amber-rgb) / 0.25);
   border-radius: 50%;
   background: var(--album-amber-soft);
   color: var(--album-amber);
@@ -7460,7 +7489,7 @@ body:has(main[data-route-status]) .create-menu {
   border: 1px solid rgba(212, 82, 82, 0.35);
   border-radius: var(--radius);
   background: rgba(212, 82, 82, 0.08);
-  color: #efa49a;
+  color: var(--darkroom-rose);
   padding: 14px 16px;
   font-size: 0.8rem;
 }
@@ -7495,8 +7524,8 @@ body:has(main[data-route-status]) .create-menu {
 .album-pair-list {
   display: grid;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 9px;
+  border: 1px solid rgb(var(--white-rgb) / 0.08);
+  border-radius: var(--radius-lg);
 }
 
 .album-pair-row {
@@ -7508,14 +7537,14 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .album-pair-row + .album-pair-row {
-  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  border-top: 1px solid rgb(var(--white-rgb) / 0.07);
 }
 
 .album-pair-preview {
   position: relative;
   min-height: 58px;
   overflow: hidden;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   background: #090a0b;
 }
 
@@ -7527,7 +7556,7 @@ body:has(main[data-route-status]) .create-menu {
   position: absolute;
   right: 3px;
   bottom: 3px;
-  border-radius: 2px;
+  border-radius: var(--radius-xs);
   background: rgba(4, 5, 6, 0.78);
   color: var(--text-secondary);
   padding: 2px 4px;
@@ -7536,7 +7565,7 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .album-pair-preview > span.is-hdr {
-  color: #72d4e9;
+  color: var(--darkroom-cyan-light);
 }
 
 .album-pair-copy {
@@ -7618,7 +7647,7 @@ body:has(main[data-route-status]) .create-menu {
 .album-photo-uploader {
   display: grid;
   gap: 16px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid rgb(var(--white-rgb) / 0.08);
   padding-bottom: 18px;
 }
 
@@ -7637,8 +7666,8 @@ body:has(main[data-route-status]) .create-menu {
 .album-detail-stats {
   display: flex;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 7px;
+  border: 1px solid rgb(var(--white-rgb) / 0.1);
+  border-radius: var(--radius);
   background: rgba(12, 14, 16, 0.64);
 }
 
@@ -7649,7 +7678,7 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .album-detail-stats > div + div {
-  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  border-left: 1px solid rgb(var(--white-rgb) / 0.08);
 }
 
 .album-detail-stats dt {
@@ -7670,10 +7699,10 @@ body:has(main[data-route-status]) .create-menu {
 .album-admin-panel {
   display: grid;
   gap: 18px;
-  border: 1px solid rgba(215, 160, 82, 0.24);
+  border: 1px solid rgb(var(--darkroom-amber-rgb) / 0.24);
   border-radius: 10px;
   background:
-    linear-gradient(120deg, rgba(215, 160, 82, 0.055), transparent 35%),
+    linear-gradient(120deg, rgb(var(--darkroom-amber-rgb) / 0.055), transparent 35%),
     rgba(13, 15, 17, 0.82);
   padding: clamp(18px, 3vw, 28px);
 }
@@ -7710,7 +7739,7 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .album-admin-order {
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  border-top: 1px solid rgb(var(--white-rgb) / 0.08);
   padding-top: 16px;
 }
 
@@ -7779,7 +7808,7 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .album-photo-grid > li.is-draft .album-photo-tile {
-  outline: 1px dashed rgba(215, 160, 82, 0.5);
+  outline: 1px dashed rgb(var(--darkroom-amber-rgb) / 0.5);
   outline-offset: 4px;
 }
 
@@ -7789,7 +7818,7 @@ body:has(main[data-route-status]) .create-menu {
   width: 100%;
   overflow: hidden;
   border: 0;
-  background: #070809;
+  background: var(--splat-black);
   color: inherit;
   padding: 0;
   cursor: zoom-in;
@@ -7823,8 +7852,8 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .album-photo-range {
-  border-color: rgba(72, 184, 215, 0.36);
-  color: #80d8e9;
+  border-color: rgb(var(--darkroom-cyan-rgb) / 0.36);
+  color: var(--darkroom-cyan-light);
 }
 
 .album-photo-draft {
@@ -7833,7 +7862,7 @@ body:has(main[data-route-status]) .create-menu {
   right: auto;
   bottom: auto;
   left: 10px;
-  border-color: rgba(215, 160, 82, 0.42);
+  border-color: rgb(var(--darkroom-amber-rgb) / 0.42);
   color: var(--album-amber);
 }
 
@@ -7877,9 +7906,9 @@ body:has(main[data-route-status]) .create-menu {
   height: 28px;
   padding: 0;
   place-items: center;
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  border: 1px solid rgb(var(--white-rgb) / 0.09);
   border-radius: 4px;
-  background: rgba(255, 255, 255, 0.04);
+  background: rgb(var(--white-rgb) / 0.04);
   color: var(--text-secondary);
   cursor: pointer;
 }
@@ -7904,7 +7933,7 @@ body:has(main[data-route-status]) .create-menu {
 
 @media (hover: hover) and (pointer: fine) {
   .album-photo-menu .action-menu-trigger:hover {
-    border-color: rgba(215, 160, 82, 0.34);
+    border-color: rgb(var(--darkroom-amber-rgb) / 0.34);
     color: var(--album-amber);
   }
 }
@@ -7923,10 +7952,10 @@ body:has(main[data-route-status]) .create-menu {
 .album-manual-hdr {
   display: grid;
   gap: 12px;
-  border: 1px solid rgba(72, 184, 215, 0.2);
-  border-radius: 9px;
+  border: 1px solid rgb(var(--darkroom-cyan-rgb) / 0.2);
+  border-radius: var(--radius-lg);
   background:
-    linear-gradient(135deg, rgba(72, 184, 215, 0.07), transparent 55%),
+    linear-gradient(135deg, rgb(var(--darkroom-cyan-rgb) / 0.07), transparent 55%),
     rgba(7, 9, 11, 0.46);
   padding: 16px;
 }
@@ -7945,7 +7974,7 @@ body:has(main[data-route-status]) .create-menu {
 
 .album-manual-hdr > header > span {
   flex: 0 0 auto;
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  border: 1px solid rgb(var(--white-rgb) / 0.11);
   border-radius: 999px;
   color: var(--muted);
   padding: 5px 9px;
@@ -7954,9 +7983,9 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .album-manual-hdr > header > span.is-paired {
-  border-color: rgba(72, 184, 215, 0.35);
-  background: rgba(72, 184, 215, 0.08);
-  color: #82def0;
+  border-color: rgb(var(--darkroom-cyan-rgb) / 0.35);
+  background: rgb(var(--darkroom-cyan-rgb) / 0.08);
+  color: var(--darkroom-cyan-light);
 }
 
 .album-manual-hdr > p {
@@ -7986,15 +8015,15 @@ body:has(main[data-route-status]) .create-menu {
   height: 6px;
   border: 0;
   border-radius: 999px;
-  accent-color: #48b8d7;
+  accent-color: rgb(var(--darkroom-cyan-rgb));
 }
 
 .album-manual-hdr > p.is-error {
-  color: #efa49a;
+  color: var(--darkroom-rose);
 }
 
 .album-manual-hdr > p.is-success {
-  color: #82def0;
+  color: var(--darkroom-cyan-light);
 }
 
 /* ---- Accessible SDR/HDR lightbox ---- */
@@ -8073,7 +8102,7 @@ body:has(main[data-route-status]) .create-menu {
   display: block;
   width: 100%;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid rgb(var(--white-rgb) / 0.1);
   border-radius: 6px;
   background: #000;
   padding: 0;
@@ -8095,7 +8124,7 @@ body:has(main[data-route-status]) .create-menu {
   position: absolute;
   left: 5px;
   bottom: 4px;
-  border-radius: 3px;
+  border-radius: var(--radius-sm);
   background: rgba(3, 4, 5, 0.72);
   padding: 1px 5px;
   color: var(--text-secondary);
@@ -8105,20 +8134,20 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .album-rail-thumb:focus-visible {
-  border-color: rgba(255, 255, 255, 0.34);
+  border-color: rgb(var(--white-rgb) / 0.34);
   opacity: 0.92;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .album-rail-thumb:hover {
-    border-color: rgba(255, 255, 255, 0.34);
+    border-color: rgb(var(--white-rgb) / 0.34);
     opacity: 0.92;
   }
 }
 
 .album-rail-thumb.active {
-  border-color: rgba(215, 160, 82, 0.85);
-  box-shadow: 0 0 0 1px rgba(215, 160, 82, 0.5);
+  border-color: rgb(var(--darkroom-amber-rgb) / 0.85);
+  box-shadow: 0 0 0 1px rgb(var(--darkroom-amber-rgb) / 0.5);
   opacity: 1;
 }
 
@@ -8139,9 +8168,9 @@ body:has(main[data-route-status]) .create-menu {
 
 .album-lightbox-toolbar > button {
   justify-self: end;
-  border: 1px solid rgba(255, 255, 255, 0.13);
+  border: 1px solid rgb(var(--white-rgb) / 0.13);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.06);
+  background: rgb(var(--white-rgb) / 0.06);
   color: var(--text);
   padding: 8px 12px;
   font-family: var(--font-sans);
@@ -8172,9 +8201,9 @@ body:has(main[data-route-status]) .create-menu {
   min-height: 42px;
   align-items: center;
   gap: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  border-radius: 7px;
-  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgb(var(--white-rgb) / 0.11);
+  border-radius: var(--radius);
+  background: rgb(var(--white-rgb) / 0.045);
   color: var(--text-secondary);
   padding: 7px 12px;
   text-align: left;
@@ -8186,16 +8215,16 @@ body:has(main[data-route-status]) .create-menu {
 
 @media (hover: hover) and (pointer: fine) {
   .album-version-button:hover:not(:disabled) {
-    border-color: rgba(255, 255, 255, 0.23);
-    background: rgba(255, 255, 255, 0.075);
+    border-color: rgb(var(--white-rgb) / 0.23);
+    background: rgb(var(--white-rgb) / 0.075);
     color: var(--text);
   }
 }
 
 .album-version-button.active {
-  border-color: rgba(215, 160, 82, 0.48);
+  border-color: rgb(var(--darkroom-amber-rgb) / 0.48);
   border-left-width: 2px;
-  background: rgba(215, 160, 82, 0.1);
+  background: rgb(var(--darkroom-amber-rgb) / 0.1);
   color: var(--text);
 }
 
@@ -8235,14 +8264,14 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .album-version-dot.is-hdr {
-  background: #48b8d7;
-  box-shadow: 0 0 12px rgba(72, 184, 215, 0.46);
+  background: rgb(var(--darkroom-cyan-rgb));
+  box-shadow: 0 0 12px rgb(var(--darkroom-cyan-rgb) / 0.46);
 }
 
 @media (dynamic-range: high) {
   .album-version-dot.is-hdr {
     dynamic-range-limit: no-limit;
-    background: var(--hdr-glow-swatch) center / cover, #48b8d7;
+    background: var(--hdr-glow-swatch) center / cover, rgb(var(--darkroom-cyan-rgb));
   }
 }
 
@@ -8310,17 +8339,17 @@ body:has(main[data-route-status]) .create-menu {
   align-items: center;
   justify-content: center;
   gap: 12px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border: 1px solid rgb(var(--white-rgb) / 0.12);
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.055);
+  background: rgb(var(--white-rgb) / 0.055);
   color: var(--text);
   font-size: 0.76rem;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .album-lightbox-navigation button:hover {
-    border-color: rgba(215, 160, 82, 0.36);
-    background: rgba(215, 160, 82, 0.08);
+    border-color: rgb(var(--darkroom-amber-rgb) / 0.36);
+    background: rgb(var(--darkroom-amber-rgb) / 0.08);
   }
 }
 
@@ -8623,8 +8652,8 @@ body:has(main[data-route-status]) .create-menu {
 
 /* Film scan darkroom */
 .album-version-dot.is-hlg {
-  background: #83d5a8;
-  box-shadow: 0 0 12px rgba(131, 213, 168, 0.5);
+  background: rgb(var(--darkroom-green-rgb));
+  box-shadow: 0 0 12px rgb(var(--darkroom-green-rgb) / 0.5);
 }
 
 .album-action-button--film {
@@ -8676,9 +8705,9 @@ body:has(main[data-route-status]) .create-menu {
   align-items: center;
   gap: 7px;
   min-height: 34px;
-  border: 1px solid rgba(255,255,255,.08);
+  border: 1px solid rgb(var(--white-rgb) / 0.08);
   border-radius: 999px;
-  background: rgba(255,255,255,.025);
+  background: rgb(var(--white-rgb) / 0.025);
   color: var(--muted);
   padding: 5px 10px 5px 6px;
   font-size: .68rem;
@@ -8692,7 +8721,7 @@ body:has(main[data-route-status]) .create-menu {
   place-items: center;
   border-radius: 50%;
   background: rgba(214,157,88,.16);
-  color: #e4b675;
+  color: var(--darkroom-amber);
   font-family: var(--font-mono);
   font-size: .58rem;
 }
@@ -8730,9 +8759,9 @@ body:has(main[data-route-status]) .create-menu {
   height: 42px;
   place-items: center;
   border: 0;
-  border-left: 1px solid rgba(255, 255, 255, 0.09);
+  border-left: 1px solid rgb(var(--white-rgb) / 0.09);
   border-radius: 0 calc(var(--radius) - 1px) calc(var(--radius) - 1px) 0;
-  background: rgba(255, 255, 255, 0.025);
+  background: rgb(var(--white-rgb) / 0.025);
   color: var(--muted);
   cursor: pointer;
   touch-action: manipulation;
@@ -8745,14 +8774,14 @@ body:has(main[data-route-status]) .create-menu {
 
 .film-stock-toggle:focus-visible {
   background: rgba(214, 157, 88, 0.12);
-  color: #e4b675;
+  color: var(--darkroom-amber);
   outline: none;
 }
 
 @media (hover: hover) and (pointer: fine) {
   .film-stock-toggle:hover {
     background: rgba(214, 157, 88, 0.12);
-    color: #e4b675;
+    color: var(--darkroom-amber);
     outline: none;
   }
 }
@@ -8779,12 +8808,12 @@ body:has(main[data-route-status]) .create-menu {
   overflow-x: hidden;
   overflow-y: auto;
   border: 1px solid rgba(214, 157, 88, 0.34);
-  border-radius: 12px;
+  border-radius: var(--radius-lg);
   background: rgba(13, 13, 12, 0.98);
   padding: 6px;
   box-shadow:
     0 22px 56px rgba(0, 0, 0, 0.52),
-    inset 0 1px rgba(255, 255, 255, 0.035);
+    inset 0 1px rgb(var(--white-rgb) / 0.035);
   overscroll-behavior: contain;
   scrollbar-color: rgba(214, 157, 88, 0.4) transparent;
   -webkit-overflow-scrolling: touch;
@@ -8806,13 +8835,13 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .film-stock-option + .film-stock-option {
-  border-top: 1px solid rgba(255, 255, 255, 0.045);
+  border-top: 1px solid rgb(var(--white-rgb) / 0.045);
 }
 
 .film-stock-option.is-active {
   background:
     linear-gradient(90deg, rgba(214, 157, 88, 0.16), transparent 82%),
-    rgba(255, 255, 255, 0.035);
+    rgb(var(--white-rgb) / 0.035);
   color: var(--text);
 }
 
@@ -8847,7 +8876,7 @@ body:has(main[data-route-status]) .create-menu {
 
 .film-stock-option-kind {
   flex: 0 0 auto;
-  border: 1px solid rgba(255, 255, 255, 0.1);
+  border: 1px solid rgb(var(--white-rgb) / 0.1);
   border-radius: 999px;
   color: var(--muted);
   padding: 3px 6px;
@@ -8859,7 +8888,7 @@ body:has(main[data-route-status]) .create-menu {
 .film-stock-option-kind.is-custom {
   border-color: rgba(214, 157, 88, 0.3);
   background: rgba(214, 157, 88, 0.08);
-  color: #e4b675;
+  color: var(--darkroom-amber);
 }
 
 .film-stock-list-state {
@@ -8881,7 +8910,7 @@ body:has(main[data-route-status]) .create-menu {
 
 .film-stock-list-state.is-error,
 .film-stock-field > small.is-error {
-  color: #efa49a;
+  color: var(--darkroom-rose);
 }
 
 .film-scan-drop {
@@ -8895,7 +8924,7 @@ body:has(main[data-route-status]) .create-menu {
   border: 1px dashed rgba(214, 157, 88, 0.48);
   border-radius: 16px;
   background:
-    repeating-linear-gradient(90deg, rgba(255,255,255,.018) 0 9px, transparent 9px 17px),
+    repeating-linear-gradient(90deg, rgb(var(--white-rgb) / 0.018) 0 9px, transparent 9px 17px),
     rgba(7, 8, 8, 0.55);
   text-align: center;
   cursor: pointer;
@@ -8917,7 +8946,7 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .film-scan-drop > small { color: var(--muted); }
-.film-scan-drop > strong { color: #e4b675; font-size: .78rem; }
+.film-scan-drop > strong { color: var(--darkroom-amber); font-size: .78rem; }
 
 .film-review-header {
   padding-bottom: 16px;
@@ -8938,7 +8967,7 @@ body:has(main[data-route-status]) .create-menu {
   color: var(--muted);
 }
 
-.film-job-state strong { color: #e4b675; font-variant-numeric: tabular-nums; }
+.film-job-state strong { color: var(--darkroom-amber); font-variant-numeric: tabular-nums; }
 
 .film-processing,
 .film-review-error,
@@ -8992,7 +9021,7 @@ body:has(main[data-route-status]) .create-menu {
 .film-roll-controls > header {
   display: block;
   padding: 17px 18px 15px;
-  border-bottom: 1px solid rgba(255,255,255,.07);
+  border-bottom: 1px solid rgb(var(--white-rgb) / 0.07);
 }
 
 .film-roll-controls > header small {
@@ -9018,7 +9047,7 @@ body:has(main[data-route-status]) .create-menu {
   display: grid;
   gap: 15px;
   padding: 16px 18px 18px;
-  border-bottom: 1px solid rgba(255,255,255,.065);
+  border-bottom: 1px solid rgb(var(--white-rgb) / 0.065);
 }
 
 .film-tool-section h5 {
@@ -9032,7 +9061,7 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .film-tool-section h5 > span {
-  color: #c98945;
+  color: var(--darkroom-copper);
   font-family: var(--font-mono);
   font-size: .6rem;
 }
@@ -9066,10 +9095,10 @@ body:has(main[data-route-status]) .create-menu {
 }
 .film-range output {
   min-width: 50px;
-  border: 1px solid rgba(255,255,255,.08);
+  border: 1px solid rgb(var(--white-rgb) / 0.08);
   border-radius: 6px;
   background: rgba(0,0,0,.22);
-  color: #e4b675;
+  color: var(--darkroom-amber);
   padding: 3px 5px;
   text-align: center;
   font-family: var(--font-mono);
@@ -9080,15 +9109,15 @@ body:has(main[data-route-status]) .create-menu {
   width: 100%;
   height: 18px;
   margin: 0;
-  accent-color: #c98945;
+  accent-color: var(--darkroom-copper);
   cursor: ew-resize;
 }
 
 .film-darkroom-stage {
   min-width: 0;
   overflow: hidden;
-  border: 1px solid rgba(255,255,255,.1);
-  border-radius: 18px;
+  border: 1px solid rgb(var(--white-rgb) / 0.1);
+  border-radius: var(--radius-glass);
   background:
     radial-gradient(circle at 80% 0, rgba(214,157,88,.075), transparent 28%),
     #0a0a0a;
@@ -9101,7 +9130,7 @@ body:has(main[data-route-status]) .create-menu {
   justify-content: space-between;
   gap: 18px;
   padding: 15px 18px;
-  border-bottom: 1px solid rgba(255,255,255,.075);
+  border-bottom: 1px solid rgb(var(--white-rgb) / 0.075);
 }
 
 .film-stage-header h4,
@@ -9132,16 +9161,16 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 .film-live-state.is-rendering > i {
-  background: #e4b675;
+  background: var(--darkroom-amber);
   animation: film-live-pulse .9s ease-in-out infinite alternate;
 }
 
 .film-live-state.is-synced > i {
-  background: #83d5a8;
-  box-shadow: 0 0 0 4px rgba(131,213,168,.1);
+  background: rgb(var(--darkroom-green-rgb));
+  box-shadow: 0 0 0 4px rgb(var(--darkroom-green-rgb) / 0.1);
 }
 
-.film-live-state.is-error { color: #efa49a; }
+.film-live-state.is-error { color: var(--darkroom-rose); }
 .film-live-state.is-error > i { background: #df6f60; }
 
 @keyframes film-live-pulse {
@@ -9181,7 +9210,7 @@ body:has(main[data-route-status]) .create-menu {
   min-width: 0;
   padding: 9px;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: var(--radius-lg);
   background: rgba(0,0,0,.24);
   color: var(--text);
 }
@@ -9212,11 +9241,11 @@ body:has(main[data-route-status]) .create-menu {
   display: grid;
   gap: 14px;
   padding: 16px;
-  border: 1px solid rgba(255,255,255,.075);
-  border-radius: 18px;
+  border: 1px solid rgb(var(--white-rgb) / 0.075);
+  border-radius: var(--radius-glass);
   background:
-    linear-gradient(rgba(255,255,255,.018) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255,255,255,.018) 1px, transparent 1px),
+    linear-gradient(rgb(var(--white-rgb) / 0.018) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(var(--white-rgb) / 0.018) 1px, transparent 1px),
     #090909;
   background-size: 24px 24px;
 }
@@ -9243,7 +9272,7 @@ body:has(main[data-route-status]) .create-menu {
   display: grid;
   min-width: 0;
   overflow: hidden;
-  border: 1px solid rgba(255,255,255,.09);
+  border: 1px solid rgb(var(--white-rgb) / 0.09);
   border-radius: 10px;
   background: #111;
   color: var(--text);
@@ -9313,7 +9342,7 @@ body:has(main[data-route-status]) .create-menu {
 
 .film-contact-frame-meta strong { font-size: .64rem; }
 .film-contact-frame-meta small { color: var(--muted); font-size: .58rem; }
-.film-contact-frame-meta small.is-low { color: #efa49a; }
+.film-contact-frame-meta small.is-low { color: var(--darkroom-rose); }
 
 .film-frame {
   display: grid;
@@ -9338,7 +9367,7 @@ body:has(main[data-route-status]) .create-menu {
   display: grid;
   min-width: 0;
   align-content: start;
-  border-right: 1px solid rgba(255,255,255,.07);
+  border-right: 1px solid rgb(var(--white-rgb) / 0.07);
 }
 
 .film-frame-preview > p {
@@ -9373,7 +9402,7 @@ body:has(main[data-route-status]) .create-menu {
   gap: 14px;
   padding: 16px;
   background:
-    linear-gradient(180deg, rgba(255,255,255,.025), transparent 90px),
+    linear-gradient(180deg, rgb(var(--white-rgb) / 0.025), transparent 90px),
     #10100f;
 }
 
@@ -9386,7 +9415,7 @@ body:has(main[data-route-status]) .create-menu {
 
 .film-frame-editor > header > div { display: grid; gap: 3px; }
 .film-frame-editor > header span {
-  color: #c98945;
+  color: var(--darkroom-copper);
   font-family: var(--font-mono);
   font-size: .55rem;
   letter-spacing: .08em;
@@ -9394,7 +9423,7 @@ body:has(main[data-route-status]) .create-menu {
 }
 .film-frame-editor > header strong { font-size: .82rem; }
 .film-frame-editor > header small {
-  border: 1px solid rgba(255,255,255,.1);
+  border: 1px solid rgb(var(--white-rgb) / 0.1);
   border-radius: 999px;
   color: var(--muted);
   padding: 4px 7px;
@@ -9406,7 +9435,7 @@ body:has(main[data-route-status]) .create-menu {
   min-height: 90px;
   overflow: hidden;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: var(--radius-lg);
   background: #050505;
   touch-action: none;
   user-select: none;
@@ -9414,12 +9443,12 @@ body:has(main[data-route-status]) .create-menu {
 
 .film-crop-stage.is-sampling-film-base {
   cursor: crosshair;
-  outline: 1px solid rgba(240, 184, 109, .55);
+  outline: 1px solid rgb(var(--darkroom-gold-rgb) / 0.55);
   outline-offset: 2px;
 }
 
 .film-base-sample-hint {
-  color: #e4b675;
+  color: var(--darkroom-amber);
   line-height: 1.45;
 }
 
@@ -9437,8 +9466,8 @@ body:has(main[data-route-status]) .create-menu {
   position: absolute;
   min-width: 8px;
   min-height: 8px;
-  border: 1.5px solid #f0b86d;
-  background: rgba(240,184,109,.08);
+  border: 1.5px solid rgb(var(--darkroom-gold-rgb));
+  background: rgb(var(--darkroom-gold-rgb) / 0.08);
   box-shadow: 0 0 0 999px rgba(0,0,0,.42);
   cursor: move;
 }
@@ -9452,16 +9481,16 @@ body:has(main[data-route-status]) .create-menu {
 
 .film-crop-box::before {
   inset: 33% 0 auto;
-  border-top: 1px solid rgba(255,255,255,.42);
-  border-bottom: 1px solid rgba(255,255,255,.42);
+  border-top: 1px solid rgb(var(--white-rgb) / 0.42);
+  border-bottom: 1px solid rgb(var(--white-rgb) / 0.42);
   height: 33%;
 }
 
 .film-crop-box::after {
   inset: 0 auto 0 33%;
   width: 33%;
-  border-left: 1px solid rgba(255,255,255,.42);
-  border-right: 1px solid rgba(255,255,255,.42);
+  border-left: 1px solid rgb(var(--white-rgb) / 0.42);
+  border-right: 1px solid rgb(var(--white-rgb) / 0.42);
 }
 
 .film-crop-box > i {
@@ -9473,7 +9502,7 @@ body:has(main[data-route-status]) .create-menu {
   height: 14px;
   border: 2px solid #15110d;
   border-radius: 50%;
-  background: #f0b86d;
+  background: rgb(var(--darkroom-gold-rgb));
   cursor: nwse-resize;
 }
 .film-frame-actions { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -9490,7 +9519,7 @@ body:has(main[data-route-status]) .create-menu {
 @media (hover: hover) and (pointer: fine) {
   .film-frame-actions button:hover:not(:disabled) {
     border-color: rgba(214,157,88,.42);
-    color: #e4b675;
+    color: var(--darkroom-amber);
   }
 }
 
@@ -9517,7 +9546,7 @@ body:has(main[data-route-status]) .create-menu {
   .film-frame { grid-template-columns: 1fr; }
   .film-frame-preview {
     border-right: 0;
-    border-bottom: 1px solid rgba(255,255,255,.07);
+    border-bottom: 1px solid rgb(var(--white-rgb) / 0.07);
   }
   .film-frame-image, .film-frame-image img {
     min-height: 430px;
@@ -9901,12 +9930,12 @@ object {
 /* Page-tool swatches rotate tones only; media and geometry remain unchanged. */
 .page-tools-swatches rect { transition: fill var(--motion-panel-duration); }
 .page-tools-swatches rect:nth-child(1) { fill: #E2E8EE; }
-.page-tools-swatches rect:nth-child(2), .page-tools-swatches rect:nth-child(4) { fill: #A9B3BD; }
-.page-tools-swatches rect:nth-child(3) { fill: #737D88; }
-[data-open="true"] .page-tools-swatches rect:nth-child(1), [data-open="true"] .page-tools-swatches rect:nth-child(3) { fill: #A9B3BD; }
+.page-tools-swatches rect:nth-child(2), .page-tools-swatches rect:nth-child(4) { fill: var(--tool-tone-mid); }
+.page-tools-swatches rect:nth-child(3) { fill: var(--tool-tone-low); }
+[data-open="true"] .page-tools-swatches rect:nth-child(1), [data-open="true"] .page-tools-swatches rect:nth-child(3) { fill: var(--tool-tone-mid); }
 [data-open="true"] .page-tools-swatches rect:nth-child(2) { fill: #E2E8EE; }
-[data-open="true"] .page-tools-swatches rect:nth-child(4) { fill: #737D88; }
-.create-menu .action-menu-trigger, .create-menu .action-menu-trigger[aria-expanded="true"] { background: #1e2328; }
+[data-open="true"] .page-tools-swatches rect:nth-child(4) { fill: var(--tool-tone-low); }
+.create-menu .action-menu-trigger, .create-menu .action-menu-trigger[aria-expanded="true"] { background: var(--surface-raised); }
 .author-menu { position: relative; }
 /* The header creates a backdrop root; a solid token surface also keeps home text from bleeding through. */
 .author-menu .action-menu-panel { background: var(--surface-strong); max-width: calc(100vw - 40px); max-height: calc(100dvh - 100px); overflow-y: auto; }
@@ -10243,7 +10272,7 @@ object {
   height: var(--strip-frame-height);
   align-items: center;
   overflow: hidden;
-  border: 1px solid rgba(255, 255, 255, 0.11);
+  border: 1px solid rgb(var(--white-rgb) / 0.11);
   background: #111315;
   transform-origin: 50% 100%;
   transition: border-color var(--transition-fast);
@@ -10396,7 +10425,7 @@ object {
   min-height: calc(var(--preview-side) + 6px + 16px + 18px + 2px);
   margin: 0 0 4px;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: var(--radius-lg);
   background: var(--background);
   padding: 8px 8px 10px;
 }
@@ -10443,8 +10472,8 @@ object {
   grid-template-columns: repeat(var(--options), minmax(0, 1fr));
   gap: 2px;
   border: 1px solid var(--line);
-  border-radius: 9px;
-  background: rgba(255, 255, 255, 0.025);
+  border-radius: var(--radius-lg);
+  background: rgb(var(--white-rgb) / 0.025);
   padding: 3px;
 }
 
