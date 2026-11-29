@@ -220,7 +220,9 @@ const POST_DETAIL_FIELDS =
 
 const VIDEO_LIST_FIELDS =
   "id,title,slug,description,cover_image,category,tags,published,sort_order,created_at," +
-  "masters.id,masters.label,masters.type,masters.hls_url,masters.is_default,masters.sort_order";
+  // verification_status and hls_url decide which masters can play, so cards count only those.
+  "masters.id,masters.label,masters.type,masters.hls_url,masters.hls_video_range," +
+  "masters.verification_status,masters.is_default,masters.sort_order";
 // Explicit fields also bound the props serialized across the server/client boundary.
 const VIDEO_MASTER_FIELDS = [
   "id", "project_id", "label", "type", "hls_url", "file_url", "codec",

@@ -7,6 +7,7 @@ import { SortableGrid } from "@/components/SortableGrid";
 import { calendarDate } from "@/lib/calendar-date";
 import { assetUrl, getVideoProjects } from "@/lib/directus";
 import { masterFormatLabels } from "@/lib/video-format";
+import { isPlayableMaster } from "@/lib/video-playback";
 
 export default async function VideosPage({
   searchParams,
@@ -26,15 +27,17 @@ export default async function VideosPage({
         <SortableGrid section="videos" label="视频作品" className="content-grid"
           items={videos.map((video, index) => {
             const cover = assetUrl(video.cover_image, "content-card");
-            const masterCount = video.masters?.length || 0;
-            const formats = masterFormatLabels(video.masters);
+            // Masters still processing or unverified are not offered yet, so they are not counted.
+            const playable = (video.masters ?? []).filter(isPlayableMaster);
+            const masterCount = playable.length;
+            const formats = masterFormatLabels(playable);
             const date = calendarDate(video.created_at);
 
             return { id: video.id, title: video.title, content: (
               <Link
                 className="content-card"
                 href={`/videos/${video.slug}`}
-                aria-label={`${video.title}，${masterCount ? `${masterCount} 个母版：${formats.join("、")}` : "还没有母版"}`}
+                aria-label={`${video.title}，${masterCount ? `${masterCount} 个母版：${formats.join("、")}` : video.masters?.length ? "母版处理中" : "还没有母版"}`}
               >
                 <MediaCard
                   morphTitle

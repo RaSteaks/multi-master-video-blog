@@ -4,6 +4,7 @@ import { AnalyticsTracker } from "@/components/AnalyticsTracker";
 import { MediaPlayer } from "@/components/MediaPlayer";
 import { calendarDate } from "@/lib/calendar-date";
 import { assetUrl, getVideoProject } from "@/lib/directus";
+import { isPlayableMaster } from "@/lib/video-playback";
 import { siteConfig } from "@/lib/site-config";
 
 type VideoPageProps = {
@@ -37,7 +38,8 @@ export default async function VideoPage({ params }: VideoPageProps) {
   }
 
   const poster = assetUrl(video.cover_image, "content-hero");
-  const masterCount = video.masters?.length || 0;
+  // The count matches the bar: masters still processing or unverified are not offered yet.
+  const masterCount = (video.masters ?? []).filter(isPlayableMaster).length;
   const date = calendarDate(video.created_at);
 
   return (
@@ -49,7 +51,7 @@ export default async function VideoPage({ params }: VideoPageProps) {
         <div className="video-title-meta">
           <p className="meta-line">
             {video.category ? <>{video.category} · </> : null}
-            {masterCount ? <><data value={masterCount}>{masterCount}</data> 个母版</> : "还没有母版"}
+            {masterCount ? <><data value={masterCount}>{masterCount}</data> 个母版</> : video.masters?.length ? "母版处理中" : "还没有母版"}
             {date ? <> · <time dateTime={date}>{date}</time></> : null}
           </p>
         </div>
