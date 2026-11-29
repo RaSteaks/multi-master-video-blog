@@ -3434,6 +3434,12 @@ body:has(main[data-route-status]) .create-menu {
   background: var(--surface);
 }
 
+/* Detail titles are set phrase by phrase (TitlePhrases): each phrase is one unit, so a
+   CJK title breaks after "：" instead of stranding a word; a long phrase still wraps. */
+.title-phrase {
+  display: inline-block;
+}
+
 /* ---- Article head: title, then category · dates, then tags ---- */
 .article-header {
   margin-bottom: clamp(28px, 4vw, 40px);

@@ -14,6 +14,7 @@ import { ArticleAnchors } from "@/components/ArticleAnchors";
 import { ArticleToc } from "@/components/ArticleToc";
 import readingStyles from "@/components/ArticleReading.module.css";
 import { BackLink } from "@/components/BackLink";
+import { TitlePhrases } from "@/components/TitlePhrases";
 import { CodeBlock } from "@/components/CodeBlock";
 import { AnalyticsTracker } from "@/components/AnalyticsTracker";
 import { GaussianSplatEmbed } from "@/components/GaussianSplatEmbed";
@@ -77,7 +78,7 @@ export default async function PostPage({ params }: PostPageProps) {
   const neighbours = await getPostNeighbours(post.slug);
   const header = (
     <header className="page-header article-header">
-      <h1 data-vt="title">{post.title}</h1>
+      <h1 data-vt="title"><TitlePhrases title={post.title} /></h1>
       <ArticleMeta post={post} />
     </header>
   );

@@ -93,6 +93,8 @@ headings keep near-zero tracking (-0.01em), because CJK glyphs fill their em squ
 Headings carry no kicker or eyebrow label above them: a list title is followed by a
 one-line lead, and a detail title by its meta line (category, dates, counts).
 Quotations use indent and a hairline, never italic, since Chinese faces have none.
+Article and video titles are set phrase by phrase (`TitlePhrases`): a line breaks after
+Chinese clause punctuation (：，、；！？ and ——) rather than stranding a single word.
 
 ## Layout
 
