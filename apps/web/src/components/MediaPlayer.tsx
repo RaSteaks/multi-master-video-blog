@@ -7,7 +7,7 @@ import type { VideoMaster } from "@/lib/directus";
 import { masterResolution, mediaUrl } from "@/lib/directus";
 import { getDefaultMaster, getSdrFallback, isPlayableMaster, isSdrMaster, playbackErrorMessage } from "@/lib/video-playback";
 import { isHdrVideo, selectAutomaticMaster } from "@/lib/video-capabilities";
-import { playbackFormat } from "@/lib/video-format";
+import { masterButtonDetail, playbackFormat } from "@/lib/video-format";
 import {
   LOADING_HINT_DELAY_MS,
   captureVideoFrame,
@@ -628,28 +628,33 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
           {/* The masters lead: the bar sits on the picture's top edge, so the choice this
               page exists for is in view with the first screen and while watching. */}
           <div className="master-bar" role="group" aria-label="母版切换">
-            {playableMasters.map((master, masterIndex) => (
-              <button
-                className={
-                  master.id === activeMaster.id ? "master-button active" : "master-button"
-                }
-                key={master.id}
-                aria-keyshortcuts={masterIndex < 3 ? String(masterIndex + 1) : undefined}
-                onClick={() => switchMaster(master)}
-                type="button"
-                aria-pressed={master.id === activeMaster.id}
-                aria-label={`切换到 ${master.label}（${playbackFormat(master)}）`}
-              >
-                <span
-                  className={`master-dot master-dot-${master.type}`}
-                  aria-hidden="true"
-                />
-                <span className="master-button-label">
-                  <span>{master.label}</span>
-                  <small>播放：{playbackFormat(master)}</small>
-                </span>
-              </button>
-            ))}
+            {playableMasters.map((master, masterIndex) => {
+              // Detection is a hint, so the note says "may"; the master stays selectable.
+              const hdrUnsupported = Boolean(capabilities && !capabilities.hdr && isHdrMaster(master));
+              return (
+                <button
+                  className={
+                    master.id === activeMaster.id ? "master-button active" : "master-button"
+                  }
+                  key={master.id}
+                  aria-keyshortcuts={masterIndex < 3 ? String(masterIndex + 1) : undefined}
+                  onClick={() => switchMaster(master)}
+                  type="button"
+                  aria-pressed={master.id === activeMaster.id}
+                  aria-label={`切换到 ${master.label}（${playbackFormat(master)}）${hdrUnsupported ? "，这块屏幕可能不支持 HDR" : ""}`}
+                >
+                  <span
+                    className={`master-dot master-dot-${master.type}`}
+                    aria-hidden="true"
+                  />
+                  <span className="master-button-label">
+                    <span>{master.label}</span>
+                    <small>{masterButtonDetail(master)}</small>
+                    {hdrUnsupported ? <small className="master-caution">屏幕可能不支持 HDR</small> : null}
+                  </span>
+                </button>
+              );
+            })}
             {addMaster && device ? (
               <Link className="master-add" href={addMaster.href}>
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" aria-hidden="true">

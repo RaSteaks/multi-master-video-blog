@@ -26,6 +26,24 @@ export function masterFormatLabels(masters: ReadonlyArray<Pick<VideoMaster, "typ
   return [...labels].sort((left, right) => rank(left) - rank(right));
 }
 
+/**
+ * The second line of a master button: the playback format when the author's label does not
+ * already name it, then picture height and bit depth ("2160p · 10-bit"). Never empty, so
+ * buttons in one row keep one height.
+ */
+export function masterButtonDetail(
+  master: Pick<VideoMaster, "label" | "type" | "hls_video_range" | "resolution_height" | "bit_depth">,
+) {
+  const format = playbackFormat(master);
+  const shown = format === "Custom" || format === "Unknown" ? "自定义" : format;
+  const named = (master.label || "").toLowerCase().includes(shown.toLowerCase());
+  const facts = [
+    master.resolution_height ? `${master.resolution_height}p` : "",
+    master.bit_depth ? `${master.bit_depth}-bit` : "",
+  ].filter(Boolean);
+  return [named && facts.length ? "" : shown, ...facts].filter(Boolean).join(" · ");
+}
+
 export function sourceFormatLabel(input: unknown, lang: Lang = "zh") {
   const source = sanitizeSourceFormat(input);
   if (!source) return lang === "zh" ? "源格式未记录" : "Source format not recorded";

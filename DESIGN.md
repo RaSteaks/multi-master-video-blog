@@ -527,6 +527,10 @@ readout controls and the em-relative station signs use the `support*` radii.
   and the whole frame fit together. Every master stays in view on the page: the bar
   wraps, two per row on phones, and never hides a master past the screen edge; only
   fullscreen keeps a single scrolling row. In fullscreen the bar fades with the controls.
+  Each master button reads: the author's label, then a monospaced readout of what the
+  label does not already say (format, picture height, bit depth: "2160p · 10-bit"), and,
+  when the device probe finds no HDR display, a plain note "屏幕可能不支持 HDR" on the
+  HDR masters, which stay selectable.
   Playback Info labels are Chinese; values keep their source spellings, and a field
   the CMS never recorded shows "—". A failed master states the problem in Chinese,
   keeps the decoder's message as a monospaced detail, and offers 重试.

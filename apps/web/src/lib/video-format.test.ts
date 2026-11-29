@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { applicationLabel, dolbyPlaybackLabel, dolbySourceLabel, masterFormatLabels, playbackFormat, resolveSourceFormat, sourceFormatLabel } from "./video-format";
+import { applicationLabel, dolbyPlaybackLabel, dolbySourceLabel, masterButtonDetail, masterFormatLabels, playbackFormat, resolveSourceFormat, sourceFormatLabel } from "./video-format";
 import { sanitizeSourceFormat, sourceFormatFromProbe, sourceFormatForPlayback } from "../../../../shared/video-source-format.cjs";
 import { getVideoProject, type VideoMaster } from "./directus";
 
@@ -60,5 +60,19 @@ describe("master format labels for cards and the video header", () => {
     expect(masterFormatLabels([master(1, "custom", { hls_video_range: null }), master(2, "sdr")])).toEqual(["SDR", "自定义"]);
     expect(masterFormatLabels([master(1, "custom")])).toEqual(["PQ HDR"]);
     expect(masterFormatLabels(null)).toEqual([]);
+  });
+});
+
+describe("master button detail line", () => {
+  it("adds size and depth, and names the format only when the label does not", () => {
+    const facts = { resolution_height: 2160, bit_depth: 10 };
+    expect(masterButtonDetail(master(1, "hdr10", { label: "HDR10 PQ", ...facts }))).toBe("2160p · 10-bit");
+    expect(masterButtonDetail(master(2, "hdr10", { label: "导演版", ...facts }))).toBe("HDR10 · 2160p · 10-bit");
+    expect(masterButtonDetail(master(3, "dolby_vision", { label: "dolby vision 8.4", resolution_height: 1080, bit_depth: null }))).toBe("1080p");
+  });
+
+  it("falls back to the format so the line is never empty", () => {
+    expect(masterButtonDetail(master(1, "sdr", { label: "SDR Rec.709", resolution_height: null, bit_depth: null }))).toBe("SDR");
+    expect(masterButtonDetail(master(2, "custom", { label: "试验", hls_video_range: null, resolution_height: null, bit_depth: 12 }))).toBe("自定义 · 12-bit");
   });
 });

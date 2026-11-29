@@ -4332,17 +4332,25 @@ body:has(main[data-route-status]) .create-menu {
   line-height: 1.2;
 }
 
+/* Second line: a readout (format when the label lacks it, height, bit depth), so it
+   uses the monospace numerals like every other measurement on the page. */
 .master-button small {
   color: var(--muted);
+  font-family: var(--font-mono);
   font-size: 0.75rem;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
-  line-height: 1;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
 }
 
 .master-button.active small {
-  color: var(--muted);
+  color: var(--text-secondary);
+}
+
+/* The device probe is a hint: a quiet sans note, no warning hue beside the picture. */
+.master-button small.master-caution {
+  color: var(--text-secondary);
+  font-family: inherit;
 }
 
 /* Master type indicator dot — neutral grays, no hue bias in reference environment */
