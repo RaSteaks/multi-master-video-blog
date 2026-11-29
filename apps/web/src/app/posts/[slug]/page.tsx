@@ -64,6 +64,9 @@ export default async function PostPage({ params }: PostPageProps) {
   const slugHeading = createSlugger();
   const tocItems = Array.from(markdownHeadings(content), heading => ({ ...heading, id: slugHeading(heading.text) }));
   const hasToc = tocItems.length > 0;
+  // On phones any list of two or more sections folds behind "目录 · N 节", so the
+  // first screen reaches the text; one section is short enough to show as is.
+  const tocCollapsible = tocItems.length > 1;
   const coverImageUrl = assetUrl(post.cover_image, "content-hero");
   const bgImageUrl = assetUrl(post.backgroundimage, "site-background");
   // Inline markdown images get intrinsic width/height to prevent layout shift.
@@ -101,7 +104,7 @@ export default async function PostPage({ params }: PostPageProps) {
           <aside
             className="article-toc"
             aria-label="文章目录"
-            data-collapsible={tocItems.length > 4}
+            data-collapsible={tocCollapsible}
           >
             {coverImageUrl ? (
               <Image
@@ -119,7 +122,7 @@ export default async function PostPage({ params }: PostPageProps) {
             <ArticleToc
               label={siteConfig.articleTocLabel}
               items={tocItems}
-              collapsible={tocItems.length > 4}
+              collapsible={tocCollapsible}
             />
           </aside>
 

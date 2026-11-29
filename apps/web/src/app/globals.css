@@ -6513,9 +6513,11 @@ body:has(main[data-route-status]) .create-menu {
       0 24px 70px -28px rgba(0, 0, 0, 0.65);
   }
 
+  /* The card's own padding spaces the title; the header's bottom margin would double it. */
   .article-content-grid > .content-glass > .page-header {
     order: -2;
     max-width: none;
+    margin-bottom: 0;
   }
 
   .article-content-grid > .content-glass > .article-neighbours {

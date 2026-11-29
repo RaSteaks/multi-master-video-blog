@@ -394,7 +394,10 @@ readout controls and the em-relative station signs use the `support*` radii.
   The existing viewport-bounded panel and its anchor remain unchanged. Reduced
   motion skips displacement and resizing and permits only a short fade.
 - `ArticleToc` owns the current-section marker and mobile collapse/anchor focus.
-  It changes colour without moving a marker and preserves router history state.
+  On phones (640px and below) any list of two or more sections folds behind
+  "目录 · N 节", and the title card drops its own bottom margin, so the first screen
+  reaches the article text. It changes colour without moving a marker and preserves
+  router history state.
   `ArticleReading.module.css` owns an optional article-only progress line; it is
   omitted without scroll-timeline support and under reduced motion. The footer
   and cover are not reading progress. `MarkdownAssetImage` adds a neutral, sized
