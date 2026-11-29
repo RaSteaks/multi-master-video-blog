@@ -50,8 +50,9 @@ export default async function PostsPage({
                       decoding="async"
                     />
                   ) : (
+                    // No cover: the frame carries the title, as the home film strip does.
                     <div className="media-placeholder" aria-hidden="true">
-                      文章
+                      <span>{post.title}</span>
                     </div>
                   )}
                 />

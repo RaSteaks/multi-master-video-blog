@@ -1537,17 +1537,29 @@ h3 {
   transition-duration: 100ms;
 }
 
+/* A coverless card's frame carries the work's title instead of a generic word. */
 .media-placeholder {
   display: grid;
   place-items: center;
+  padding: 24px;
   background:
     linear-gradient(135deg, rgb(var(--accent-rgb) / 0.08), transparent 55%),
     var(--surface-raised);
-  color: var(--muted);
+  color: var(--text-secondary);
+  font-size: 1.15rem;
   font-weight: 600;
-  font-size: 0.85rem;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  line-height: 1.4;
+  text-align: center;
+  text-wrap: balance;
+}
+
+.media-placeholder > span {
+  display: -webkit-box;
+  max-width: 18em;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
 }
 
 .content-card-copy {

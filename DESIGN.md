@@ -524,7 +524,8 @@ readout controls and the em-relative station signs use the `support*` radii.
   player's own master dots. Cards, the video meta line and the bar count only masters
   that can play (`isPlayableMaster`: verified, with a stream); while every master is
   still processing the meta reads "母版处理中". Covers are never zoomed on hover: the card lifts and the
-  picture holds. A coverless laboratory card names its host until its frame paints.
+  picture holds. A coverless laboratory card names its host until its frame paints. A coverless article
+  or video card shows its title in the frame, as the home film strip does.
 - The video page leads with the stage: title and a meta line (category, master count,
   date), then the master bar on the picture's top edge, then the frame. The
   description and tags follow the player like a wall label and fade with the other

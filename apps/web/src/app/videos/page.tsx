@@ -57,8 +57,9 @@ export default async function VideosPage({
                       decoding="async"
                     />
                   ) : (
+                    // No cover: the frame carries the title, as the home film strip does.
                     <div className="media-placeholder" aria-hidden="true">
-                      视频
+                      <span>{video.title}</span>
                     </div>
                   )}
                   footer={formats.length ? (
