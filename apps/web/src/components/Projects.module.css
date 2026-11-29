@@ -6,7 +6,7 @@
 .preview { position: relative; overflow: hidden; aspect-ratio: var(--project-preview-ratio, 16 / 10); background: var(--background); border-radius: var(--project-preview-radius, var(--radius-lg) var(--radius-lg) 0 0); }
 .preview > img { width: 100%; height: 100%; object-fit: cover; }
 .placeholder { height: 100%; display: grid; place-items: center; color: var(--muted); background: var(--surface-strong); }
-.placeholder span { font-size: 3rem; font-weight: 200; }
+.placeholder span { max-width: 100%; padding: 0 18px; color: var(--text-secondary); font-family: var(--font-mono); font-size: .9rem; overflow-wrap: anywhere; text-align: center; }
 .previewFrame { position: absolute; inset: 0; pointer-events: none; transition: opacity var(--motion-media-duration) var(--motion-ease); }
 .previewFrame iframe { display: block; border: 0; max-width: none; transform-origin: top left; pointer-events: none; }
 /* A pending navigation can be transparent, so keep the fallback visible beneath it. */

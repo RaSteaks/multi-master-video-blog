@@ -93,7 +93,7 @@ export function GaussianSplatEmbed({ config }: GaussianSplatEmbedProps) {
         className="gaussian-splat-viewport"
         ref={viewportRef}
         role="region"
-        aria-label={`${config.title} interactive 3D Gaussian splat`}
+        aria-label={`${config.title}：可交互的 3D 高斯泼溅场景`}
         aria-busy={active && renderState.phase === "loading"}
       >
         {!active ? (
@@ -101,7 +101,7 @@ export function GaussianSplatEmbed({ config }: GaussianSplatEmbedProps) {
             className="gaussian-splat-launch"
             onClick={activate}
             type="button"
-            aria-label={`Load interactive 3D scene: ${config.title}`}
+            aria-label={`载入 3D 场景：${config.title}`}
           >
             {config.poster ? (
               <Image src={config.poster} alt="" fill unoptimized loading="lazy" />
@@ -114,8 +114,8 @@ export function GaussianSplatEmbed({ config }: GaussianSplatEmbedProps) {
                 <PlayIcon />
               </span>
               <span>
-                <strong>Explore in 3D</strong>
-                <small>Click to load the interactive scene</small>
+                <strong>在 3D 中查看</strong>
+                <small>点击载入可交互的场景</small>
               </span>
             </span>
           </button>
@@ -131,9 +131,9 @@ export function GaussianSplatEmbed({ config }: GaussianSplatEmbedProps) {
               <div className="gaussian-splat-loading" role="status">
                 <span className="gaussian-splat-loading-mark" aria-hidden="true" />
                 <span>
-                  <strong>Loading splats</strong>
+                  <strong>正在载入场景</strong>
                   <small>
-                    {progressPercent > 0 ? `${progressPercent}%` : "Preparing renderer"}
+                    {progressPercent > 0 ? `${progressPercent}%` : "正在准备渲染器"}
                   </small>
                 </span>
               </div>
@@ -141,15 +141,14 @@ export function GaussianSplatEmbed({ config }: GaussianSplatEmbedProps) {
 
             {renderState.phase === "error" ? (
               <div className="gaussian-splat-error" role="alert">
-                <p className="eyebrow">3D scene unavailable</p>
-                <strong>Unable to load this Gaussian splat.</strong>
+                <strong>这个 3D 场景没能载入。</strong>
                 <small>{renderState.message}</small>
                 <div>
                   <button type="button" onClick={retry}>
-                    Retry
+                    重试
                   </button>
                   <a href={config.src} target="_blank" rel="noreferrer">
-                    Open source
+                    打开原始文件
                   </a>
                 </div>
               </div>
@@ -167,21 +166,21 @@ export function GaussianSplatEmbed({ config }: GaussianSplatEmbedProps) {
 
         {active && renderState.phase !== "error" ? (
           <div className="gaussian-splat-toolbar">
-            <span>Drag to orbit · Right-drag to pan · Scroll to zoom</span>
+            <span>拖动旋转 · 右键拖动平移 · 滚轮缩放</span>
             <button
               type="button"
               onClick={toggleFullscreen}
-              aria-label={isFullscreen ? "Exit full screen" : "View full screen"}
+              aria-label={isFullscreen ? "退出全屏" : "全屏查看"}
             >
               <FullscreenIcon active={isFullscreen} />
-              <span>{isFullscreen ? "Exit" : "Full screen"}</span>
+              <span>{isFullscreen ? "退出全屏" : "全屏"}</span>
             </button>
           </div>
         ) : null}
       </div>
 
       <figcaption>
-        <span>Interactive Gaussian Splat</span>
+        <span>可交互的 3D 高斯泼溅</span>
         <span>SOG / PLY · WebGL</span>
       </figcaption>
     </figure>

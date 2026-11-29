@@ -45,7 +45,7 @@ export default async function AboutPage() {
     const cover = coverUrl && {
       className: "hero-media about-cover",
       src: coverUrl,
-      alt: `Cover image for ${cmsPost.title}`,
+      alt: `${cmsPost.title} 的封面`,
       loading: "eager",
       decoding: "async",
       fetchPriority: "high",
@@ -65,9 +65,6 @@ export default async function AboutPage() {
         <main className="shell article-shell">
           <div className="content-glass">
             <header className="page-header about-header">
-              <p className="eyebrow">
-                {cmsPost.category || siteConfig.about.eyebrow}
-              </p>
               <h1>{cmsPost.title}</h1>
               <SupportEntry />
             </header>
@@ -95,7 +92,6 @@ export default async function AboutPage() {
     <main className="shell article-shell">
       <div className="content-glass">
         <header className="page-header about-header">
-          <p className="eyebrow">{about.eyebrow}</p>
           <h1>{about.title}</h1>
           {about.summary ? <p className="summary">{about.summary}</p> : null}
           <SupportEntry />
@@ -135,7 +131,6 @@ function SupportEntry() {
 // ── Local file fallback ───────────────────────────────────────────────────────
 
 type AboutMarkdown = {
-  eyebrow: string;
   title: string;
   summary: string;
   content: string;
@@ -170,7 +165,6 @@ function parseAboutMarkdown(markdown: string): AboutMarkdown {
   const { frontmatter, content } = splitFrontmatter(markdown);
 
   return {
-    eyebrow: frontmatter.eyebrow || siteConfig.about.eyebrow,
     title: frontmatter.title || siteConfig.about.title,
     summary: frontmatter.summary || siteConfig.about.summary,
     content: content.trim() || fallbackAbout().content,
@@ -179,7 +173,6 @@ function parseAboutMarkdown(markdown: string): AboutMarkdown {
 
 function fallbackAbout(): AboutMarkdown {
   return {
-    eyebrow: siteConfig.about.eyebrow,
     title: siteConfig.about.title,
     summary: siteConfig.about.summary,
     content: [

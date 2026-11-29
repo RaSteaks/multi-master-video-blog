@@ -713,22 +713,27 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       <section className="upload-panel">
         <h2>{t.access}</h2>
         <AuthorCredential token={token}><div className="upload-grid">
-          <label className="upload-wide">
-            {t.uploadToken}
-            <input
-              type={showToken ? "text" : "password"}
-              value={token}
-              onChange={(event) => setToken(event.target.value)}
-              autoComplete="off"
-              disabled={!hydrated}
-              placeholder="UPLOAD_API_TOKEN"
-              required={!author.author}
-            />
-          </label>
-          <button className="upload-token-toggle" type="button" disabled={!hydrated}
-            aria-pressed={showToken} onClick={() => setShowToken(value => !value)}>
-            {lang === "zh" ? (showToken ? "隐藏令牌" : "显示令牌") : (showToken ? "Hide token" : "Show token")}
-          </button>
+          <div className="upload-wide upload-token-field">
+            <label htmlFor="upload-token">{t.uploadToken}</label>
+            <div className="token-field">
+              <input
+                id="upload-token"
+                type={showToken ? "text" : "password"}
+                value={token}
+                onChange={(event) => setToken(event.target.value)}
+                autoComplete="off"
+                disabled={!hydrated}
+                placeholder={lang === "zh" ? "粘贴上传令牌" : "Paste the upload token"}
+                required={!author.author}
+              />
+              <button className="token-field-toggle" type="button" disabled={!hydrated}
+                aria-pressed={showToken}
+                aria-label={lang === "zh" ? (showToken ? "隐藏令牌" : "显示令牌") : (showToken ? "Hide token" : "Show token")}
+                onClick={() => setShowToken(value => !value)}>
+                {lang === "zh" ? (showToken ? "隐藏" : "显示") : (showToken ? "Hide" : "Show")}
+              </button>
+            </div>
+          </div>
         </div></AuthorCredential>
       </section>
 

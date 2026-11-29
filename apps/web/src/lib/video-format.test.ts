@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { applicationLabel, dolbyPlaybackLabel, dolbySourceLabel, playbackFormat, resolveSourceFormat, sourceFormatLabel } from "./video-format";
+import { applicationLabel, dolbyPlaybackLabel, dolbySourceLabel, masterFormatLabels, playbackFormat, resolveSourceFormat, sourceFormatLabel } from "./video-format";
 import { sanitizeSourceFormat, sourceFormatFromProbe, sourceFormatForPlayback } from "../../../../shared/video-source-format.cjs";
 import { getVideoProject, type VideoMaster } from "./directus";
 
@@ -47,5 +47,18 @@ describe("source vs playback display", () => {
     const result=await getVideoProject("fixture");
     expect(result?.masters?.[0].source_format?.dolbyVision.storage).toEqual(["isxd"]);
     expect(JSON.stringify(result)).not.toMatch(/private|source_probe_json|notes/);
+  });
+});
+
+describe("master format labels for cards and the video header", () => {
+  it("lists each playback format once, SDR first, whatever order the masters arrive in", () => {
+    const masters = [master(1, "dolby_vision"), master(2, "hdr10"), master(3, "sdr"), master(4, "hdr10"), master(5, "hlg")];
+    expect(masterFormatLabels(masters)).toEqual(["SDR", "HDR10", "HLG", "Dolby Vision"]);
+  });
+
+  it("names a custom range by its signal and an unnamed one in Chinese, after the known formats", () => {
+    expect(masterFormatLabels([master(1, "custom", { hls_video_range: null }), master(2, "sdr")])).toEqual(["SDR", "自定义"]);
+    expect(masterFormatLabels([master(1, "custom")])).toEqual(["PQ HDR"]);
+    expect(masterFormatLabels(null)).toEqual([]);
   });
 });

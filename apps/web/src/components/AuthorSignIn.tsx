@@ -42,16 +42,20 @@ export function AuthorSignIn({ onClose, onSuccess }: { onClose: () => void; onSu
           <button type="button" className="album-icon-button" aria-label="关闭登录框" onClick={onClose}>×</button>
         </header>
         <form noValidate onSubmit={submit} className="album-form">
-          <label className="album-field" htmlFor={`${id}-token`}>
-            <span>上传令牌</span>
-            <input ref={input} id={`${id}-token`} name="password" type={visible ? "text" : "password"}
-              autoComplete="current-password" spellCheck={false} value={token} maxLength={512}
-              onChange={event => setToken(event.target.value)} aria-invalid={Boolean(error)}
-              aria-describedby={`${id}-help ${id}-error`} />
-          </label>
-          <button type="button" className="album-action-button" aria-pressed={visible} onClick={() => setVisible(!visible)}>
-            {visible ? "隐藏令牌" : "显示令牌"}
-          </button>
+          <div className="album-field">
+            <label htmlFor={`${id}-token`}>上传令牌</label>
+            <div className="token-field">
+              <input ref={input} id={`${id}-token`} name="password" type={visible ? "text" : "password"}
+                autoComplete="current-password" spellCheck={false} value={token} maxLength={512}
+                placeholder="粘贴上传令牌"
+                onChange={event => setToken(event.target.value)} aria-invalid={Boolean(error)}
+                aria-describedby={`${id}-help ${id}-error`} />
+              <button type="button" className="token-field-toggle" aria-pressed={visible}
+                aria-label={visible ? "隐藏令牌" : "显示令牌"} onClick={() => setVisible(!visible)}>
+                {visible ? "隐藏" : "显示"}
+              </button>
+            </div>
+          </div>
           <p id={`${id}-help`} className="album-inline-note">登录有效期为 6 小时。令牌仅用于本次验证，不会写入本站的浏览器存储。</p>
           <p id={`${id}-error`} className="author-sign-in-error" role="status">{error}</p>
           <button type="submit" className="album-action-button album-submit" disabled={busy} aria-busy={busy}>{busy ? "正在登录…" : "登录"}</button>

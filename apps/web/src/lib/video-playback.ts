@@ -19,10 +19,10 @@ export function playbackErrorMessage(error: unknown) {
       return error.message;
     }
     if ("code" in error && typeof error.code === "number") {
-      return `Playback failed (Shaka ${error.code}).`;
+      return `播放失败（Shaka 错误 ${error.code}）。`;
     }
   }
-  return "Playback failed for this master.";
+  return "这个母版播放失败。";
 }
 
 export function getDefaultMaster<T extends PlaybackMaster>(masters: T[]) {

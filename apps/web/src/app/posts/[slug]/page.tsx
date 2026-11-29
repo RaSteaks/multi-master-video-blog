@@ -1,4 +1,5 @@
 import Image from "next/image";
+import Link from "next/link";
 import { notFound } from "next/navigation";
 import {
   Children,
@@ -13,14 +14,18 @@ import { ArticleAnchors } from "@/components/ArticleAnchors";
 import { ArticleToc } from "@/components/ArticleToc";
 import readingStyles from "@/components/ArticleReading.module.css";
 import { BackLink } from "@/components/BackLink";
+import { CodeBlock } from "@/components/CodeBlock";
 import { AnalyticsTracker } from "@/components/AnalyticsTracker";
 import { GaussianSplatEmbed } from "@/components/GaussianSplatEmbed";
+import { calendarDate } from "@/lib/calendar-date";
 import {
   assetIdsFromMarkdown,
   assetUrl,
   getAssetDimensions,
   getPost,
+  getPostNeighbours,
   type AssetDimensions,
+  type Post,
 } from "@/lib/directus";
 import { parseGaussianSplatConfig } from "@/lib/gaussian-splat";
 import { ATX_HEADING, cleanHeadingText, markdownHeadings } from "@/lib/markdown-headings";
@@ -66,6 +71,14 @@ export default async function PostPage({ params }: PostPageProps) {
     assetIdsFromMarkdown(content),
   );
   const markdownComponents = createMarkdownComponents(assetDimensions, content);
+  const neighbours = await getPostNeighbours(post.slug);
+  const header = (
+    <header className="page-header article-header">
+      <h1 data-vt="title">{post.title}</h1>
+      <ArticleMeta post={post} />
+    </header>
+  );
+  const ending = <ArticleNeighbours {...neighbours} />;
 
   return (
     <>
@@ -87,7 +100,7 @@ export default async function PostPage({ params }: PostPageProps) {
           {/* TOC: standalone frosted glass card, sticky beside the article */}
           <aside
             className="article-toc"
-            aria-label="Article table of contents"
+            aria-label="文章目录"
             data-collapsible={tocItems.length > 4}
           >
             {coverImageUrl ? (
@@ -95,7 +108,7 @@ export default async function PostPage({ params }: PostPageProps) {
                 className="article-toc-cover"
                 data-vt="cover"
                 src={coverImageUrl}
-                alt={`Cover image for ${post.title}`}
+                alt={`${post.title} 的封面`}
                 width={640}
                 height={360}
                 unoptimized
@@ -111,31 +124,26 @@ export default async function PostPage({ params }: PostPageProps) {
           </aside>
 
           <div className="content-glass">
-            <header className="page-header">
-              <p className="eyebrow">{post.category || "Article"}</p>
-              <h1 data-vt="title">{post.title}</h1>
-            </header>
+            {header}
 
             <article className={`markdown-body ${readingStyles.body}`}>
               <MarkdownContent components={markdownComponents}>
                 {content}
               </MarkdownContent>
             </article>
+            {ending}
           </div>
         </div>
       ) : (
         <div className="content-glass">
-          <header className="page-header">
-            <p className="eyebrow">{post.category || "Article"}</p>
-            <h1 data-vt="title">{post.title}</h1>
-          </header>
+          {header}
 
           {coverImageUrl ? (
             <Image
               className="hero-media"
               data-vt="cover"
               src={coverImageUrl}
-              alt={`Cover image for ${post.title}`}
+              alt={`${post.title} 的封面`}
               width={1600}
               height={900}
               unoptimized
@@ -149,6 +157,7 @@ export default async function PostPage({ params }: PostPageProps) {
               {content}
             </MarkdownContent>
           </article>
+          {ending}
         </div>
       )}
     </main>
@@ -193,9 +202,8 @@ function markdownPreComponent({
     if (!result.ok) {
       return (
         <div className="gaussian-splat-config-error" role="note">
-          <p className="eyebrow">3DGS configuration</p>
-          <strong>This interactive scene could not be rendered.</strong>
-          <small>{result.error}</small>
+          <strong>这个 3DGS 交互场景无法显示。</strong>
+          <small>配置有误：{result.error}</small>
         </div>
       );
     }
@@ -203,7 +211,59 @@ function markdownPreComponent({
     return <GaussianSplatEmbed config={result.config} />;
   }
 
-  return <pre {...props}>{children}</pre>;
+  const language = isValidElement<{ className?: string }>(codeNode)
+    ? codeNode.props.className?.match(/(?:^|\s)language-([\w+#.-]+)/)?.[1]
+    : undefined;
+  return <CodeBlock language={language} {...props}>{children}</CodeBlock>;
+}
+
+/** Category, publication and revision dates, and tags, under the article title. */
+function ArticleMeta({ post }: { post: Post }) {
+  const published = calendarDate(post.created_at);
+  const updated = calendarDate(post.updated_at);
+  const tags = post.tags?.filter(Boolean) ?? [];
+  if (!post.category && !published && !tags.length) return null;
+  return (
+    <div className="article-meta">
+      <p className="meta-line">
+        {post.category}
+        {post.category && published ? " · " : null}
+        {published ? <><time dateTime={published}>{published}</time> 发布</> : null}
+        {updated && updated !== published ? <> · <time dateTime={updated}>{updated}</time> 更新</> : null}
+      </p>
+      {tags.length ? (
+        <ul className="article-tags" aria-label="标签">
+          {tags.map((tag) => <li key={tag}>{tag}</li>)}
+        </ul>
+      ) : null}
+    </div>
+  );
+}
+
+/** Where to go after the last paragraph: the articles either side in the list's order. */
+function ArticleNeighbours({ previous, next }: {
+  previous: Pick<Post, "title" | "slug"> | null;
+  next: Pick<Post, "title" | "slug"> | null;
+}) {
+  return (
+    <nav className="article-neighbours" aria-label="继续阅读">
+      {previous ? (
+        <Link href={`/posts/${previous.slug}`} rel="prev">
+          <span>上一篇</span>
+          <strong>{previous.title}</strong>
+        </Link>
+      ) : null}
+      {next ? (
+        <Link href={`/posts/${next.slug}`} rel="next">
+          <span>下一篇</span>
+          <strong>{next.title}</strong>
+        </Link>
+      ) : null}
+      <Link className="article-neighbours-index" href="/posts">
+        <span>全部文章</span>
+      </Link>
+    </nav>
+  );
 }
 
 function headingComponent(

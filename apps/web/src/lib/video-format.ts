@@ -8,6 +8,24 @@ export function playbackFormat(master: Pick<VideoMaster, "type" | "hls_video_ran
   return { sdr: "SDR", hdr10: "HDR10", hlg: "HLG", dolby_vision: "Dolby Vision", custom: master.hls_video_range === "PQ" ? "PQ HDR" : master.hls_video_range || "Custom" }[master.type] || "Unknown";
 }
 
+const FORMAT_ORDER = ["SDR", "HDR10", "HLG", "Dolby Vision"];
+
+/**
+ * The distinct formats a project's masters play as, SDR first, for list cards and the
+ * video header. Format names stay the source labels; only an unnamed custom range is Chinese.
+ */
+export function masterFormatLabels(masters: ReadonlyArray<Pick<VideoMaster, "type" | "hls_video_range">> | null | undefined) {
+  const labels = new Set((masters ?? []).map((master) => {
+    const label = playbackFormat(master);
+    return label === "Custom" || label === "Unknown" ? "自定义" : label;
+  }));
+  const rank = (label: string) => {
+    const index = FORMAT_ORDER.indexOf(label);
+    return index === -1 ? FORMAT_ORDER.length : index;
+  };
+  return [...labels].sort((left, right) => rank(left) - rank(right));
+}
+
 export function sourceFormatLabel(input: unknown, lang: Lang = "zh") {
   const source = sanitizeSourceFormat(input);
   if (!source) return lang === "zh" ? "源格式未记录" : "Source format not recorded";

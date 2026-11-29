@@ -2,6 +2,7 @@ import { notFound } from "next/navigation";
 import { BackLink } from "@/components/BackLink";
 import { AnalyticsTracker } from "@/components/AnalyticsTracker";
 import { MediaPlayer } from "@/components/MediaPlayer";
+import { calendarDate } from "@/lib/calendar-date";
 import { assetUrl, getVideoProject } from "@/lib/directus";
 import { siteConfig } from "@/lib/site-config";
 
@@ -37,21 +38,27 @@ export default async function VideoPage({ params }: VideoPageProps) {
 
   const poster = assetUrl(video.cover_image, "content-hero");
   const masterCount = video.masters?.length || 0;
+  const date = calendarDate(video.created_at);
 
   return (
     <main className="shell page-stack video-detail">
       <BackLink href="/videos" label="返回视频" />
       <AnalyticsTracker itemType="video" itemId={video.id} />
       <header className="page-header video-title">
-        <p className="eyebrow">{video.category || "Video"}</p>
         <h1 data-vt="title">{video.title}</h1>
+        <div className="video-title-meta">
+          <p className="meta-line">
+            {video.category ? <>{video.category} · </> : null}
+            {masterCount ? <><data value={masterCount}>{masterCount}</data> 个母版</> : "还没有母版"}
+            {date ? <> · <time dateTime={date}>{date}</time></> : null}
+          </p>
+        </div>
         {video.description ? (
           <p className="summary">{video.description}</p>
         ) : null}
-        <p className="meta-line">
-          {masterCount} video master{masterCount !== 1 ? "s" : ""}
-          {video.tags?.length ? <> · {video.tags.join(", ")}</> : null}
-        </p>
+        {video.tags?.length ? (
+          <p className="video-title-tags">标签：{video.tags.join("、")}</p>
+        ) : null}
       </header>
 
       {/* Bind follow-up uploads to this project's stable ID instead of re-entering its metadata. */}

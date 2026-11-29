@@ -151,7 +151,7 @@ async function main() {
     pass("real pointer playback idles despite video focus; keyboard focus stays visible; fullscreen toolbar fades and exits");
 
     await page.goto(`${fixture.url}/videos/phase6-manual`, { waitUntil: "networkidle" });
-    await page.getByText("No compatible master was confirmed. Select a version manually.", { exact: true }).waitFor();
+    await page.getByText("没有确认到这台设备能直接播放的母版，请手动选择一个版本。", { exact: true }).waitFor();
     await page.getByRole("button", { name: "手动母版", exact: true }).click();
     await page.waitForFunction(() => document.querySelector("video")?.readyState >= 2);
     await page.locator("video").evaluate(video => { video.muted = true; video.loop = true; });
@@ -161,9 +161,9 @@ async function main() {
     pass("manual selection after capability rejection rebinds the viewing listeners");
 
     await page.goto(`${fixture.url}/videos/phase6-retry?t=4`, { waitUntil: "networkidle" });
-    await page.getByRole("button", { name: "Retry playback", exact: true }).waitFor();
+    await page.getByRole("button", { name: "重试播放", exact: true }).waitFor();
     failRetry = false;
-    await page.getByRole("button", { name: "Retry playback", exact: true }).click();
+    await page.getByRole("button", { name: "重试播放", exact: true }).click();
     await page.waitForFunction(() => { const video = document.querySelector("video"); return video?.readyState >= 2 && Math.abs(video.currentTime - 4) < 0.5; });
     pass("initial load failure and explicit retry retain the timestamp link");
 

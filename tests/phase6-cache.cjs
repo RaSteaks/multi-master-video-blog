@@ -150,7 +150,9 @@ async function verifyStreamedStrip(fixture, observe) {
         assert.equal(await page.locator(".home-contact-slot a:visible").count(), 0, "The timeline has no navigation placeholder.");
         if (scenario === "no-script") {
           const hrefs = await categories.locator("a:visible").evaluateAll(links => links.map(link => link.getAttribute("href")));
-          for (const href of ["/posts", "/videos", "/albums", "/project"]) assert.ok(hrefs.includes(href));
+          for (const href of ["/posts", "/videos", "/albums"]) assert.ok(hrefs.includes(href));
+          // The laboratory has its own entry beside the social links rather than a second one in the index.
+          assert.equal(await page.locator(".home-action-row a[href='/project']:visible").count(), 1);
         }
         gate.resolve();
         await page.waitForLoadState("load");

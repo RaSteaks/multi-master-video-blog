@@ -7,6 +7,14 @@ colors:
   overlay: "#252C34"
   text: "#E2E8EE"
   secondary: "#9AAABB"
+  muted: "#7C8B9C"
+  surfaceRaised: "#1E2328"
+  surfaceStrong: "#1A1F24"
+  line: "#222A32"
+  accentSecondary: "#4890C2"
+  danger: "#D45252"
+  warning: "#D4922A"
+  success: "#3DA87A"
   liquidBase: "#000000"
   liquidDefault: "#82868A"
   lineLight: "#2C3840"
@@ -23,6 +31,13 @@ typography:
   mono:
     fontFamily: '"JetBrains Mono", "IBM Plex Mono", ui-monospace, Consolas, monospace'
 rounded:
+  sm: 4px
+  md: 6px
+  lg: 10px
+  panel: 16px
+  glass: 20px
+  card: 24px
+  pill: 999px
   swatch: 8px
   preview: 4px
   supportPlate: 10px
@@ -37,6 +52,9 @@ rounded:
 This Chinese-language media blog uses a restrained dark reference-room visual
 identity. Appearance settings are a compact utility panel, with immediate preview
 and browser-local preferences. Preserve the existing typography and layout.
+Visitor-facing copy, status messages and screen-reader labels are Chinese; format
+and standard names (SDR, HDR10, HLG, Dolby Vision, PQ, BT.2020) stay as the source
+labels.
 
 ## Colors
 
@@ -49,7 +67,11 @@ HSV and saved colors affect only the flowing blobs, without white mixing.
 Black dye blends into the black surround; the default dye is neutral gray.
 WebGL composites dye onto opaque black before browser blur/compositing.
 Controls retain their dark surfaces and readable labels. Hairlines use
-`--line-light`. The standalone `/support` snapshot adds support-only roles:
+`--line-light`. Text a reader must read meets 4.5:1: `--text-secondary` for
+navigation, descriptions and empty states; `--muted` (#7C8B9C, 4.5:1 on the
+background, surface and raised surface) is the quietest text role, for captions
+and counters only. Header links use `--text-secondary` so they hold 5.4:1 over the
+brightest liquid blob. The standalone `/support` snapshot adds support-only roles:
 a softer body-copy reading tone, dimmed track and label tones for the route ahead,
 one raised zone fill, and a single focus blue reserved for "you are here". Colour is
 otherwise allowed in only two roles: line identity (amber playback line, green
@@ -58,9 +80,19 @@ itself the data in the station figures, shown as labelled sRGB approximations.
 
 ## Typography
 
-Use the existing `--font-sans` and `--font-mono` families. Chinese labels describe
-actions; HEX and numeric readouts use the monospace family. Do not introduce fonts
-for individual settings.
+Use the existing `--font-sans` and `--font-mono` families. No font files ship with the
+site: Inter and JetBrains Mono apply where installed, otherwise each platform's UI
+and monospace faces; the stacks name PingFang SC, Hiragino Sans GB, Microsoft YaHei
+and Noto Sans CJK SC so Chinese resolves the same way on every platform. Chinese
+labels describe actions; HEX, dates, counts and numeric readouts use the monospace
+family with tabular figures. Do not introduce fonts for individual settings; the
+one exception is the author-only `/write` editorial desk (below).
+
+Chinese text is never set below 12px (0.75rem) on public pages, and display
+headings keep near-zero tracking (-0.01em), because CJK glyphs fill their em square.
+Headings carry no kicker or eyebrow label above them: a list title is followed by a
+one-line lead, and a detail title by its meta line (category, dates, counts).
+Quotations use indent and a hairline, never italic, since Chinese faces have none.
 
 ## Layout
 
@@ -150,8 +182,10 @@ readout controls and the em-relative station signs use the `support*` radii.
   requests. A figure's status line has a fixed height so scrubbing never shifts the
   page; reduced motion shows each figure's final frame; without JavaScript the
   figures stay hidden and the text carries every fact. Native disclosures hold format details and
-  troubleshooting. Home places Support immediately below Info; both About render paths
-  link to it. `data-native-navigation` keeps these document links outside route wipes.
+  troubleshooting. Home places Support immediately below About; both About render paths
+  link to it, and the player links its HDR warning to `#playback-select` and its SDR
+  fallback notice to `#playback-recover`. `data-native-navigation` keeps these
+  document links outside route wipes.
 
 - The `/project` laboratory reuses the reference-room palette and type. Its two-column
   desktop / single-column mobile default remains available alongside six author-owned
@@ -478,6 +512,43 @@ readout controls and the em-relative station signs use the `support*` radii.
   Playback Info, which retains stream technical details and device capabilities.
   Unknown provenance never changes playback capability detection or claims validation.
 
+- List pages share `ListHeader`: the title, then a single-line lead (kept to one
+  line at phone width so every list starts its content at one height). Lists show 24
+  works per page with plain `?page=N` links (`ListPagination`), so every page has a
+  stable URL and works without JavaScript. Card meta lines carry the category and the
+  YYYY-MM-DD added date as stored (`calendarDate`); video cards add their master
+  formats as neutral monospaced chips (`masterFormatLabels`), never hued, like the
+  player's own master dots. Covers are never zoomed on hover: the card lifts and the
+  picture holds. A coverless laboratory card names its host until its frame paints.
+- The video page header is compact: title, then a meta line (category, master count,
+  date), the description and tags. The master bar sits on the
+  picture's top edge, above the frame, so the comparison this page exists for is in
+  the first screen; on desktop the player is sized by the window height so the bar
+  and the whole frame fit together. In fullscreen the bar fades with the controls.
+  Playback Info labels are Chinese; values keep their source spellings, and a field
+  the CMS never recorded shows "—". A failed master states the problem in Chinese,
+  keeps the decoder's message as a monospaced detail, and offers 重试.
+- Articles: under the title, the meta line (category · published · updated) and tag
+  chips; after the last paragraph, the previous and next articles in the `/posts`
+  order and a link to the whole list. Code blocks carry their language and a copy
+  action that selects the code where the Clipboard API is unavailable. A Markdown
+  image title becomes its caption. In one column (960px and below) the glass panel
+  dissolves into its parts (`display: contents`) so the order is title, contents
+  card, body, each part keeping the glass.
+- Album detail uses `BackLink` ("返回相簿") like the other detail pages, and a meta line
+  of photo count, HDR pairs and film stocks under its title. Visitors see only the
+  frame number for an untitled photo; the author still sees "未命名照片".
+- `app/not-found.tsx` and `app/error.tsx` keep the site chrome and say what happened
+  in Chinese, with the sections as ways back; the error page retries the segment and
+  shows the digest as a small reference for the author. Page tools hide on both.
+- Secret fields (author sign-in, upload) are one `.token-field` control with the
+  show/hide toggle attached on the right; placeholders describe the action, never an
+  environment variable name.
+- `/write` keeps its own editorial desk on purpose: a serif display face (Iowan Old
+  Style, Noto Serif SC, Songti SC), numbered panels and a decorative ring. This is an
+  author-only exception to the single type system; public pages never borrow it.
+- Phones (640px and below) hide the header nav icons so the five sections fit without
+  scrolling; coarse pointers get 44px targets on the header, home index and contents.
 - `AppearanceControl` owns the non-modal appearance panel and tab keyboard behavior.
 - `HsvPicker` owns the shared saturation/value plane, hue slider and numeric fields.
 - `LiquidSettings` owns disclosure and slot feedback, including a one-step undo.
@@ -490,6 +561,10 @@ readout controls and the em-relative station signs use the `support*` radii.
   variables are never inputs to liquid colors.
 
 ## Do's and Don'ts
+
+Do keep visitor-facing copy Chinese, text a reader must read at 4.5:1, and Chinese
+text at 12px or larger. Don't put kicker labels above headings, italicise Chinese,
+zoom covers on hover, or add hue next to a picture.
 
 Keep default gray immutable and preserve collections when resetting backgrounds.
 Use native controls, visible focus and explicit save/overwrite/clear labels.

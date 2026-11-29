@@ -1335,11 +1335,12 @@ export function ArticleEditor() {
                   type={showToken ? "text" : "password"}
                   value={token}
                   onChange={(event) => setToken(event.target.value)}
-                  placeholder="ARTICLE_API_TOKEN"
+                  placeholder="粘贴文章令牌"
                   autoComplete="off"
                   aria-invalid={attempted && !canAuthorize(token, "article")}
                 />
-                <button type="button" onClick={() => setShowToken((value) => !value)}>
+                <button type="button" aria-pressed={showToken} aria-label={showToken ? "隐藏令牌" : "显示令牌"}
+                  onClick={() => setShowToken((value) => !value)}>
                   {showToken ? "隐藏" : "显示"}
                 </button>
               </div>

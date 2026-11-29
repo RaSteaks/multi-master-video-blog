@@ -23,6 +23,7 @@ import {
   type ManagedPhoto,
 } from "@/lib/album-management";
 import { ActionMenu } from "@/components/ActionMenu";
+import { BackLink } from "@/components/BackLink";
 import { SortableGrid } from "@/components/SortableGrid";
 import { albumLayoutScript, justifyRows, readAlbumGridMetrics, type AlbumGridMetrics } from "@/lib/album-layout";
 import { canAuthorize, requestAuthorSignIn, useAuthorDevice, useAuthorSession } from "@/lib/author-session";
@@ -161,6 +162,7 @@ export function AlbumGallery({
   const photos = visibleAlbum.photos;
   const publishedCount = photos.filter((photo) => photo.published).length;
   const hdrCount = photos.filter((photo) => photo.hdrImage).length;
+  const filmSummary = summarizeFilmStocks(photos);
 
   const ratioOf = (photo: GalleryPhoto) => photo.width && photo.height
     ? photo.width / photo.height
@@ -392,15 +394,15 @@ export function AlbumGallery({
       className={`${embedded ? "album-manager-workspace " : "shell page-stack "}album-detail`}
     >
       {!embedded ? <Suspense fallback={null}><AlbumUploadRequest onRequest={openUpload} /></Suspense> : null}
+      {!embedded ? <BackLink href="/albums" label="返回相簿" /> : null}
       <header className="album-detail-header">
         <div>
-          {!embedded ? (
-            <Link className="album-back-link" href="/albums">
-              <span aria-hidden="true">←</span> 返回接触印样
-            </Link>
-          ) : null}
-          <p className="eyebrow">Album / {visibleAlbum.slug}</p>
           <TitleElement>{visibleAlbum.title}</TitleElement>
+          <p className="meta-line album-detail-meta">
+            <data value={photos.length}>{photos.length}</data> 张照片
+            {hdrCount ? <> · <data value={hdrCount}>{hdrCount}</data> 组 HDR</> : null}
+            {filmSummary ? <> · {filmSummary}</> : null}
+          </p>
           {visibleAlbum.description ? (
             <p className="summary">{visibleAlbum.description}</p>
           ) : null}
@@ -647,7 +649,8 @@ export function AlbumGallery({
                     <span className="album-photo-number" aria-hidden="true">
                       {String(index + 1).padStart(2, "0")}
                     </span>
-                    <p>{photo.caption || photo.altText || "未命名照片"}</p>
+                    {/* Visitors see the number alone for an untitled photo; the author sees the gap. */}
+                    <p>{photo.caption || photo.altText || (managedAlbum ? "未命名照片" : "")}</p>
                     {/* Management uses the HDR badge on the image, leaving narrow
                         portrait captions enough room for their action button. */}
                     {photo.hdrImage && !managedAlbum ? <span>SDR + HDR</span> : null}
@@ -987,8 +990,8 @@ function PhotoEditDialog({
       >
         <header className="album-dialog-header">
           <div>
-            <p className="eyebrow">Photo {photo.id}</p>
             <h2 id={headingId}>编辑照片信息</h2>
+            <p className="album-dialog-subtitle">照片 #{photo.id}</p>
           </div>
           <button
             className="album-icon-button"
@@ -1025,7 +1028,6 @@ function PhotoEditDialog({
         >
           <header>
             <div>
-              <p className="eyebrow">Photo version</p>
               <h3 id={hdrHeadingId}>
                 {photo.hdrImage ? "替换 HDR 版本" : "手动配对 HDR"}
               </h3>
@@ -2062,7 +2064,7 @@ function PhotoLightbox({
             </span>
           </div>
           <figcaption className={styles.chrome}>
-            <p>{photo.caption || photo.altText || "未填写说明"}</p>
+            <p>{photo.caption || photo.altText}</p>
             {photo.filmStock ? (
               <small>
                 {photo.filmStock} · {photo.filmProcess?.toUpperCase()} ·{" "}
@@ -2071,7 +2073,7 @@ function PhotoLightbox({
             ) : photo.hdrImage || photo.hlgImage ? (
               <small>
                 当前：{activeRange} · HDR{" "}
-                {photo.hdrPrimaries || "wide gamut"}
+                {photo.hdrPrimaries || "广色域"}
               </small>
             ) : (
               <small>SDR 原片</small>
@@ -2184,4 +2186,13 @@ function SlidersIcon() {
       <circle cx="16" cy="18" r="2" />
     </svg>
   );
+}
+
+/** The film stocks an album was shot on, for its header: one or two names, then a count. */
+function summarizeFilmStocks(photos: ReadonlyArray<{ filmStock?: string | null; filmFrameFormat?: string | null }>) {
+  const stocks = [...new Set(photos.map((photo) => photo.filmStock?.trim()).filter((stock): stock is string => Boolean(stock)))];
+  if (!stocks.length) return "";
+  if (stocks.length > 2) return `${stocks.slice(0, 2).join(" / ")} 等 ${stocks.length} 种胶片`;
+  const formats = [...new Set(photos.map((photo) => photo.filmFrameFormat?.trim()).filter(Boolean))];
+  return [stocks.join(" / "), formats.length === 1 ? formats[0] : ""].filter(Boolean).join(" · ");
 }

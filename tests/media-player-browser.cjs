@@ -186,8 +186,8 @@ let base;
     // The local preview clip is 2 s long, so positions stay inside it.
     await seekTo(p, 1.2);
     const mark = await now(p);
-    await p.getByRole("button", { name: "Switch to SDR B (sdr)" }).click();
-    assert.equal(await p.getByRole("button", { name: "Switch to SDR B (sdr)" }).getAttribute("aria-pressed"), "true");
+    await p.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
+    assert.equal(await p.getByRole("button", { name: "切换到 SDR B（SDR）" }).getAttribute("aria-pressed"), "true");
     assert.equal(await p.locator(".player-frame canvas").getAttribute("data-visible"), "true", "outgoing SDR frame is held");
     await p.waitForTimeout(90);
     assert.notEqual(await p.locator('.player-frame p[aria-hidden="true"]').getAttribute("data-visible"), "true", "no hint before the threshold");
@@ -213,7 +213,7 @@ let base;
 
     // Fast completion: no busy hint flashes.
     const fast = await now(p);
-    await p.getByRole("button", { name: "Switch to SDR A (sdr)" }).click();
+    await p.getByRole("button", { name: "切换到 SDR A（SDR）" }).click();
     await settle(p, "SDR A");
     const fastChips = (await events(p, fast)).filter((event) => event.type === "chip" && event.detail.visible);
     const busy = fastChips.filter((event) => event.detail.text.startsWith("正在"));
@@ -299,7 +299,7 @@ let base;
   {
     const { context, page: p } = await newPage();
     await seekTo(p, 1.2);
-    await p.getByRole("button", { name: "Switch to SDR B (sdr)" }).click();
+    await p.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
     await p.waitForTimeout(100);
     // B is already active but still loading: 1→2 must replace the invalidated B
     // request even though the batch ends with the same rendered master id.
@@ -325,7 +325,7 @@ let base;
         return new Promise(() => {});
       };
     });
-    await p.getByRole("button", { name: "Switch to SDR B (sdr)" }).click();
+    await p.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
     await p.waitForFunction(() => window.__pendingPlayStarted, null, { timeout: 10000 });
     await p.waitForFunction(() => document.querySelector(".player-frame canvas")?.dataset.visible !== "true", null, { timeout: 3500 });
     const heldAfterPlayMs = await p.evaluate(() => performance.now() - window.__pendingPlayStarted);
@@ -339,7 +339,7 @@ let base;
   {
     const { context, page: p } = await newPage();
     const mark = await now(p);
-    await p.getByRole("button", { name: "Switch to SDR 损坏 (sdr)" }).click();
+    await p.getByRole("button", { name: "切换到 SDR 损坏（SDR）" }).click();
     await p.locator(".player-error[role='alert']").waitFor({ timeout: 20000 });
     assert.equal(await p.locator(".player-frame canvas").getAttribute("data-visible"), null, "error releases the held frame");
     const log = await events(p, mark);
@@ -348,11 +348,11 @@ let base;
     await p.screenshot({ path: path.join(output, "error.png") });
     pass("A failing SDR master shows its error at once, never claims success, and drops the held frame");
 
-    await p.getByRole("button", { name: "Retry playback" }).waitFor();
-    await p.getByRole("button", { name: "Switch to SDR A (sdr)" }).click();
+    await p.getByRole("button", { name: "重试播放" }).waitFor();
+    await p.getByRole("button", { name: "切换到 SDR A（SDR）" }).click();
     await settle(p, "SDR A");
-    await p.getByRole("button", { name: "Switch to HDR10 损坏 (hdr10)" }).click();
-    await p.locator(".player-warning[role='status']", { hasText: "Using SDR A" }).waitFor({ timeout: 20000 });
+    await p.getByRole("button", { name: "切换到 HDR10 损坏（HDR10）" }).click();
+    await p.locator(".player-warning[role='status']", { hasText: "已改用 SDR A" }).waitFor({ timeout: 20000 });
     await ready(p, "SDR A");
     pass("A failing HDR master keeps the existing SDR fallback");
 
@@ -367,7 +367,7 @@ let base;
       };
     });
     const refused = await now(p);
-    await p.getByRole("button", { name: "Switch to HLG (hlg)" }).click();
+    await p.getByRole("button", { name: "切换到 HLG（HLG）" }).click();
     await settle(p, "HLG");
     const refusedLog = await events(p, refused);
     assert.ok(refusedLog.some((event) => event.type === "announce" && event.detail === "已切换到 HLG"));
@@ -381,7 +381,7 @@ let base;
     const { context, page: p } = await newPage();
     await seekTo(p, 1.2);
     const mark = await now(p);
-    await p.getByRole("button", { name: "Switch to SDR B (sdr)" }).click();
+    await p.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
     // Simulate a decoder that ignores both the initial seek and its correction.
     // The old picture must still be released, without announcing a successful switch.
     await video(p).evaluate((element) => {
@@ -401,7 +401,7 @@ let base;
       element.requestVideoFrameCallback = () => 1;
       element.cancelVideoFrameCallback = () => {};
     });
-    await stalled.getByRole("button", { name: "Switch to SDR B (sdr)" }).click();
+    await stalled.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
     await ready(stalled, "SDR B");
     const stalledLog = await events(stalled, start);
     assert.equal(stalledLog.some((event) => event.type === "announce" && event.detail.startsWith("已切换")), false);
@@ -417,7 +417,7 @@ let base;
       element.cancelVideoFrameCallback = () => {};
     });
     const sought0 = await now(sought);
-    await sought.getByRole("button", { name: "Switch to SDR B (sdr)" }).click();
+    await sought.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
     await ready(sought, "SDR B");
     await sought.waitForFunction(() => window.__announcement === "已切换到 SDR B", null, { timeout: 2000 });
     const soughtLog = await events(sought, sought0);
@@ -438,7 +438,7 @@ let base;
     assert.doesNotMatch(await chip.evaluate((element) => getComputedStyle(element).transitionProperty), /transform|translate|all/);
     pass("Reduced motion: the status hint only fades (no movement)");
 
-    await p.getByRole("button", { name: "Switch to SDR B (sdr)" }).click();
+    await p.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
     await p.waitForTimeout(260);
     await p.screenshot({ path: path.join(output, "switching-mobile.png") });
     assert.equal(await p.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);

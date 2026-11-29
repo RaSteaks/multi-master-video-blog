@@ -1,38 +1,50 @@
 import Image from "next/image";
 import Link from "next/link";
 import { ListHeader } from "@/components/ListHeader";
-import { MediaCard } from "@/components/MediaCard";
+import { LIST_PAGE_SIZE, ListPagination, listPageNumber } from "@/components/ListPagination";
+import { MediaCard, cardMeta } from "@/components/MediaCard";
 import { SortableGrid } from "@/components/SortableGrid";
+import { calendarDate } from "@/lib/calendar-date";
 import { assetUrl, getVideoProjects } from "@/lib/directus";
+import { masterFormatLabels } from "@/lib/video-format";
 
-export default async function VideosPage() {
-  const videos = await getVideoProjects();
+export default async function VideosPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ page?: string | string[] }>;
+}) {
+  const page = listPageNumber((await searchParams).page);
+  // One extra row says whether a later page exists without a separate count query.
+  const rows = await getVideoProjects(LIST_PAGE_SIZE + 1, undefined, (page - 1) * LIST_PAGE_SIZE);
+  const videos = rows.slice(0, LIST_PAGE_SIZE);
 
   return (
     <main className="shell page-stack">
-      <ListHeader eyebrow="视频库" title="视频与作品集" />
+      <ListHeader title="视频与作品集" lead="同一作品的多个母版，切换对比。" />
 
       {videos.length > 0 ? (
         <SortableGrid section="videos" label="视频作品" className="content-grid"
           items={videos.map((video, index) => {
             const cover = assetUrl(video.cover_image, "content-card");
             const masterCount = video.masters?.length || 0;
+            const formats = masterFormatLabels(video.masters);
+            const date = calendarDate(video.created_at);
 
             return { id: video.id, title: video.title, content: (
               <Link
                 className="content-card"
                 href={`/videos/${video.slug}`}
-                aria-label={`${video.title} — ${masterCount} master${masterCount !== 1 ? "s" : ""}`}
+                aria-label={`${video.title}，${masterCount ? `${masterCount} 个母版：${formats.join("、")}` : "还没有母版"}`}
               >
                 <MediaCard
                   morphTitle
-                  meta={`${video.category || "Video"} · ${masterCount} master${masterCount !== 1 ? "s" : ""}`}
+                  meta={cardMeta(video.category, date)}
                   title={video.title}
-                  description={video.description || "No description yet."}
+                  description={video.description}
                   media={cover ? (
                     <Image
                       data-vt="cover"
-                      alt={`Cover image for ${video.title}`}
+                      alt={`${video.title} 的封面`}
                       src={cover}
                       width={960}
                       height={540}
@@ -46,15 +58,21 @@ export default async function VideosPage() {
                       视频
                     </div>
                   )}
+                  footer={formats.length ? (
+                    <ul className="format-chips" aria-hidden="true">
+                      {formats.map((format) => <li key={format}>{format}</li>)}
+                    </ul>
+                  ) : null}
                 />
               </Link>
             ) };
           })} />
       ) : (
         <div className="empty-state" role="status">
-          暂无视频内容。
+          {page > 1 ? "这一页没有视频了。" : "暂无视频内容。"}
         </div>
       )}
+      <ListPagination basePath="/videos" page={page} hasNext={rows.length > LIST_PAGE_SIZE} />
     </main>
   );
 }

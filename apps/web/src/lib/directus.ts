@@ -465,13 +465,14 @@ async function arrangedOrDated<T>(read: (sort: string) => Promise<T>, sort: stri
   }
 }
 
-export async function getPosts(limit = 24, sort = "sort_order,-id") {
+export async function getPosts(limit = 24, sort = "sort_order,-id", offset = 0) {
   return arrangedOrDated(async order => {
     const params = new URLSearchParams({
       fields: POST_LIST_FIELDS,
       sort: order,
       limit: String(limit),
     });
+    if (offset > 0) params.set("offset", String(offset));
     addPublishedFilter(params);
     const response = await directusFetch<DirectusListResponse<Post>>(
       `/items/posts?${params.toString()}`,
@@ -495,12 +496,33 @@ export async function getPost(slug: string) {
   return response.data[0] ?? null;
 }
 
-export async function getVideoProjects(limit = 24, sort = "sort_order,-id") {
+/**
+ * The articles either side of one post in the /posts order, for the links at its end.
+ * Only ids, titles and slugs are read, so the whole order stays cheap to fetch.
+ */
+export async function getPostNeighbours(slug: string) {
+  const rows = await arrangedOrDated(async order => {
+    // Bounded rather than -1 (unlimited): a thousand rows of three short fields is still small.
+    const params = new URLSearchParams({ fields: "id,title,slug", sort: order, limit: "1000" });
+    addPublishedFilter(params);
+    const response = await directusFetch<DirectusListResponse<Pick<Post, "id" | "title" | "slug">>>(
+      `/items/posts?${params.toString()}`,
+      ["posts:list"],
+    );
+    return response.data;
+  }, "sort_order,-id", "-id").catch(() => []);
+  const index = rows.findIndex((row) => row.slug === slug);
+  if (index === -1) return { previous: null, next: null };
+  return { previous: rows[index - 1] ?? null, next: rows[index + 1] ?? null };
+}
+
+export async function getVideoProjects(limit = 24, sort = "sort_order,-id", offset = 0) {
   const params = new URLSearchParams({
     fields: VIDEO_LIST_FIELDS,
     sort,
     limit: String(limit),
   });
+  if (offset > 0) params.set("offset", String(offset));
   addPublishedFilter(params);
   const response = await directusFetch<DirectusListResponse<VideoProject>>(
     `/items/video_projects?${params.toString()}`,

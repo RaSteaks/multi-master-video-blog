@@ -143,9 +143,9 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
       decodingInfo: navigator.mediaCapabilities?.decodingInfo?.bind(navigator.mediaCapabilities),
       manifest: async (master, signal) => {
         const response = await fetch(mediaUrl(master.hls_url), { signal });
-        if (!response.ok) throw new Error("Manifest unavailable");
+        if (!response.ok) throw new Error("无法读取播放清单。");
         const text = await response.text();
-        if (text.length > 131072) throw new Error("Manifest too large");
+        if (text.length > 131072) throw new Error("播放清单过大。");
         return text;
       }
     }, controller.signal).then(selected => {
@@ -291,7 +291,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
           : failedSnapshot;
         pendingPlaybackRef.current = capturePlaybackSnapshot(sdrFallback.id, snapshot);
         setError(null);
-        setPlaybackNotice(`${failedMaster.label} playback failed. Using ${sdrFallback.label}.`);
+        setPlaybackNotice(`${failedMaster.label} 无法播放，已改用 ${sdrFallback.label}。`);
         setActiveMasterId(sdrFallback.id);
         return;
       }
@@ -352,7 +352,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
         }
 
         if (!shaka.Player.isBrowserSupported()) {
-          throw new Error("This browser is not supported by Shaka Player.");
+          throw new Error("这个浏览器不支持本站使用的 Shaka Player。");
         }
 
         if (playerRef.current && playerVideoRef.current !== video) {
@@ -578,9 +578,9 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
       <div className="player-shell empty-state" role="status">
         <p>
           {playableMasters.length
-            ? "No compatible master was confirmed. Select a version manually."
-            : masters.length ? "No verified video masters are ready for playback."
-              : "No video masters have been configured for this project."}
+            ? "没有确认到这台设备能直接播放的母版，请手动选择一个版本。"
+            : masters.length ? "母版还在处理或验证中，暂时没有可以播放的版本。"
+              : "这个作品还没有上传母版。"}
         </p>
         {playableMasters.map(master => <button key={master.id} type="button" onClick={() => switchMaster(master)}>{master.label}</button>)}
         {addMaster && device ? (
@@ -597,7 +597,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
 
   const hdrWarning =
     capabilities && isHdrMaster(activeMaster) && !capabilities.hdr
-      ? "This display may not support HDR playback. If playback fails, an available SDR master will be used."
+      ? "这块屏幕可能不支持 HDR。如果播放失败，会改用可用的 SDR 母版。"
       : null;
 
   const resolutionLabel = masterResolution(activeMaster);
@@ -614,7 +614,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
       data-player-fullscreen={viewing.fullscreen}
       data-controls-idle={viewing.idle}
       data-playing={viewing.playing}
-      aria-label="Video player"
+      aria-label="视频播放器"
       onKeyDown={(event) => {
         // 1–3 pick a master while focus is inside the player; native video keys are untouched.
         const shortcut = masterShortcutIndex(event.nativeEvent, playableMasters.length);
@@ -625,6 +625,41 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
     >
       <div className="player-layout">
         <div className="player-main">
+          {/* The masters lead: the bar sits on the picture's top edge, so the choice this
+              page exists for is in view with the first screen and while watching. */}
+          <div className="master-bar" role="group" aria-label="母版切换">
+            {playableMasters.map((master, masterIndex) => (
+              <button
+                className={
+                  master.id === activeMaster.id ? "master-button active" : "master-button"
+                }
+                key={master.id}
+                aria-keyshortcuts={masterIndex < 3 ? String(masterIndex + 1) : undefined}
+                onClick={() => switchMaster(master)}
+                type="button"
+                aria-pressed={master.id === activeMaster.id}
+                aria-label={`切换到 ${master.label}（${playbackFormat(master)}）`}
+              >
+                <span
+                  className={`master-dot master-dot-${master.type}`}
+                  aria-hidden="true"
+                />
+                <span className="master-button-label">
+                  <span>{master.label}</span>
+                  <small>播放：{playbackFormat(master)}</small>
+                </span>
+              </button>
+            ))}
+            {addMaster && device ? (
+              <Link className="master-add" href={addMaster.href}>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" aria-hidden="true">
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+                {addMaster.label}
+              </Link>
+            ) : null}
+          </div>
+
           <div className="player-frame" data-state={playbackState} data-vt="cover">
             {/* Prefer whole-player fullscreen; Safari/Firefox may retain their native video-only button. */}
             <video
@@ -639,10 +674,10 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
               onContextMenu={(event) => event.preventDefault()}
               playsInline
               poster={poster || undefined}
-              aria-label={`Video player - ${activeMaster.label}`}
+              aria-label={`视频：${activeMaster.label}`}
               preload="metadata"
               onError={() => void handleFatalPlaybackError(
-                new Error(videoRef.current?.error?.message || "Video decoding failed.")
+                new Error(videoRef.current?.error?.message || "浏览器无法解码这个视频流。")
               )}
             />
             <canvas ref={freezeRef} className={styles.freeze} aria-hidden="true" />
@@ -660,39 +695,6 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
           </p>
 
           <div className="player-controls-row">
-            <div className="master-bar" role="group" aria-label="Video master switcher">
-              {playableMasters.map((master, masterIndex) => (
-                <button
-                  className={
-                    master.id === activeMaster.id ? "master-button active" : "master-button"
-                  }
-                  key={master.id}
-                  aria-keyshortcuts={masterIndex < 3 ? String(masterIndex + 1) : undefined}
-                  onClick={() => switchMaster(master)}
-                  type="button"
-                  aria-pressed={master.id === activeMaster.id}
-                  aria-label={`Switch to ${master.label} (${master.type.replace("_", " ")})`}
-                >
-                  <span
-                    className={`master-dot master-dot-${master.type}`}
-                    aria-hidden="true"
-                  />
-                  <span className="master-button-label">
-                    <span>{master.label}</span>
-                    <small>播放：{playbackFormat(master)}</small>
-                  </span>
-                </button>
-              ))}
-              {addMaster && device ? (
-    <Link className="master-add" href={addMaster.href}>
-      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" aria-hidden="true">
-        <path d="M12 5v14M5 12h14" />
-      </svg>
-      {addMaster.label}
-    </Link>
-              ) : null}
-            </div>
-
             <div className="info-toggle-row">
               <button type="button" className="info-toggle player-fullscreen-button" onClick={() => void viewing.toggleFullscreen()} aria-keyshortcuts="F">
                 {viewing.fullscreen ? "退出全屏" : "全屏"}
@@ -704,7 +706,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
                 aria-expanded={infoOpen}
                 aria-controls="player-info-panel"
               >
-                <span>{infoOpen ? "Hide Info" : "Show Info"}</span>
+                <span>{infoOpen ? "收起播放信息" : "播放信息"}</span>
                 <span className="info-toggle-state" aria-hidden="true">
                   {infoOpen ? "\u2212" : "+"}
                 </span>
@@ -720,46 +722,46 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
           >
             <div className="info-panel-header">
               <div>
-                <p className="eyebrow">Playback Info</p>
-                <h2>{activeMaster.label}</h2>
+                <h2>播放信息</h2>
+                <p className="info-panel-master">{activeMaster.label}</p>
               </div>
               <button
                 className="info-close"
                 onClick={() => setInfoOpen(false)}
                 type="button"
-                aria-label="Close info panel"
+                aria-label="关闭播放信息"
               >
-                Close
+                关闭
               </button>
             </div>
 
             <div className="info-panel-body">
               <div className="info-section info-section-master">
-                <h3>Video</h3>
-                <dl className="tech-grid" aria-label="Current master technical details">
-                  <div><dt>Type</dt><dd>{playbackFormat(activeMaster)}</dd></div>
-                  <div><dt>Codec</dt><dd>{activeMaster.codec || "N/A"}</dd></div>
-                  <div><dt>Resolution</dt><dd>{resolutionLabel || "N/A"}</dd></div>
-                  <div><dt>Gamut</dt><dd>{formatDisplayGamut(activeMaster)}</dd></div>
-                  <div><dt>Color Space</dt><dd>{activeMaster.color_space || "N/A"}</dd></div>
-                  <div><dt>Primaries</dt><dd>{activeMaster.color_primaries || "N/A"}</dd></div>
-                  <div><dt>Transfer</dt><dd>{activeMaster.color_transfer || activeMaster.transfer_function || "N/A"}</dd></div>
-                  <div><dt>Matrix</dt><dd>{activeMaster.matrix_coefficients || "N/A"}</dd></div>
-                  <div><dt>Range</dt><dd>{activeMaster.color_range || "N/A"}</dd></div>
-                  <div><dt>HLS Range</dt><dd>{activeMaster.hls_video_range || "N/A"}</dd></div>
-                  <div><dt>Pixel Format</dt><dd>{activeMaster.pixel_format || "N/A"}</dd></div>
-                  <div><dt>Chroma</dt><dd>{activeMaster.chroma_location || "N/A"}</dd></div>
+                <h3>当前母版</h3>
+                <dl className="tech-grid" aria-label="当前母版的技术信息">
+                  <div><dt>播放格式</dt><dd>{playbackFormat(activeMaster)}</dd></div>
+                  <div><dt>编码</dt><dd>{activeMaster.codec || NOT_RECORDED}</dd></div>
+                  <div><dt>分辨率</dt><dd>{resolutionLabel || NOT_RECORDED}</dd></div>
+                  <div><dt>显示色域</dt><dd>{formatDisplayGamut(activeMaster)}</dd></div>
+                  <div><dt>色彩空间</dt><dd>{activeMaster.color_space || NOT_RECORDED}</dd></div>
+                  <div><dt>原色</dt><dd>{activeMaster.color_primaries || NOT_RECORDED}</dd></div>
+                  <div><dt>传递函数</dt><dd>{activeMaster.color_transfer || activeMaster.transfer_function || NOT_RECORDED}</dd></div>
+                  <div><dt>矩阵系数</dt><dd>{activeMaster.matrix_coefficients || NOT_RECORDED}</dd></div>
+                  <div><dt>信号范围</dt><dd>{activeMaster.color_range || NOT_RECORDED}</dd></div>
+                  <div><dt>HLS 范围</dt><dd>{activeMaster.hls_video_range || NOT_RECORDED}</dd></div>
+                  <div><dt>像素格式</dt><dd>{activeMaster.pixel_format || NOT_RECORDED}</dd></div>
+                  <div><dt>色度位置</dt><dd>{activeMaster.chroma_location || NOT_RECORDED}</dd></div>
                   <div>
-                    <dt>Bit Depth</dt>
-                    <dd>{activeMaster.bit_depth ? `${activeMaster.bit_depth}-bit` : "N/A"}</dd>
+                    <dt>位深</dt>
+                    <dd>{activeMaster.bit_depth ? `${activeMaster.bit_depth}-bit` : NOT_RECORDED}</dd>
                   </div>
-                  <div><dt>Processing</dt><dd>{activeMaster.processing_mode || "N/A"}</dd></div>
-                  <div><dt>Verified</dt><dd>{activeMaster.verification_status || "N/A"}</dd></div>
+                  <div><dt>处理方式</dt><dd>{activeMaster.processing_mode || NOT_RECORDED}</dd></div>
+                  <div><dt>验证状态</dt><dd>{activeMaster.verification_status || NOT_RECORDED}</dd></div>
                   {activeMaster.type === "dolby_vision" ? (
                     <>
-                      <div><dt>DV Profile Version</dt><dd>{dolbyProfileVersion || "N/A"}</dd></div>
-                      <div><dt>DV Level</dt><dd>{activeMaster.dolby_level || "N/A"}</dd></div>
-                      <div><dt>Compat.</dt><dd>{activeMaster.dolby_compatibility_id || "N/A"}</dd></div>
+                      <div><dt>杜比视界 Profile</dt><dd>{dolbyProfileVersion || NOT_RECORDED}</dd></div>
+                      <div><dt>杜比视界 Level</dt><dd>{activeMaster.dolby_level || NOT_RECORDED}</dd></div>
+                      <div><dt>兼容 ID</dt><dd>{activeMaster.dolby_compatibility_id || NOT_RECORDED}</dd></div>
                       <div><dt>RPU</dt><dd>{formatPresent(activeMaster.dolby_rpu_present)}</dd></div>
                       <div><dt>EL</dt><dd>{formatPresent(activeMaster.dolby_el_present)}</dd></div>
                       <div><dt>BL</dt><dd>{formatPresent(activeMaster.dolby_bl_present)}</dd></div>
@@ -770,29 +772,32 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
 
               {capabilities ? (
                 <div className="info-section info-section-device">
-                  <h3>Device</h3>
-                  <dl className="capability-grid" aria-label="Device playback capability detection">
+                  <h3>本机能力</h3>
+                  <dl className="capability-grid" aria-label="这台设备的播放能力">
                     <div>
-                      <dt>HDR Display</dt>
-                      <dd>{capabilities.hdr ? "Likely" : "Not detected"}</dd>
+                      <dt>HDR 显示</dt>
+                      <dd>{capabilities.hdr ? "可能支持" : "未检测到"}</dd>
                     </div>
                     <div>
-                      <dt>P3 Gamut</dt>
-                      <dd>{capabilities.p3 ? "Yes" : "No"}</dd>
+                      <dt>P3 色域</dt>
+                      <dd>{capabilities.p3 ? "支持" : "不支持"}</dd>
                     </div>
                     <div>
                       <dt>Rec.2020</dt>
-                      <dd>{capabilities.rec2020 ? "Yes" : "No"}</dd>
+                      <dd>{capabilities.rec2020 ? "支持" : "不支持"}</dd>
                     </div>
                     <div>
                       <dt>HEVC</dt>
-                      <dd>{capabilities.hevc ? "Maybe" : "Unknown"}</dd>
+                      <dd>{capabilities.hevc ? "可能支持" : "未知"}</dd>
                     </div>
                     <div>
-                      <dt>Native HLS</dt>
-                      <dd>{capabilities.nativeHls ? "Yes" : "No"}</dd>
+                      <dt>原生 HLS</dt>
+                      <dd>{capabilities.nativeHls ? "支持" : "不支持"}</dd>
                     </div>
                   </dl>
+                  <a className="info-support-link" href="/support#playback-select" data-native-navigation>
+                    本站如何按设备选择母版
+                  </a>
                 </div>
               ) : null}
             </div>
@@ -800,7 +805,8 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
 
           {hdrWarning ? (
             <p className="player-warning" role="alert">
-              {hdrWarning}
+              {hdrWarning}{" "}
+              <a href="/support#playback-select" data-native-navigation>为什么会这样</a>
             </p>
           ) : null}
 
@@ -809,21 +815,26 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
               className={playbackState === "error" ? "player-error" : "player-warning"}
               role="alert"
             >
-              <p>{error}</p>
+              {/* Say what happened and what to do; the decoder's own message is the detail. */}
+              <p>这个母版暂时无法播放。可以重试，或在上方换一个母版。</p>
+              <p className="player-error-detail">{error}</p>
               {playbackState === "error" ? (
                 <button
                   type="button"
                   onClick={retry}
                   className="retry-button"
-                  aria-label="Retry playback"
+                  aria-label="重试播放"
                 >
-                  Retry
+                  重试
                 </button>
               ) : null}
             </div>
           ) : null}
           {playbackNotice ? (
-            <p className="player-warning" role="status">{playbackNotice}</p>
+            <p className="player-warning" role="status">
+              {playbackNotice}{" "}
+              <a href="/support#playback-recover" data-native-navigation>回退是怎么决定的</a>
+            </p>
           ) : null}
         </div>
 
@@ -837,7 +848,7 @@ function formatDisplayGamut(master: VideoMaster) {
   if (master.display_gamut === "p3_d65") return "P3-D65(smpte432)";
   if (master.display_gamut === "dci_p3") return "DCI-P3(smpte431)";
   if (master.display_gamut === "bt709") return "BT.709";
-  return master.color_space || master.display_gamut || "N/A";
+  return master.color_space || master.display_gamut || NOT_RECORDED;
 }
 
 function isHdrMaster(master: VideoMaster) {
@@ -848,9 +859,12 @@ function isHdrMaster(master: VideoMaster) {
   );
 }
 
+/** A field the CMS never recorded for this master. */
+const NOT_RECORDED = "—";
+
 function formatPresent(value: boolean | number | null) {
-  if (value === null || value === undefined) return "N/A";
-  return value === true || value === 1 ? "Yes" : "No";
+  if (value === null || value === undefined) return NOT_RECORDED;
+  return value === true || value === 1 ? "有" : "无";
 }
 
 function playbackTime(video: HTMLVideoElement | null) {

@@ -18,7 +18,9 @@
   /* Text */
   --text: #E2E8EE;
   --text-secondary: #9AAABB;
-  --muted: #536070;
+  /* The quietest text role. 4.5:1 on --background, --surface and --surface-raised;
+     anything a reader must read uses --text-secondary or brighter. */
+  --muted: #7C8B9C;
 
   /* Global accent — browser override > CMS site setting > ColorChecker N5 */
   --site-accent-base: #7A7A7A;
@@ -91,10 +93,14 @@
   --wipe-slant: 8deg;
   --wipe-run: calc(50vh * tan(var(--wipe-slant)));
 
-  /* Typography */
+  /* Typography. No font files ship with the site: Inter and JetBrains Mono apply
+     where installed, otherwise each platform's UI face. The CJK faces are named so
+     Chinese text resolves the same way on macOS, Windows and Linux. */
   --font-sans: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
-    "Segoe UI", sans-serif;
-  --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, Consolas, monospace;
+    "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+    "Noto Sans CJK SC", "Source Han Sans SC", sans-serif;
+  --font-mono: "JetBrains Mono", "IBM Plex Mono", ui-monospace, "SF Mono", Menlo,
+    Consolas, "Liberation Mono", monospace;
 }
 
 /* ---- Reset & Base ---- */
@@ -404,7 +410,8 @@ body:has(.orbital-home) .orbital-home {
   gap: 6px;
   border-radius: var(--radius);
   padding: 7px 14px;
-  color: var(--muted);
+  /* Readable over the liquid layer too (5.4:1 at its brightest blob). */
+  color: var(--text-secondary);
   font-size: 0.88rem;
   font-weight: 500;
   letter-spacing: 0.01em;
@@ -898,6 +905,13 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
   margin-bottom: 0;
 }
 
+.list-page-lead {
+  margin: 14px 0 0;
+  color: var(--text-secondary);
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
 /* ---- Action menu (ActionMenu.tsx) ----
    A trigger that discloses a short panel of actions, aligned to the trigger's
    end edge, opening down (default) or up (data-placement="up"). It opens and
@@ -1164,24 +1178,45 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
   }
 }
 
-/* ---- Video title (single reading column: title → description → meta/action) ---- */
+/* ---- Video title: compact, so the master bar and the picture lead the first screen.
+   Title → meta (category, masters, date) with the formats → description → tags. ---- */
 .video-title {
   max-width: 880px;
 }
 
 .video-title h1 {
-  margin-bottom: 18px;
-  font-size: clamp(2.2rem, 5vw, 3.75rem);
+  margin-bottom: 12px;
+  font-size: clamp(1.9rem, 3.6vw, 2.9rem);
   overflow-wrap: anywhere;
   text-wrap: balance;
 }
 
-.video-title .summary {
-  max-width: 62ch;
+.video-title-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0;
 }
 
-.video-title .meta-line {
-  margin: 28px 0 0;
+.video-title-meta .meta-line {
+  margin: 0;
+}
+
+.video-title .summary {
+  max-width: 62ch;
+  margin-top: 14px;
+}
+
+.video-title-tags {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+/* The video page stacks tighter than a list: its header is short and the player follows. */
+.video-detail.page-stack {
+  gap: 28px;
 }
 
 /* ---- About header ----
@@ -1191,7 +1226,6 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   grid-template-areas:
-    "eyebrow eyebrow"
     "title entry"
     "summary summary";
   column-gap: 32px;
@@ -1199,7 +1233,6 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
   margin-bottom: 20px;
 }
 
-.about-header > .eyebrow { grid-area: eyebrow; }
 .about-header > h1 { grid-area: title; margin-bottom: 0; }
 .about-header > .summary { grid-area: summary; max-width: 800px; margin-top: 20px; }
 
@@ -1243,7 +1276,7 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
 @media (max-width: 640px) {
   .about-header {
     grid-template-columns: minmax(0, 1fr);
-    grid-template-areas: "eyebrow" "title" "entry" "summary";
+    grid-template-areas: "title" "entry" "summary";
   }
 
   .about-support-link {
@@ -1274,7 +1307,7 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
 .eyebrow {
   margin: 0 0 10px;
   color: var(--accent);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 700;
   letter-spacing: 0.09em;
   text-transform: uppercase;
@@ -1284,12 +1317,15 @@ h1, h2, h3, h4, p {
   margin-top: 0;
 }
 
+/* Chinese glyphs sit on a full em square, so display sizes keep near-zero
+   tracking instead of the tight Latin display setting. */
 h1 {
   margin-bottom: 20px;
   font-size: clamp(2.2rem, 5.5vw, 4.5rem);
   font-weight: 800;
-  line-height: 1.05;
-  letter-spacing: -0.03em;
+  line-height: 1.08;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
 }
 
 h2 {
@@ -1484,19 +1520,12 @@ h3 {
   aspect-ratio: 16 / 10;
 }
 
+/* Covers are never zoomed or cropped further on hover: the card lifts, the picture holds. */
 .content-card-media img,
 .media-placeholder {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  transition: transform 650ms cubic-bezier(0.22, 1, 0.36, 1);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .content-card:hover img,
-  .content-card:hover .media-placeholder {
-    transform: scale(1.045);
-  }
 }
 
 .content-card:active {
@@ -1533,7 +1562,7 @@ h3 {
 
 .content-card p {
   margin-bottom: 0;
-  color: var(--muted);
+  color: var(--text-secondary);
   font-size: 0.9rem;
   line-height: 1.55;
 }
@@ -1541,10 +1570,48 @@ h3 {
 .meta-line {
   margin-bottom: 7px;
   color: var(--accent-2);
-  font-size: 0.74rem;
+  font-size: 0.75rem;
   font-weight: 700;
   letter-spacing: 0.05em;
   text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Dates and counts inside a meta line: measurement, so monospaced digits. */
+.meta-line time,
+.meta-line data {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
+/* The masters a video carries, named by their format. Neutral like the player's
+   own master dots: no hue sits next to a picture. */
+.format-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  vertical-align: middle;
+}
+
+.format-chips li {
+  border: 1px solid var(--line-light);
+  border-radius: var(--radius-sm);
+  padding: 1px 6px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  line-height: 1.5;
+  text-transform: none;
+}
+
+.content-card .format-chips {
+  margin-top: 10px;
 }
 
 .content-card .meta-line {
@@ -1689,6 +1756,50 @@ h3 {
   font-size: 0.9rem;
 }
 
+/* ---- List pagination: earlier / later pages as plain, stable links ---- */
+.list-pagination {
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  gap: 16px;
+}
+
+.list-pagination a {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--line-light);
+  border-radius: 999px;
+  padding: 0 16px;
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+  font-weight: 600;
+  transition: border-color var(--transition-fast), color var(--transition-fast), background var(--transition-fast);
+}
+
+.list-pagination a[rel="prev"] {
+  justify-self: start;
+}
+
+.list-pagination a[rel="next"] {
+  justify-self: end;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .list-pagination a:hover {
+    border-color: var(--text-secondary);
+    background: var(--surface-raised);
+    color: var(--text);
+  }
+}
+
+.list-pagination-current {
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+}
+
 /* ==========================================================================
    Empty State
    ========================================================================== */
@@ -1698,10 +1809,85 @@ h3 {
   border-radius: var(--radius-lg);
   background: var(--surface);
   padding: 40px 24px;
-  color: var(--muted);
+  color: var(--text-secondary);
   text-align: center;
   font-size: 0.9rem;
   letter-spacing: 0.02em;
+}
+
+/* ==========================================================================
+   Status pages (not-found.tsx, error.tsx): the site chrome stays, the page says
+   what happened and offers the ways back.
+   ========================================================================== */
+
+.status-page {
+  gap: 32px;
+  min-height: calc(100dvh - 200px);
+  align-content: center;
+}
+
+.status-page h1 {
+  font-size: clamp(2rem, 4.4vw, 3.25rem);
+}
+
+.status-page .summary {
+  max-width: 34em;
+}
+
+.status-page-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.status-page-links a,
+.status-page-primary {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+  border: 1px solid var(--line-light);
+  border-radius: 999px;
+  background: rgba(12, 14, 16, 0.5);
+  padding: 0 18px;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 0.9rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.status-page-primary {
+  border-color: var(--text-secondary);
+  color: var(--text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .status-page-links a:hover,
+  .status-page-primary:hover {
+    border-color: var(--text-secondary);
+    background: var(--surface-raised);
+    color: var(--text);
+  }
+}
+
+.status-page-code {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.status-page-code code {
+  font-family: var(--font-mono);
+  font-size: 0.95em;
+}
+
+/* Page tools act on an article, video or album; a status page has none of those. */
+body:has(main[data-route-status]) .create-menu {
+  display: none;
 }
 
 /* ==========================================================================
@@ -1884,7 +2070,7 @@ h3 {
   }
 }
 
-.glass-cards .content-card p {
+.glass-cards .content-card p:not(.meta-line) {
   color: var(--text-secondary);
 }
 
@@ -2107,16 +2293,6 @@ h3 {
   border-radius: 0 0 3px 3px;
   background: var(--accent-readable);
   box-shadow: 0 0 14px rgb(var(--accent-rgb) / 0.34);
-}
-
-.appearance-panel-header span {
-  display: block;
-  margin-bottom: 1px;
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 0.58rem;
-  font-weight: 750;
-  letter-spacing: 0.14em;
 }
 
 .appearance-panel-header h2 {
@@ -2358,7 +2534,7 @@ h3 {
 
 .bg-control-header label {
   color: var(--text-secondary);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   font-weight: 700;
   letter-spacing: 0.04em;
 }
@@ -2479,7 +2655,7 @@ h3 {
   flex: 0 0 auto;
   min-height: 32px;
   padding-inline: 10px;
-  font-size: 0.68rem;
+  font-size: 0.75rem;
 }
 
 .appearance-source {
@@ -2686,7 +2862,7 @@ h3 {
 .color-checker-grid button span {
   max-width: 100%;
   font-family: var(--font-mono);
-  font-size: 0.58rem;
+  font-size: 0.75rem;
   font-weight: 800;
   line-height: 1.05;
   overflow-wrap: anywhere;
@@ -2788,7 +2964,7 @@ h3 {
   display: grid; gap: 5px; width: 100%; padding: 6px;
   border: 1px solid var(--line-light); border-radius: 8px;
   background: var(--surface); color: var(--text-secondary);
-  font: inherit; font-size: 0.68rem; cursor: pointer;
+  font: inherit; font-size: 0.75rem; cursor: pointer;
 }
 .liquid-swatch > span:first-child {
   display: grid; place-items: center; height: 28px;
@@ -2800,7 +2976,7 @@ h3 {
 .liquid-slot-actions button,
 .liquid-save-feedback button {
   min-height: 28px; padding: 3px 6px; border: 0; border-radius: 4px;
-  background: transparent; color: var(--text-secondary); cursor: pointer; font: inherit; font-size: 0.65rem;
+  background: transparent; color: var(--text-secondary); cursor: pointer; font: inherit; font-size: 0.75rem;
 }
 .liquid-slot-actions button { flex: 1; }
 .liquid-editor-toggle {
@@ -2808,7 +2984,7 @@ h3 {
   border: 1px solid var(--line-light); border-radius: 7px;
   background: var(--surface); color: var(--text); cursor: pointer; font: inherit; font-size: 0.75rem;
 }
-.liquid-save-feedback { display: flex; align-items: center; gap: 6px; min-height: 32px; color: var(--text-secondary); font-size: 0.68rem; line-height: 1.5; }
+.liquid-save-feedback { display: flex; align-items: center; gap: 6px; min-height: 32px; color: var(--text-secondary); font-size: 0.75rem; line-height: 1.5; }
 .liquid-save-feedback span { flex: 1; }
 @media (hover: hover) and (pointer: fine) {
   .liquid-settings button:hover { border-color: var(--accent-readable); background-color: var(--surface-overlay); color: var(--text); }
@@ -2978,7 +3154,7 @@ h3 {
 .hsv-hex-output > span {
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 0.66rem;
+  font-size: 0.72rem;
   font-weight: 700;
 }
 
@@ -3010,7 +3186,7 @@ h3 {
 .theme-adjustment-note {
   margin: 0;
   color: var(--muted);
-  font-size: 0.66rem;
+  font-size: 0.75rem;
   line-height: 1.5;
 }
 
@@ -3032,8 +3208,11 @@ h3 {
    Article / Markdown
    ========================================================================== */
 
+/* height: auto lets the ratio win over the <img height> attribute, which would
+   otherwise crop a 16:9 cover into a column as tall as its source file. */
 .hero-media {
   width: 100%;
+  height: auto;
   margin: 36px 0;
   border-radius: var(--radius-lg);
   aspect-ratio: 16 / 9;
@@ -3239,6 +3418,182 @@ h3 {
   background: var(--surface);
 }
 
+/* ---- Article head: title, then category · dates, then tags ---- */
+.article-header {
+  margin-bottom: clamp(28px, 4vw, 40px);
+}
+
+.article-header h1 {
+  margin-bottom: 14px;
+}
+
+.article-meta {
+  display: grid;
+  gap: 10px;
+}
+
+.article-meta .meta-line {
+  margin: 0;
+}
+
+.article-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.article-tags li {
+  border: 1px solid var(--line-light);
+  border-radius: 999px;
+  padding: 2px 10px;
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  line-height: 1.5;
+}
+
+/* ---- Article ending: the articles either side, then the whole list ---- */
+.article-neighbours {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: clamp(40px, 6vw, 64px);
+  border-top: 1px solid var(--line-light);
+  padding-top: 24px;
+}
+
+.article-neighbours a {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: rgba(12, 14, 16, 0.4);
+  padding: 14px 16px;
+  transition: border-color var(--transition-fast), background var(--transition-fast);
+}
+
+.article-neighbours a[rel="next"] {
+  grid-column: 2;
+  text-align: right;
+}
+
+.article-neighbours span {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.article-neighbours strong {
+  overflow: hidden;
+  color: var(--text);
+  font-size: 0.95rem;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.article-neighbours .article-neighbours-index {
+  grid-column: 1 / -1;
+  justify-self: center;
+  border: 0;
+  background: transparent;
+  padding: 6px 12px;
+}
+
+.article-neighbours .article-neighbours-index span {
+  color: var(--text-secondary);
+  font-size: 0.88rem;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .article-neighbours a:not(.article-neighbours-index):hover {
+    border-color: var(--line-light);
+    background: var(--surface-raised);
+  }
+
+  .article-neighbours .article-neighbours-index:hover span {
+    color: var(--text);
+  }
+}
+
+@media (max-width: 640px) {
+  .article-neighbours {
+    grid-template-columns: 1fr;
+  }
+
+  .article-neighbours a[rel="next"] {
+    grid-column: 1;
+    text-align: left;
+  }
+}
+
+/* ---- Code blocks: the language and a copy action above the code ---- */
+.markdown-body .code-block {
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-overlay);
+}
+
+.code-block-bar {
+  display: flex;
+  min-height: 36px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 1px solid var(--line);
+  padding: 0 6px 0 14px;
+}
+
+.code-block-language {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+.code-block-copy {
+  min-height: 30px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  padding: 0 10px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.8rem;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .code-block-copy:hover {
+    background: var(--surface-raised);
+    color: var(--text);
+  }
+}
+
+.markdown-body .code-block pre {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+/* ---- Markdown figure: an image whose Markdown title becomes its caption ---- */
+.markdown-figure {
+  display: block;
+}
+
+.markdown-figure-caption {
+  display: block;
+  margin-top: 10px;
+  color: var(--text-secondary);
+  font-size: 0.88rem;
+  line-height: 1.6;
+  text-align: center;
+}
+
 /* ---- Interactive 3D Gaussian Splat article embed ---- */
 .gaussian-splat-embed {
   display: grid;
@@ -3440,7 +3795,7 @@ h3 {
   padding: 5px 9px;
   color: rgba(222, 230, 236, 0.84);
   font-family: var(--font-mono);
-  font-size: 0.62rem;
+  font-size: 0.75rem;
   font-weight: 700;
   letter-spacing: 0.08em;
   line-height: 1;
@@ -3472,7 +3827,7 @@ h3 {
   overflow: hidden;
   color: rgba(214, 224, 230, 0.68);
   font-family: var(--font-mono);
-  font-size: 0.62rem;
+  font-size: 0.75rem;
   line-height: 1.2;
   text-overflow: ellipsis;
   text-shadow: 0 1px 6px rgba(0, 0, 0, 0.9);
@@ -3492,7 +3847,7 @@ h3 {
   color: rgba(228, 235, 240, 0.82);
   cursor: pointer;
   font: inherit;
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   pointer-events: auto;
   backdrop-filter: blur(12px);
   transition:
@@ -3548,7 +3903,7 @@ h3 {
 .gaussian-splat-loading small {
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 0.66rem;
+  font-size: 0.75rem;
 }
 
 .gaussian-splat-loading-mark {
@@ -3585,7 +3940,7 @@ h3 {
   max-width: 540px;
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   overflow-wrap: anywhere;
 }
 
@@ -3625,7 +3980,7 @@ h3 {
   padding-inline: 2px;
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 0.62rem;
+  font-size: 0.75rem;
   letter-spacing: 0.04em;
   line-height: 1.4;
   text-transform: uppercase;
@@ -3665,14 +4020,13 @@ h3 {
   margin-top: 4px;
 }
 
+/* A quotation is set apart by indent and a hairline, not by a coloured bar or a
+   slant: Chinese faces have no italic, so a slanted quote is only distorted. */
 .markdown-body blockquote {
-  border-left: 3px solid var(--accent);
   margin: 1.4em 0;
-  padding: 10px 20px;
-  color: var(--muted);
-  font-style: italic;
-  background: var(--accent-soft);
-  border-radius: 0 var(--radius) var(--radius) 0;
+  border-left: 1px solid var(--line-light);
+  padding: 2px 0 2px 1.25em;
+  color: var(--text-secondary);
 }
 
 .markdown-body hr {
@@ -3872,6 +4226,15 @@ h3 {
   gap: 10px;
 }
 
+/* Short desktop windows: size the picture by the window's height so the master bar
+   above it and the whole frame fit on one screen together. Fullscreen is untouched. */
+@media (min-width: 901px) {
+  .video-detail .player-shell:not([data-player-fullscreen="true"]) {
+    width: min(1120px, 100%, calc((100dvh - 160px) * 16 / 9));
+    margin: 0;
+  }
+}
+
 .info-toggle-row {
   display: flex;
   justify-content: flex-start;
@@ -3971,7 +4334,7 @@ h3 {
 
 .master-button small {
   color: var(--muted);
-  font-size: 0.67rem;
+  font-size: 0.75rem;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.06em;
@@ -4065,7 +4428,7 @@ h3 {
   margin-top: 10px;
 }
 
-/* ---- Info panel — inline inspection sheet below the master switcher ---- */
+/* ---- Info panel — inline inspection sheet below the picture ---- */
 .player-info-panel {
   display: none;
   gap: 20px;
@@ -4153,6 +4516,41 @@ h3 {
   margin: 0;
 }
 
+/* The decoder's own words, kept for diagnosis under the plain-language message. */
+.player-error-detail {
+  margin-top: 6px !important;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.player-warning a,
+.info-support-link {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.info-support-link {
+  justify-self: start;
+  color: var(--text-secondary);
+  font-size: 0.84rem;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .player-warning a:hover,
+  .info-support-link:hover {
+    color: var(--text);
+  }
+}
+
+.info-panel-master {
+  margin: 2px 0 0;
+  color: var(--text-secondary);
+  font-size: 0.88rem;
+}
+
 /* ---- Technical metadata grids ---- */
 .tech-grid,
 .capability-grid {
@@ -4189,7 +4587,7 @@ h3 {
 .capability-grid dt {
   margin-bottom: 5px;
   color: var(--muted);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   font-weight: 700;
   letter-spacing: 0.07em;
   text-transform: uppercase;
@@ -4330,6 +4728,15 @@ h3 {
   }
 }
 
+/* The cards are labels too: undo the field-label caps, tracking and muted colour,
+   which otherwise outrank .source-mode and set every description in capitals. */
+.upload-form .source-mode {
+  color: var(--text);
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
 .source-mode span {
   font-size: 0.95rem;
   font-weight: 700;
@@ -4375,7 +4782,7 @@ h3 {
   gap: 7px;
   min-width: 0;
   color: var(--muted);
-  font-size: 0.72rem;
+  font-size: 0.75rem;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -4583,15 +4990,52 @@ h3 {
   font-variant-numeric: tabular-nums;
 }
 
-/* Keep the recovery credential toggle keyboard/touch accessible outside the disabled form. */
-.upload-token-toggle {
+/* A secret field and its show/hide toggle as one control, shared by author sign-in and
+   the upload form. The toggle stays usable while the rest of a form is disabled. */
+.token-field {
+  display: flex;
+  min-width: 0;
+}
+
+.token-field input {
+  flex: 1;
+  min-width: 0;
+  border-top-right-radius: 0 !important;
+  border-bottom-right-radius: 0 !important;
+}
+
+.token-field-toggle {
+  flex: none;
+  min-width: 64px;
   min-height: 44px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border: 1px solid var(--line-light);
+  border-left: 0;
+  border-radius: 0 var(--radius) var(--radius) 0;
   background: var(--surface-overlay);
-  color: var(--text);
-  font: inherit;
+  padding: 0 14px;
+  color: var(--text-secondary);
   cursor: pointer;
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .token-field-toggle:hover:not(:disabled) {
+    color: var(--text);
+  }
+}
+
+.token-field-toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.token-field-toggle:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
 }
 
 .upload-fields[hidden] {
@@ -5146,6 +5590,7 @@ h3 {
   max-width: 320px;
   font-size: 0.96rem;
   white-space: pre-line;
+  text-wrap: balance;
 }
 
 .profile-actions {
@@ -5263,14 +5708,6 @@ h3 {
   border-radius: 24px;
 }
 
-.orbit-eyebrow {
-  color: var(--accent);
-  font-size: 0.68rem;
-  font-weight: 800;
-  letter-spacing: 0.10em;
-  text-transform: uppercase;
-}
-
 .orbit-collection h2 {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5279,13 +5716,14 @@ h3 {
 
 .orbit-collection p {
   display: -webkit-box;
-  -webkit-line-clamp: 1;
-  line-clamp: 1;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  color: var(--muted);
+  color: var(--text-secondary);
   font-size: 0.82rem;
-  line-height: 1.4;
+  line-height: 1.45;
+  text-wrap: pretty;
 }
 
 .orbit-collection {
@@ -5339,13 +5777,30 @@ h3 {
   font-weight: 600;
 }
 
+/* Counts are data, so they are monospaced; lifted toward --text so they stay
+   above 4.5:1 on the tinted chip over the liquid layer. */
+.collection-links data,
 .collection-links strong {
-  color: var(--accent-2);
+  color: color-mix(in srgb, var(--accent-2) 70%, var(--text));
   font-family: var(--font-mono);
   font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
   background: rgba(72, 144, 194, 0.12);
   border-radius: 6px;
   padding: 2px 7px;
+}
+
+.collection-link-arrow {
+  flex: none;
+  color: var(--text-secondary);
+  transition: translate var(--transition-fast), color var(--transition-fast);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .collection-links a:hover .collection-link-arrow {
+    color: var(--text);
+    translate: 2px 0;
+  }
 }
 
 .orbit-lab-entry {
@@ -6013,14 +6468,50 @@ h3 {
     gap: 32px;
   }
 
+  /* One column: the title leads, then the contents card, then the body. The glass
+     panel dissolves into its parts so the contents card can sit between them, and
+     each part carries the glass itself. */
+  .article-content-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+
   .article-content-grid > .content-glass {
-    grid-column: 1;
-    grid-row: 2;
+    display: contents;
+  }
+
+  /* min-width: 0 keeps a long code line scrolling inside its block instead of
+     widening the column past the screen. */
+  .article-content-grid > .content-glass > *,
+  .article-content-grid > .article-toc {
+    min-width: 0;
+  }
+
+  .article-content-grid > .content-glass > * {
+    order: 1;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 20px;
+    background: rgba(16, 19, 23, 0.52);
+    -webkit-backdrop-filter: blur(28px) saturate(160%);
+    backdrop-filter: blur(28px) saturate(160%);
+    padding: clamp(24px, 5vw, 48px);
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      0 24px 70px -28px rgba(0, 0, 0, 0.65);
+  }
+
+  .article-content-grid > .content-glass > .page-header {
+    order: -2;
+    max-width: none;
+  }
+
+  .article-content-grid > .content-glass > .article-neighbours {
+    margin-top: 0;
   }
 
   .article-toc {
     grid-column: 1;
-    grid-row: 1;
+    grid-row: auto;
     position: static;
     order: -1;
     max-height: none;
@@ -6272,7 +6763,11 @@ h3 {
 }
 
 .album-detail-header h1 {
-  margin-bottom: 16px;
+  margin-bottom: 14px;
+}
+
+.album-detail-header .meta-line {
+  margin: 0 0 16px;
 }
 
 .album-detail-header .summary {
@@ -6414,7 +6909,7 @@ h3 {
   color: rgba(255, 255, 255, 0.8);
   padding: 2px 7px;
   font-family: var(--font-mono);
-  font-size: 0.66rem;
+  font-size: 0.72rem;
   letter-spacing: 0.08em;
   backdrop-filter: blur(8px);
 }
@@ -6430,7 +6925,7 @@ h3 {
   background: rgba(7, 9, 11, 0.76);
   color: #e9f8ff;
   font-family: var(--font-mono);
-  font-size: 0.64rem;
+  font-size: 0.75rem;
   font-weight: 750;
   letter-spacing: 0.08em;
   line-height: 1;
@@ -6607,11 +7102,25 @@ h3 {
   gap: 7px;
 }
 
-.album-field > span {
+.album-dialog-subtitle {
+  margin: 2px 0 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.8rem;
+}
+
+.album-field > span,
+.album-field > label {
   color: var(--text-secondary);
   font-size: 0.78rem;
   font-weight: 700;
   letter-spacing: 0.025em;
+}
+
+.upload-token-field {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
 }
 
 .album-field input,
@@ -6947,7 +7456,7 @@ h3 {
   color: var(--text-secondary);
   padding: 2px 4px;
   font-family: var(--font-mono);
-  font-size: 0.52rem;
+  font-size: 0.72rem;
 }
 
 .album-pair-preview > span.is-hdr {
@@ -7013,23 +7522,6 @@ h3 {
 }
 
 /* ---- Album detail and management ---- */
-.album-back-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  margin-bottom: 28px;
-  color: var(--text-secondary);
-  font-size: 0.78rem;
-  font-weight: 650;
-  transition: color var(--transition-fast);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .album-back-link:hover {
-    color: var(--album-amber);
-  }
-}
-
 .album-detail-header {
   align-items: end;
 }
@@ -7086,7 +7578,7 @@ h3 {
 
 .album-detail-stats dt {
   color: var(--muted);
-  font-size: 0.62rem;
+  font-size: 0.75rem;
   font-weight: 650;
   letter-spacing: 0.07em;
   text-transform: uppercase;
@@ -7107,7 +7599,6 @@ h3 {
   background:
     linear-gradient(120deg, rgba(215, 160, 82, 0.055), transparent 35%),
     rgba(13, 15, 17, 0.82);
-  box-shadow: inset 3px 0 0 rgba(215, 160, 82, 0.42);
   padding: clamp(18px, 3vw, 28px);
 }
 
@@ -7566,7 +8057,7 @@ h3 {
   gap: 16px;
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   letter-spacing: 0.06em;
 }
 
@@ -7585,6 +8076,13 @@ h3 {
   margin-left: 5px;
   color: var(--muted);
   font-family: var(--font-mono);
+}
+
+/* A key hint means nothing on a touch screen. */
+@media (pointer: coarse) {
+  .album-lightbox-toolbar kbd {
+    display: none;
+  }
 }
 
 .album-version-bar {
@@ -7643,7 +8141,7 @@ h3 {
 .album-version-button small {
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 0.55rem;
+  font-size: 0.72rem;
   font-weight: 600;
   letter-spacing: 0.04em;
   text-transform: uppercase;
@@ -7720,7 +8218,7 @@ h3 {
   flex: 0 0 auto;
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 0.62rem;
+  font-size: 0.75rem;
 }
 
 .album-lightbox-navigation {
@@ -7824,8 +8322,14 @@ h3 {
   .site-header nav a {
     flex: 0 0 auto;
     min-width: max-content;
-    padding-inline: 11px;
+    padding-inline: 10px;
     white-space: nowrap;
+  }
+
+  /* Five sections fit a phone's width once the icons step aside, so nothing hides
+     past the edge; the scroll above stays only as a fallback for the narrowest screens. */
+  .site-header nav a svg {
+    display: none;
   }
 
   .album-detail {
@@ -8622,7 +9126,8 @@ h3 {
 
 .film-warning-list {
   padding: 16px 18px;
-  border-left: 3px solid #d69d58;
+  border: 1px solid rgba(214, 157, 88, 0.36);
+  border-radius: var(--radius);
   background: rgba(214, 157, 88, 0.07);
 }
 .film-warning-list ul { margin: 9px 0 0; padding-left: 18px; color: var(--muted); }
@@ -9019,21 +9524,25 @@ object {
 
 @media (pointer: coarse) {
   .brand,
-  .album-back-link,
   .back-link {
     display: inline-flex;
-    min-height: 40px;
+    min-height: 44px;
     align-items: center;
+  }
+
+  .site-header nav a,
+  .collection-links a {
+    min-height: 44px;
   }
 
   .article-toc a {
     display: flex;
-    min-height: 40px;
+    min-height: 44px;
     align-items: center;
   }
 
   .upload-form button {
-    min-height: 40px;
+    min-height: 44px;
   }
 }
 
@@ -9050,7 +9559,6 @@ object {
    Dense desktop-oriented tooling (.film-*, .color-*, .theme-*) is intentionally excluded.
    ========================================================================== */
 @media (max-width: 640px) {
-  .appearance-panel-header span,
   .appearance-source,
   .liquid-slot-actions button,
   .liquid-save-feedback button,
@@ -9068,7 +9576,7 @@ object {
   .album-rail-thumb > span,
   .album-version-button small,
   .album-lightbox figcaption small {
-    font-size: 11px;
+    font-size: 12px;
   }
 
   .bg-control-title,
@@ -9088,7 +9596,6 @@ object {
   .master-button small,
   .tech-grid dt,
   .capability-grid dt,
-  .orbit-eyebrow,
   .album-frame-index,
   .album-drop-zone > small,
   .album-pairing > header > small,
@@ -9118,6 +9625,7 @@ object {
   .slug-rules,
   .slug-error,
   .collection-links strong,
+  .collection-links data,
   .orbit-lab-entry,
   .github-widget,
   .bilibili-widget,
@@ -9132,7 +9640,6 @@ object {
   .album-pair-copy strong,
   .album-pair-row .album-field input,
   .album-progress span,
-  .album-back-link,
   .album-admin-order p,
   .album-photo-caption p,
   .album-manual-hdr > p,
@@ -9390,7 +9897,7 @@ object {
 .home-diagram figcaption {
   color: var(--muted);
   font-family: var(--font-mono);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   letter-spacing: 0.04em;
   margin-top: -16px;
   text-align: center;
@@ -9468,8 +9975,9 @@ object {
     transform: translateX(-50%);
   }
 
+  /* Behind the cards it is texture, not reading: kept faint enough to stay out of the text. */
   .home-diagram:not([data-pinned]) canvas {
-    opacity: 0.2;
+    opacity: 0.1;
   }
 
   .home-diagram:not([data-pinned]) figcaption {
@@ -9688,7 +10196,7 @@ object {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
   line-clamp: 3;
-  font-size: 0.66rem;
+  font-size: 0.75rem;
   line-height: 1.3;
   overflow-wrap: anywhere;
 }
@@ -9709,7 +10217,7 @@ object {
   background: linear-gradient(to right, transparent, var(--strip-film) 18px calc(100% - 18px), transparent);
   padding: 0 18px 1px;
   color: var(--text);
-  font-size: 0.62rem;
+  font-size: 0.75rem;
   line-height: 12px;
   white-space: nowrap;
   opacity: var(--print);
@@ -9837,7 +10345,7 @@ object {
 .home-diagram-preview figcaption {
   color: var(--text-secondary);
   font-family: var(--font-mono);
-  font-size: 0.68rem;
+  font-size: 0.75rem;
   line-height: 16px;
   letter-spacing: 0.04em;
   text-align: center;
@@ -9925,8 +10433,9 @@ html[data-watching="fullscreen"] .create-menu { opacity: 0; pointer-events: none
 .player-shell[data-player-fullscreen="true"] .video-player { height: 100%; aspect-ratio: auto; object-fit: contain; }
 .player-shell[data-player-fullscreen="true"] .player-info-panel.open { max-height: 30dvh; overflow-y: auto; flex-shrink: 0; }
 .player-shell[data-player-fullscreen="true"] .player-controls-row { padding: 0 12px 8px; flex-shrink: 0; }
+.player-shell[data-player-fullscreen="true"] .master-bar { padding: 8px 12px 0; flex-shrink: 0; transition: opacity var(--motion-panel-duration); }
 .info-toggle-row { gap: 8px; }
-.player-shell[data-player-fullscreen="true"][data-controls-idle="true"] .player-controls-row { opacity: 0; pointer-events: none; }
+.player-shell[data-player-fullscreen="true"][data-controls-idle="true"] :is(.player-controls-row, .master-bar) { opacity: 0; pointer-events: none; }
 .player-fullscreen-button { min-width: 88px; min-height: 44px; justify-content: center; }
 .player-shell[data-player-fullscreen="true"] .master-bar { flex-wrap: nowrap; overflow-x: auto; }
 .player-shell[data-player-fullscreen="true"] .master-button { flex-shrink: 0; }

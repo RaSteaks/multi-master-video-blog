@@ -503,7 +503,6 @@ export function AppearanceControl({
         >
         <header className="appearance-panel-header">
           <div>
-            <span>DISPLAY</span>
             <h2 id={panelTitleId}>外观设置</h2>
           </div>
           <button

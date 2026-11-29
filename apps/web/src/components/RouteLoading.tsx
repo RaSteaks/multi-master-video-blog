@@ -8,9 +8,10 @@ export function RouteLoading({ variant }: { variant: RouteLoadingVariant }) {
       aria-label="正在加载页面内容"
       data-route-loading=""
     >
+      {/* Same order as the real heads: title first, then its lead or meta line. */}
       <header className="page-header route-loading-header">
-        <span className="skeleton skeleton-line skeleton-line-short" />
         <span className="skeleton skeleton-title" />
+        <span className="skeleton skeleton-line skeleton-line-short" />
         {variant !== "grid" && variant !== "grid-wide" ? (
           <span className="skeleton skeleton-line skeleton-line-wide" />
         ) : null}

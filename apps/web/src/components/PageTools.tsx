@@ -26,8 +26,10 @@ export function PageTools() {
   useEffect(() => {
     function keydown(event: KeyboardEvent) {
       const target = event.target;
+      // A 404 or error page under an article path has no page to act on; CSS hides the trigger there too.
       if (!available || behavior.hidden || event.defaultPrevented || event.isComposing || event.repeat
         || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || document.querySelector("dialog[open]")
+        || document.querySelector("main[data-route-status]")
         || (target instanceof HTMLElement && (target.isContentEditable || target.closest("input, textarea, select")))) return;
       if (event.key.toLowerCase() === "n") { event.preventDefault(); setOpen(value => !value); }
     }

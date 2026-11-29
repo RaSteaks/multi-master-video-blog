@@ -462,7 +462,7 @@ async function main() {
       assert.equal(denied.status(), articleToken.startsWith("__REPLACE") ? 503 : 401);
     }
     await page.goto(`${fixture.url}/write`, { waitUntil: "networkidle" });
-    await page.getByPlaceholder("ARTICLE_API_TOKEN", { exact: true }).waitFor();
+    await page.getByPlaceholder("粘贴文章令牌", { exact: true }).waitFor();
     assert.equal(await page.getByText("已作为作者登录", { exact: true }).count(), 0);
     pass("separate, same-valued explicit and placeholder article tokens never inherit author-session publication rights");
     assert.deepEqual(report.errors, []);

@@ -23,7 +23,7 @@ export default async function AlbumsPage({
 
   return (
     <main className="shell page-stack album-index">
-      <ListHeader eyebrow="Darkroom contact sheets" title="相簿">
+      <ListHeader title="相簿" lead="SDR 缩略图浏览，HDR 设备上看原片。">
         <AlbumsToolbar
           initialDialog={
             dialog === "upload" || dialog === "create" || dialog === "film" ? dialog : null

@@ -43,7 +43,7 @@ export function ProjectPreview({ project, active, auto, coverOverride, fallback 
   return <div ref={ref} className={styles.preview} data-media-pending={pending ? "" : undefined}
     data-preview-state={allowed ? status : "idle"}>
     {cover ? <AuthenticatedAssetImage src={cover} token={project.published ? undefined : ""} alt="" loading="lazy" />
-      : fallback ?? <div className={styles.placeholder} aria-hidden="true"><span>◇</span></div>}
+      : fallback ?? <div className={styles.placeholder} aria-hidden="true"><span>{websiteHost(project.url)}</span></div>}
     {showFrame ? <div inert aria-hidden="true" className={styles.previewFrame}
       style={{ opacity: !cover || status === "unverified" ? 1 : 0 }}>
       <iframe key={src} src={src} title={`${project.title}动态预览`} tabIndex={-1}
@@ -55,4 +55,13 @@ export function ProjectPreview({ project, active, auto, coverOverride, fallback 
         onError={() => setStatus("error")} />
     </div> : null}
   </div>;
+}
+
+/** A coverless site is named by its address until (or unless) its live frame paints. */
+function websiteHost(url: string) {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "") || "网站";
+  } catch {
+    return "网站";
+  }
 }

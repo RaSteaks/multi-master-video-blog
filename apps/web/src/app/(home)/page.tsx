@@ -75,13 +75,13 @@ function ProfileHub({
     <section
       className={`floating-widget profile-hub${layout ? " home-free-widget" : ""}${className ? ` ${className}` : ""}`}
       style={layout ? homeWidgetStyle(layout) : undefined}
-      aria-label="Personal introduction"
+      aria-label="个人介绍"
     >
       <div className="profile-avatar">
         {siteConfig.home.avatarUrl ? (
           <Image
             src={siteConfig.home.avatarUrl}
-            alt={`${siteConfig.home.profileName} avatar`}
+            alt={`${siteConfig.home.profileName} 的头像`}
             width={256}
             height={256}
             unoptimized
@@ -117,35 +117,35 @@ function CollectionCard({
     <section
       className={`floating-widget orbit-card orbit-collection${layout ? " home-free-widget" : ""}${className ? ` ${className}` : ""}`}
       style={layout ? homeWidgetStyle(layout) : undefined}
-      aria-label="Personal collection"
+      aria-label="站内栏目"
     >
-      <p className="orbit-eyebrow">{siteConfig.home.collectionEyebrow}</p>
       <h2>{siteConfig.home.collectionTitle}</h2>
       <p>{siteConfig.home.collectionSummary}</p>
+      {/* Counts for the collections; the laboratory has its own entry beside the social links. */}
       <div className="collection-links">
         <Link href="/videos">
           <span>{siteConfig.home.collectionBlogLabel}</span>
-          <strong>{videoCount}</strong>
+          <data value={videoCount}>{videoCount}</data>
         </Link>
         <Link href="/posts">
           <span>{siteConfig.home.collectionPostLabel}</span>
-          <strong>{postCount}</strong>
+          <data value={postCount}>{postCount}</data>
         </Link>
         <Link href="/albums">
           <span>{siteConfig.home.collectionAlbumLabel}</span>
-          <strong>{albumCount}</strong>
-        </Link>
-        <Link href="/project">
-          <span>实验室</span>
-          <strong>Lab</strong>
+          <data value={albumCount}>{albumCount}</data>
         </Link>
         <Link href="/about">
           <span>{siteConfig.home.collectionAboutLabel}</span>
-          <strong>{siteConfig.home.collectionAboutValue}</strong>
+          {siteConfig.home.collectionAboutValue ? (
+            <strong>{siteConfig.home.collectionAboutValue}</strong>
+          ) : (
+            <ArrowIcon />
+          )}
         </Link>
         <a href="/support" data-native-navigation>
           <span>播放与色彩支持</span>
-          <strong>Support</strong>
+          <ArrowIcon />
         </a>
       </div>
     </section>
@@ -175,7 +175,7 @@ function GitHubWidget({
       href={siteConfig.home.githubUrl}
       target="_blank"
       rel="noreferrer"
-      aria-label="Open GitHub profile"
+      aria-label="打开 GitHub 主页"
     >
       <GithubIcon />
       <span>GitHub</span>
@@ -194,7 +194,7 @@ function BilibiliWidget({
       href={siteConfig.home.bilibiliUrl}
       target="_blank"
       rel="noreferrer"
-      aria-label="Open Bilibili space"
+      aria-label="打开哔哩哔哩空间"
     >
       <BilibiliIcon />
       <span>Bilibili</span>
@@ -233,6 +233,14 @@ function setCssVar(
   if (value !== undefined) {
     style[name] = value;
   }
+}
+
+function ArrowIcon() {
+  return (
+    <svg className="collection-link-arrow" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M5 12h14M13 6l6 6-6 6" />
+    </svg>
+  );
 }
 
 function GithubIcon() {

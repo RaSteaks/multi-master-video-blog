@@ -136,7 +136,7 @@ export function ProjectGallery({ initial, presentation, createRequested, linkedP
   }
 
   return <>
-    <ListHeader eyebrow="我制作的一些网页与视觉实验" title="实验室">
+    <ListHeader title="实验室" lead="我制作的一些网页与视觉实验">
       {device ? <button type="button" className={styles.manageButton} aria-pressed={management} onClick={() => { previewLayout(layoutState.saved); if (session.author) setManaged(value => !value); else requestAuthorSignIn(() => setManaged(true)); }}>{management ? "返回公开展示" : "管理网站"}</button> : null}
     </ListHeader>
     {management ? <p className={styles.note}>草稿仅作者可见。通过页头工具中的“添加网站”创建，编辑网站可调整排序。</p> : null}
