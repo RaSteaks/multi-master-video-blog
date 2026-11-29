@@ -74,6 +74,8 @@ export function PageTools() {
       <rect x="13.9" y="13.9" width="8.5" height="8.5" rx="1.1" />
       <rect x="3.6" y="13.9" width="8.5" height="8.5" rx="1.1" />
     </svg>}
+    // The trigger is an icon: pointing at it or focusing it names it and its key.
+    decoration={<span className="page-tools-hint" aria-hidden="true">页面工具<kbd>N</kbd></span>}
     footer={notice ? <p className="create-menu-notice" role="status">{notice}</p> : null} />;
 }
 

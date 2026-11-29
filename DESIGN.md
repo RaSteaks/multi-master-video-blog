@@ -216,7 +216,8 @@ readout controls and the em-relative station signs use the `support*` radii.
 
 - `ActionMenu` owns the shared disclosure panel, keyboard focus and the same
   circular reveal/conceal as `AppearanceControl`; its radius follows live panel
-  dimensions. `PageTools` owns public, route-specific tools and the `N` shortcut.
+  dimensions. `PageTools` owns public, route-specific tools and the `N` shortcut; its icon
+  trigger shows "页面工具 N" beside it on hover or keyboard focus while closed.
   Its 26px SVG has four 8.5px swatches (1.8px gaps, 1.1px radii), with tones
   #E2E8EE / #A9B3BD / #737D88 on #1e2328; opening rotates only their fills
   clockwise, using `--motion-panel-duration`. The old framing corners are removed.

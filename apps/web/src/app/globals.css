@@ -1109,6 +1109,49 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
 ::view-transition-group(create-menu), ::view-transition-new(create-menu) { animation: none; }
 ::view-transition-old(create-menu) { animation: vt-hide 1ms both; }
 .create-menu--hidden { opacity: 0; pointer-events: none; }
+
+/* Page tools' trigger is an icon; a label with its key appears beside it on hover or
+   keyboard focus while the menu is closed. Touch opens the labelled menu directly. */
+.page-tools-hint {
+  position: absolute;
+  top: 50%;
+  right: calc(100% + 10px);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--line-light);
+  border-radius: var(--radius-sm);
+  background: var(--surface-raised);
+  padding: 6px 8px 6px 10px;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  translate: 4px -50%;
+  transition: opacity var(--transition-fast), translate var(--transition-fast);
+}
+
+.page-tools-hint kbd {
+  border: 1px solid var(--line-light);
+  border-radius: var(--radius-sm);
+  padding: 1px 5px;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .create-menu[data-open="false"] .action-menu-trigger:hover ~ .page-tools-hint {
+    opacity: 1;
+    translate: 0 -50%;
+  }
+}
+
+.create-menu[data-open="false"] .action-menu-trigger:focus-visible ~ .page-tools-hint {
+  opacity: 1;
+  translate: 0 -50%;
+}
 .create-menu--retreated:not(:focus-within) { opacity: 0.55; }
 .create-menu--retreated:not(:focus-within) .action-menu-trigger { scale: 0.7692; }
 .create-menu .action-menu-panel { max-width: calc(100vw - 40px); max-height: calc(100dvh - 100px); overflow-y: auto; }
