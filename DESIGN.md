@@ -315,8 +315,11 @@ readout controls and the em-relative station signs use the `support*` radii.
   control focus does. Auto immersion is phone-only (coarse pointer, landscape,
   viewport height at most 500px). Manual exit is respected until portrait return.
   Player geometry is reserved during fading; unmount never restores old scroll.
-  Standard native fullscreen is promoted when allowed, with stacked elements
-  unwound together on exit; native video-only fallback remains a documented limitation.
+  Immersion parks the hidden page at its top and restores the saved position on exit,
+  so a link followed from the immersive player opens the next page at its top.
+  The player draws its own controls, so no browser adds a video-only fullscreen
+  button; an engine that still enters video fullscreen is promoted to the whole
+  player when allowed, with stacked elements unwound together on exit.
   Home's three action slots use published project links and laboratory fallbacks;
   profile, layout breakpoints and visual tokens remain unchanged.
 
@@ -337,7 +340,9 @@ readout controls and the em-relative station signs use the `support*` radii.
   Reduced motion removes automatic playback and the throw. A native stage
   slider on pinned timed diagrams keeps the comparison frames available by
   keyboard and touch. Each visit samples a diagram and its options unless pinned.
-  The Appearance background tab stores the browser's choices, including off.
+  The Appearance background tab stores the browser's choices, including off. The
+  diagram rows appear in that tab on the homepage only, where the diagram draws, and
+  only the homepage's background reset clears them.
   Because the panel covers the desktop diagram and the pinned one sits below the
   fold on narrow screens, the chosen diagram also plays as a view-only 240px
   preview between the "首页图示" label and its options, filled with the page's own
@@ -563,17 +568,44 @@ readout controls and the em-relative station signs use the `support*` radii.
   picture holds. A coverless laboratory card names its host until its frame paints. A coverless article
   or video card shows its title in the frame, as the home film strip does.
 - The video page leads with the stage: title and a meta line (category, master count,
-  date), then the master bar on the picture's top edge, then the frame. The
-  description and tags follow the player like a wall label and fade with the other
-  chrome while watching. On desktop the player is sized by the window height (less
-  the ~330px above the frame) so the title, the bar and the whole frame fit the first
-  screen together. Every master stays in view on the page: the bar
-  wraps, two per row on phones, and never hides a master past the screen edge; only
-  fullscreen keeps a single scrolling row. In fullscreen the bar fades with the controls.
-  Each master button reads: the author's label, then a monospaced readout of what the
-  label does not already say (format, picture height, bit depth: "2160p · 10-bit"), and,
-  when the device probe finds no HDR display, a plain note "屏幕可能不支持 HDR" on the
-  HDR masters, which stay selectable.
+  date), then the frame. The description and tags follow the player like a wall label
+  and fade with the other chrome while watching. On desktop the player is sized by the
+  window height (less the ~274px above the frame) so the title and the whole frame fit
+  the first screen together. Very short desktop windows allow vertical scrolling to
+  keep enough width for the full bar, including the expanded volume slider.
+  The player draws its own controls (`PlayerControls`), as video sites do: a bar over
+  the bottom of the picture with the progress strip on top (buffered and played parts,
+  the time under the pointer), then play, volume and time on the left, and the master
+  menu, picture-in-picture and casting (only where the browser offers them), Playback
+  Info and fullscreen on the right. The bar sits on its own scrim panel, never a
+  gradient over the picture, and the played part is the text colour, not a hue. It
+  fades with the cursor 2.5s into playback or as soon as the mouse leaves the picture,
+  and stays while paused, while the menu is open and while keyboard focus is on a
+  control in the player. A click on the picture plays or pauses; a mouse click waits
+  briefly for a double-click. A double-click toggles fullscreen and preserves the prior
+  playback state and paused position, even with a longer system double-click interval.
+  On touch the first tap on a hidden bar only shows it. Keys inside the player: Space or K, ← / →
+  (5s), J / L (10s), M, F and 1–3; a held Space toggles once and never scrolls the
+  page. A seek while a master loads moves that load's target, and the bar shows it.
+  M and the mute button both restore sound from zero volume.
+  On a muted volume slider an increase key unmutes to the earlier volume. Phones,
+  upright or sideways, keep 44px targets (the progress strip's reaches up over the
+  picture) and drop mute, picture-in-picture and casting from the bar.
+  The master trigger names the master on screen, so the choice the page exists for is
+  visible whenever the bar is. Its menu opens above the bar, right-aligned, and closes
+  on a choice (a click or its 1–3 key), Escape, a press outside, or a change of view
+  (fullscreen, or crossing the phone width); focus it held returns to the trigger, so
+  the player's keys keep working. On a phone page it drops
+  down from the player's lower edge at the player's width, solid, so the options are a
+  short reach from the trigger and the picture stays in view; it follows the player
+  while the page scrolls, opens upward when there is no room below, and sits at the
+  document root so it clears the page tools. In fullscreen it opens above the bar, next
+  to the thumb. The chevron points where the menu opens, including a phone menu that
+  will open upward. Each master reads: the author's label, then
+  a monospaced readout of what the label does not already say (format, picture height,
+  bit depth: "2160p · 10-bit"), its 1–3 key, and, when the device probe finds no HDR
+  display, a plain note "屏幕可能不支持 HDR" on the HDR masters, which stay
+  selectable. The author's 添加母版 slot ends the menu.
   Playback Info labels are Chinese; values keep their source spellings, and a field
   the CMS never recorded shows "—". A failed master states the problem in Chinese,
   keeps the decoder's message as a monospaced detail, and offers 重试.
@@ -616,7 +648,8 @@ text at 12px or larger. Don't put kicker labels above headings, italicise Chines
 zoom covers on hover, or add hue next to a picture.
 
 Keep default gray immutable and preserve collections when resetting backgrounds.
-Use native controls, visible focus and explicit save/overwrite/clear labels.
+Use native form controls (the video player alone draws its own playback bar), visible
+focus and explicit save/overwrite/clear labels.
 Respect reduced motion even when saved speed is positive. Storage failure must
 not block editing, and must be reported inline. Do not silently save HSV edits
 over a collected color or write remote preferences.

@@ -1,13 +1,13 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { trackAnalyticsEvent } from "@/components/AnalyticsTracker";
 import type { VideoMaster } from "@/lib/directus";
 import { masterResolution, mediaUrl } from "@/lib/directus";
 import { getDefaultMaster, getSdrFallback, isPlayableMaster, isSdrMaster, playbackErrorMessage } from "@/lib/video-playback";
 import { isHdrVideo, selectAutomaticMaster } from "@/lib/video-capabilities";
-import { masterButtonDetail, playbackFormat } from "@/lib/video-format";
+import { playbackFormat } from "@/lib/video-format";
 import {
   LOADING_HINT_DELAY_MS,
   captureVideoFrame,
@@ -16,6 +16,8 @@ import {
   waitForPresentedFrame,
 } from "@/lib/master-switch";
 import styles from "./MediaPlayer.module.css";
+import { PlayGlyph, PlayerControls, useVideoClock } from "./PlayerControls";
+import { playerKeyAction, runPlayerKeyAction, seekTarget, togglePlayback } from "@/lib/player-controls";
 import { usePlayerViewing } from "@/lib/player-viewing";
 import { playbackLinkTime } from "@/lib/viewing";
 import { useAuthorDevice } from "@/lib/author-session";
@@ -31,6 +33,10 @@ type PlaybackState = "idle" | "loading" | "ready" | "playing" | "paused" | "erro
 
 /** How long the "switched to …" confirmation stays after the new master is on screen. */
 const SWITCHED_HINT_MS = 1600;
+/** A load reads a 0 target as "no seek", so a seek to the start mid-load lands just past it. */
+const RETARGET_START_SECONDS = 0.001;
+/** Give ordinary mouse double-clicks time to finish before starting or stopping the video. */
+const SINGLE_CLICK_DELAY_MS = 500;
 
 type PlaybackSnapshot = {
   targetMasterId: number;
@@ -89,7 +95,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
   const freezeRef = useRef<HTMLCanvasElement | null>(null);
   const freezeOwnerRef = useRef<number | null>(null);
   const settlingRequestRef = useRef<number | null>(null);
-  const userSwitchRef = useRef<{ requestId: number; label: string } | null>(null);
+  const userSwitchRef = useRef<{ requestId: number; label: string; time: number } | null>(null);
   const switchedTimerRef = useRef<number | null>(null);
   const [userSwitch, setUserSwitch] = useState<typeof userSwitchRef.current>(null);
   const switchTarget = userSwitch?.label;
@@ -107,6 +113,40 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
   const [capabilities, setCapabilities] = useState<DeviceCapabilities | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [menuOpen, setMenuOpen] = useState(false);
+  // A mouse that left the picture hides the bar while playing, as on other video sites.
+  const [pointerAway, setPointerAway] = useState(false);
+  const surfaceTapRef = useRef({ touch: false, hidden: false, menu: false });
+  const surfaceClickTimerRef = useRef<number | null>(null);
+  const appliedClickRef = useRef<{ paused: boolean; time: number } | null>(null);
+  const frameRef = useRef<HTMLDivElement | null>(null);
+  const menuOpenRef = useRef(false);
+
+  const cancelSurfaceClick = useCallback(() => {
+    if (surfaceClickTimerRef.current !== null) window.clearTimeout(surfaceClickTimerRef.current);
+    surfaceClickTimerRef.current = null;
+  }, []);
+  useEffect(() => cancelSurfaceClick, [cancelSurfaceClick]);
+
+  useLayoutEffect(() => {
+    menuOpenRef.current = menuOpen;
+  }, [menuOpen]);
+
+  useEffect(() => {
+    // How a tap on the picture started: the bar's state is read on window capture, before
+    // the viewing timer or the menu's outside-press handler change it for this same press.
+    const record = (event: PointerEvent) => {
+      const frame = frameRef.current;
+      if (!frame || !(event.target instanceof Node) || !frame.contains(event.target)) return;
+      surfaceTapRef.current = {
+        touch: event.pointerType !== "mouse",
+        hidden: frame.dataset.controls === "hidden",
+        menu: menuOpenRef.current,
+      };
+    };
+    window.addEventListener("pointerdown", record, true);
+    return () => window.removeEventListener("pointerdown", record, true);
+  }, []);
 
   const activeMaster = useMemo(
     () => playableMasters.find((m) => m.id === activeMasterId),
@@ -114,6 +154,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
   );
   // Capability rejection unmounts the video; manual selection mounts a new one.
   const viewing = usePlayerViewing(videoRef, shellRef, Boolean(activeMaster));
+  const clock = useVideoClock(videoRef, Boolean(activeMaster));
 
   useEffect(() => {
     // Navigating to a different project starts a fresh automatic selection.
@@ -553,7 +594,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
     const snapshot = capturePlaybackSnapshot(master.id, inFlight);
     pendingPlaybackRef.current = snapshot;
     holdFreezeFrame(snapshot.requestId);
-    userSwitchRef.current = { requestId: snapshot.requestId, label: master.label };
+    userSwitchRef.current = { requestId: snapshot.requestId, label: master.label, time: snapshot.time };
     setUserSwitch(userSwitchRef.current);
     setSwitchedLabel(null);
     // A batched B→A→B while B is still loading leaves activeMasterId unchanged,
@@ -572,6 +613,37 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
       setReloadNonce((value) => value + 1);
     }
   }, [activeMaster, capturePlaybackSnapshot]);
+
+  // While a load settles, the element is between sources and its own position is not the
+  // one the viewer sees. A seek then retargets that load (and any switch queued behind
+  // it), which seeks there itself once it can; the bar shows the new target meanwhile.
+  const loadTargets = useCallback(() => [
+    settlingRequestRef.current !== null ? lastLoadSnapshotRef.current : null,
+    pendingPlaybackRef.current,
+  ].filter((snapshot): snapshot is PlaybackSnapshot => snapshot !== null), []);
+
+  const playbackPosition = useCallback(
+    () => loadTargets().at(-1)?.time ?? playbackTime(videoRef.current),
+    [loadTargets],
+  );
+
+  const seekTo = useCallback((time: number) => {
+    const video = videoRef.current;
+    if (!video || !Number.isFinite(time)) return;
+    const targets = loadTargets();
+    if (!targets.length) {
+      video.currentTime = time;
+      return;
+    }
+    const target = Math.max(time, RETARGET_START_SECONDS);
+    for (const snapshot of targets) snapshot.time = target;
+    // Past load(), the element can seek now; the load's check then finds it in place.
+    if (settlingRequestRef.current !== null && !loadingMasterRef.current) video.currentTime = target;
+    if (userSwitchRef.current) {
+      userSwitchRef.current = { ...userSwitchRef.current, time: target };
+      setUserSwitch(userSwitchRef.current);
+    }
+  }, [loadTargets]);
 
   if (!activeMaster) {
     return (
@@ -606,6 +678,14 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
     activeMaster.dolby_compatibility_id,
   );
 
+  // The bar stays while paused, while the master menu is open, while keyboard focus is
+  // on a control in the player, and for 2.5 s after the last pointer or key activity
+  // with the mouse over the picture.
+  const controlsVisible = !viewing.playing || menuOpen || viewing.focusHeld || (!viewing.idle && !pointerAway);
+  const trackPointer = (event: ReactPointerEvent) => {
+    if (event.pointerType === "mouse") setPointerAway(false);
+  };
+
   return (
     <section
       ref={shellRef}
@@ -616,65 +696,84 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
       data-playing={viewing.playing}
       aria-label="视频播放器"
       onKeyDown={(event) => {
-        // 1–3 pick a master while focus is inside the player; native video keys are untouched.
+        setPointerAway(false);
+        // 1–3 pick a master while focus is inside the player, and close the menu as a
+        // click on an option does (the menu itself returns focus it held to the trigger).
         const shortcut = masterShortcutIndex(event.nativeEvent, playableMasters.length);
-        if (shortcut === null) return;
+        if (shortcut !== null) {
+          event.preventDefault();
+          switchMaster(playableMasters[shortcut]);
+          setMenuOpen(false);
+          return;
+        }
+        // The master menu owns its own arrows and Escape.
+        if (event.target instanceof Element && event.target.closest(".player-version-menu")) return;
+        const action = playerKeyAction(event.nativeEvent);
+        if (!action) return;
         event.preventDefault();
-        switchMaster(playableMasters[shortcut]);
+        const video = videoRef.current;
+        if (action.kind === "seek" && video) seekTo(seekTarget(playbackPosition(), action.by, video.duration));
+        else runPlayerKeyAction(video, action);
       }}
     >
       <div className="player-layout">
         <div className="player-main">
-          {/* The masters lead: the bar sits on the picture's top edge, so the choice this
-              page exists for is in view with the first screen and while watching. */}
-          <div className="master-bar" role="group" aria-label="母版切换">
-            {playableMasters.map((master, masterIndex) => {
-              // Detection is a hint, so the note says "may"; the master stays selectable.
-              const hdrUnsupported = Boolean(capabilities && !capabilities.hdr && isHdrMaster(master));
-              return (
-                <button
-                  className={
-                    master.id === activeMaster.id ? "master-button active" : "master-button"
-                  }
-                  key={master.id}
-                  aria-keyshortcuts={masterIndex < 3 ? String(masterIndex + 1) : undefined}
-                  onClick={() => switchMaster(master)}
-                  type="button"
-                  aria-pressed={master.id === activeMaster.id}
-                  aria-label={`切换到 ${master.label}（${playbackFormat(master)}）${hdrUnsupported ? "，这块屏幕可能不支持 HDR" : ""}`}
-                >
-                  <span
-                    className={`master-dot master-dot-${master.type}`}
-                    aria-hidden="true"
-                  />
-                  <span className="master-button-label">
-                    <span>{master.label}</span>
-                    <small>{masterButtonDetail(master)}</small>
-                    {hdrUnsupported ? <small className="master-caution">屏幕可能不支持 HDR</small> : null}
-                  </span>
-                </button>
-              );
-            })}
-            {addMaster && device ? (
-              <Link className="master-add" href={addMaster.href}>
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" aria-hidden="true">
-                  <path d="M12 5v14M5 12h14" />
-                </svg>
-                {addMaster.label}
-              </Link>
-            ) : null}
-          </div>
-
-          <div className="player-frame" data-state={playbackState} data-vt="cover">
-            {/* Prefer whole-player fullscreen; Safari/Firefox may retain their native video-only button. */}
+          <div
+            ref={frameRef}
+            className="player-frame"
+            data-state={playbackState}
+            data-controls={controlsVisible ? "shown" : "hidden"}
+            data-vt="cover"
+            onPointerEnter={trackPointer}
+            onPointerMove={trackPointer}
+            onPointerLeave={(event) => { if (event.pointerType === "mouse") setPointerAway(true); }}
+          >
+            {/* The site draws its own controls, so no browser adds a second, video-only
+                fullscreen button; whole-player fullscreen keeps the bar and the masters. */}
             <video
               ref={videoRef}
               className="video-player"
-              controls
-              controlsList="nodownload nofullscreen"
-              onDoubleClickCapture={event => {
-                // Use the page gesture when the browser exposes it; native fullscreen is synchronized by the viewing hook.
-                event.preventDefault(); event.stopPropagation(); void viewing.toggleFullscreen();
+              tabIndex={-1}
+              x-webkit-airplay="allow"
+              onClick={(event) => {
+                const tap = surfaceTapRef.current;
+                if (event.detail <= 1) appliedClickRef.current = null;
+                // A tap that closed the master menu, or a touch that only brought the bar
+                // back, does not also pause the picture.
+                if (tap.menu || (tap.touch && tap.hidden)) return;
+                if (tap.touch) {
+                  togglePlayback(videoRef.current);
+                  return;
+                }
+                cancelSurfaceClick();
+                if (event.detail > 1) return;
+                const video = event.currentTarget;
+                surfaceClickTimerRef.current = window.setTimeout(() => {
+                  surfaceClickTimerRef.current = null;
+                  if (video !== videoRef.current) return;
+                  appliedClickRef.current = { paused: video.paused || video.ended, time: video.currentTime };
+                  togglePlayback(video);
+                }, SINGLE_CLICK_DELAY_MS);
+              }}
+              onDoubleClickCapture={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                cancelSurfaceClick();
+                // The OS double-click interval is not exposed to the page. A slow native
+                // double-click can arrive after the first click acted. Restore its intent
+                // and, for a paused frame, its position before switching the viewing mode.
+                const applied = appliedClickRef.current;
+                appliedClickRef.current = null;
+                const video = event.currentTarget;
+                if (!surfaceTapRef.current.touch && applied) {
+                  if (applied.paused) {
+                    video.pause();
+                    if (video.currentTime !== applied.time) video.currentTime = applied.time;
+                  } else if (video.paused) {
+                    void video.play().catch(() => {});
+                  }
+                }
+                void viewing.toggleFullscreen();
               }}
               onContextMenu={(event) => event.preventDefault()}
               playsInline
@@ -694,30 +793,31 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
             >
               {statusText ?? statusChip?.text}
             </p>
+            {clock.paused && !clock.started && playbackState !== "error" ? (
+              <span className="player-center-play" aria-hidden="true"><PlayGlyph /></span>
+            ) : null}
+            <PlayerControls
+              videoRef={videoRef}
+              clock={clock}
+              heldTime={userSwitch?.time ?? null}
+              onSeek={seekTo}
+              visible={controlsVisible}
+              masters={playableMasters}
+              activeMaster={activeMaster}
+              hdrUnsupported={(master) => Boolean(capabilities && !capabilities.hdr && isHdrMaster(master))}
+              onSelect={switchMaster}
+              addMaster={addMaster && device ? addMaster : null}
+              menuOpen={menuOpen}
+              onMenuOpenChange={setMenuOpen}
+              infoOpen={infoOpen}
+              onToggleInfo={() => setInfoOpen((open) => !open)}
+              fullscreen={viewing.fullscreen}
+              onToggleFullscreen={() => void viewing.toggleFullscreen()}
+            />
           </div>
           <p className={styles.srOnly} role="status" aria-live="polite">
             {announcement}
           </p>
-
-          <div className="player-controls-row">
-            <div className="info-toggle-row">
-              <button type="button" className="info-toggle player-fullscreen-button" onClick={() => void viewing.toggleFullscreen()} aria-keyshortcuts="F">
-                {viewing.fullscreen ? "退出全屏" : "全屏"}
-              </button>
-              <button
-                className={infoOpen ? "info-toggle active" : "info-toggle"}
-                onClick={() => setInfoOpen((open) => !open)}
-                type="button"
-                aria-expanded={infoOpen}
-                aria-controls="player-info-panel"
-              >
-                <span>{infoOpen ? "收起播放信息" : "播放信息"}</span>
-                <span className="info-toggle-state" aria-hidden="true">
-                  {infoOpen ? "\u2212" : "+"}
-                </span>
-              </button>
-            </div>
-          </div>
 
           {/* Playback Info shows stream/device details; source provenance stays in upload results. */}
           <aside
@@ -821,7 +921,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
               role="alert"
             >
               {/* Say what happened and what to do; the decoder's own message is the detail. */}
-              <p>这个母版暂时无法播放。可以重试，或在上方换一个母版。</p>
+              <p>这个母版暂时无法播放。可以重试，或在播放器右下角的母版菜单里换一个。</p>
               <p className="player-error-detail">{error}</p>
               {playbackState === "error" ? (
                 <button

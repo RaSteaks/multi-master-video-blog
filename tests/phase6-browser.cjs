@@ -5,6 +5,9 @@ const { execFileSync } = require("node:child_process");
 const { webkit, firefox } = require("playwright");
 const { startFixture } = require("./helpers/create-menu-fixture.cjs");
 
+// Pointer activity anywhere restarts the player's 2.5 s timer, as a real tap would.
+const wake = p => p.evaluate(() => document.dispatchEvent(new PointerEvent("pointermove", { bubbles: true })));
+
 async function main() {
   const engine = process.env.PHASE6_BROWSER === "firefox" ? firefox : webkit;
   const fixture = await startFixture({ name: `phase6-${engine.name()}`, cmsPort: 18058, apiPort: 18063, webPort: 13003 });
@@ -119,7 +122,7 @@ async function main() {
     await page.waitForFunction(() => getComputedStyle(document.querySelector(".video-title")).opacity === "0");
     await page.mouse.move(300, 200);
     await page.waitForFunction(() => document.documentElement.dataset.watching === "active");
-    await page.locator(".master-button").first().focus();
+    await page.locator(".player-version-trigger").focus();
     // Safari's OS keyboard-navigation setting may skip buttons on Tab. Exercise
     // a real key interaction on the focused control without leaving the player.
     await page.keyboard.press("ArrowRight");
@@ -129,14 +132,16 @@ async function main() {
     await page.keyboard.press("f");
     await page.waitForFunction(() => document.documentElement.dataset.watching === "fullscreen");
     assert.equal(await page.locator(".liquid-bg").first().getAttribute("data-liquid-speed"), "0");
-    await page.locator(".master-button").nth(1).click();
-    await page.waitForFunction(() => document.querySelectorAll(".master-button")[1]?.getAttribute("aria-pressed") === "true");
+    await page.mouse.move(700, 500);
+    await page.locator(".player-version-trigger").click();
+    await page.locator(".master-option").nth(1).click();
+    await page.waitForFunction(() => document.querySelectorAll(".master-option")[1]?.getAttribute("aria-pressed") === "true");
     await page.waitForFunction(() => document.querySelector(".player-frame").dataset.state !== "loading" && document.querySelector("video").readyState >= 2);
-    assert.equal(await page.locator(".master-button").nth(1).getAttribute("aria-pressed"), "true");
+    assert.equal(await page.locator(".master-option").nth(1).getAttribute("aria-pressed"), "true");
     assert.ok(await page.getByRole("button", { name: "退出全屏", exact: true }).evaluate(element => element.getBoundingClientRect().bottom <= innerHeight));
     await page.screenshot({ path: path.join(fixture.output, "whole-player-fullscreen.png") });
     await page.waitForFunction(() => document.querySelector(".player-shell").dataset.controlsIdle === "true");
-    await page.waitForFunction(() => getComputedStyle(document.querySelector(".player-controls-row")).opacity === "0");
+    await page.waitForFunction(() => getComputedStyle(document.querySelector(".player-controls")).opacity === "0");
     await page.mouse.move(320, 180);
     await page.waitForFunction(() => document.querySelector(".player-shell").dataset.controlsIdle === "false");
     await page.keyboard.press("Escape");
@@ -195,7 +200,8 @@ async function main() {
     await phone.waitForFunction(() => document.documentElement.dataset.watching === "fullscreen" && getComputedStyle(document.querySelector(".site-header")).opacity === "0");
     assert.ok(await phone.getByRole("button", { name: "退出全屏", exact: true }).evaluate(element => element.getBoundingClientRect().bottom <= innerHeight));
     await phone.screenshot({ path: path.join(fixture.output, "mobile-landscape.png") });
-    for (const selector of [".info-toggle", ".master-button"]) {
+    await wake(phone);
+    for (const selector of [".player-info", ".player-version-trigger", ".player-fullscreen-button"]) {
       assert.ok(await phone.locator(selector).first().evaluate(element => element.getBoundingClientRect().height >= 44));
     }
     await phone.getByRole("button", { name: "退出全屏", exact: true }).click();
@@ -222,6 +228,7 @@ async function main() {
     const authorLogin = await mobile.request.post(`${fixture.url}/api/author/session`, { headers: { Origin: fixture.url }, data: { token: fixture.token } });
     assert.ok(authorLogin.ok());
     await phone.reload({ waitUntil: "networkidle" });
+    await phone.locator(".player-version-trigger").click();
     await phone.locator(".master-add").waitFor();
     assert.ok(await phone.locator(".master-add").evaluate(element => element.getBoundingClientRect().height >= 44));
     await phone.evaluate(() => scrollTo({ top: 150, behavior: "instant" }));
@@ -229,6 +236,9 @@ async function main() {
     await phone.setViewportSize({ width: 844, height: 390 });
     await phone.evaluate(async () => { const video = document.querySelector("video"); video.muted = true; await video.play(); });
     await phone.locator(".player-immersive").waitFor();
+    // Entering fullscreen closes the menu; open it again inside the immersive player.
+    await wake(phone);
+    await phone.locator(".player-version-trigger").click();
     await phone.locator(".master-add").click();
     await phone.waitForURL(/\/upload\?projectId=50$/);
     await phone.locator("form.upload-form").waitFor();
@@ -249,6 +259,7 @@ async function main() {
     await fullPage.waitForFunction(() => document.querySelector("video")?.readyState >= 2);
     await fullPage.locator(".player-fullscreen-button").click();
     await fullPage.waitForFunction(() => document.documentElement.dataset.watching === "fullscreen");
+    await fullPage.locator(".player-version-trigger").click();
     await fullPage.locator(".master-add").click();
     await fullPage.waitForURL(/\/upload\?projectId=50$/);
     await fullPage.locator("form.upload-form").waitFor();

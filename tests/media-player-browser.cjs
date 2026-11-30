@@ -76,7 +76,7 @@ const server = http.createServer((req, res) => {
   if (url.pathname.startsWith("/api/")) return send(res, "", "text/plain", 204);
   send(res, `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
     <link rel="stylesheet" href="/globals.css"><link rel="stylesheet" href="/client.css"></head>
-    <body><main class="shell page-stack" style="padding-top:24px"><div id="root"></div><button id="outside">页面其他位置</button></main>
+    <body><main class="shell page-stack video-detail" style="padding-top:24px"><div id="root"></div><button id="outside">页面其他位置</button></main>
     <script>window.__MASTERS__=${JSON.stringify(masters)}</script><script src="/client.js"></script></body></html>`, "text/html");
 });
 function proxy(target, res) {
@@ -148,13 +148,24 @@ async function newPage(viewport = { width: 1280, height: 900 }) {
 }
 
 const video = (p) => p.locator("video");
-const active = (p) => p.locator(".master-button.active .master-button-label > span").first().innerText();
+const ACTIVE_LABEL = '.master-option[aria-pressed="true"] .master-option-label > span';
+const active = (p) => p.locator(ACTIVE_LABEL).first().innerText();
+// Masters live in the bar's menu: bring the bar back with the pointer, open the menu, pick.
+async function pick(p, name) {
+  const option = p.getByRole("button", { name, includeHidden: true });
+  if (!(await option.isVisible())) {
+    const box = await p.locator(".player-frame").boundingBox();
+    await p.mouse.move(box.x + box.width / 2, box.y + box.height / 3);
+    await p.locator(".player-version-trigger").click();
+  }
+  await option.click();
+}
 const events = (p, since) => p.evaluate((mark) => window.__events.filter((event) => event.at >= mark), since);
 const now = (p) => p.evaluate(() => performance.now());
 async function ready(p, label) {
   await p.waitForFunction((expected) => {
     const element = document.querySelector("video");
-    const current = document.querySelector(".master-button.active .master-button-label > span")?.textContent;
+    const current = document.querySelector('.master-option[aria-pressed="true"] .master-option-label > span')?.textContent;
     return current === expected && element && element.readyState >= 2 && !element.seeking &&
       document.querySelector(".player-frame canvas")?.dataset.visible !== "true";
   }, label, { timeout: 20000 });
@@ -186,8 +197,8 @@ let base;
     // The local preview clip is 2 s long, so positions stay inside it.
     await seekTo(p, 1.2);
     const mark = await now(p);
-    await p.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
-    assert.equal(await p.getByRole("button", { name: "切换到 SDR B（SDR）" }).getAttribute("aria-pressed"), "true");
+    await pick(p, "切换到 SDR B（SDR）");
+    assert.equal(await p.getByRole("button", { name: "切换到 SDR B（SDR）", includeHidden: true }).getAttribute("aria-pressed"), "true");
     assert.equal(await p.locator(".player-frame canvas").getAttribute("data-visible"), "true", "outgoing SDR frame is held");
     await p.waitForTimeout(90);
     assert.notEqual(await p.locator('.player-frame p[aria-hidden="true"]').getAttribute("data-visible"), "true", "no hint before the threshold");
@@ -213,7 +224,7 @@ let base;
 
     // Fast completion: no busy hint flashes.
     const fast = await now(p);
-    await p.getByRole("button", { name: "切换到 SDR A（SDR）" }).click();
+    await pick(p, "切换到 SDR A（SDR）");
     await settle(p, "SDR A");
     const fastChips = (await events(p, fast)).filter((event) => event.type === "chip" && event.detail.visible);
     const busy = fastChips.filter((event) => event.detail.text.startsWith("正在"));
@@ -258,7 +269,7 @@ let base;
     await p.evaluate(() => {
       const input = document.createElement("input");
       input.id = "inside-input";
-      document.querySelector(".player-controls-row").append(input);
+      document.querySelector(".player-controls").append(input);
     });
     await p.locator("#inside-input").focus();
     await p.keyboard.type("2");
@@ -295,11 +306,45 @@ let base;
     await context.close();
   }
 
+  // ---- Seeking mid-switch, master keys in the menu, a held Space ----
+  {
+    const { context, page: p } = await newPage();
+    await seekTo(p, 1.2);
+    const mark = await now(p);
+    await pick(p, "切换到 SDR B（SDR）");
+    // SDR B loads 700 ms late: ← (5 s back, so the very start) lands while it is in flight.
+    await p.keyboard.press("ArrowLeft");
+    assert.equal(await p.locator(".player-time-now").innerText(), "0:00", "the bar shows the new target at once");
+    await settle(p, "SDR B");
+    assert.ok(await video(p).evaluate((element) => element.currentTime) < 0.35, "the load lands on the new target");
+    assert.ok((await events(p, mark)).some((event) => event.type === "announce" && event.detail === "已切换到 SDR B"));
+    pass("A seek during a switch retargets the load, and the switch still completes");
+
+    await p.locator(".player-version-trigger").click();
+    assert.equal(await p.evaluate(() => document.activeElement?.closest(".player-version-menu") !== null), true, "focus starts in the menu");
+    await p.keyboard.press("1");
+    await settle(p, "SDR A");
+    assert.equal(await p.locator(".player-version-menu").isHidden(), true, "a 1–3 choice closes the menu");
+    assert.equal(await p.evaluate(() => document.activeElement?.classList.contains("player-version-trigger")), true, "focus returns to the trigger");
+    pass("A master key pressed in the open menu switches, closes it and returns focus to the trigger");
+
+    const held = await p.locator(".player-scrub").evaluate((element) => {
+      element.focus();
+      const video = document.querySelector("video");
+      const paused = video.paused;
+      const prevented = !element.dispatchEvent(new KeyboardEvent("keydown", { key: " ", repeat: true, bubbles: true, cancelable: true }));
+      return { prevented, unchanged: video.paused === paused };
+    });
+    assert.deepEqual(held, { prevented: true, unchanged: true }, "a repeated Space is taken without toggling");
+    pass("A held Space never reaches the page's scrolling and toggles only once");
+    await context.close();
+  }
+
   // ---- Returning to an in-flight master within one React batch ----
   {
     const { context, page: p } = await newPage();
     await seekTo(p, 1.2);
-    await p.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
+    await pick(p, "切换到 SDR B（SDR）");
     await p.waitForTimeout(100);
     // B is already active but still loading: 1→2 must replace the invalidated B
     // request even though the batch ends with the same rendered master id.
@@ -325,7 +370,7 @@ let base;
         return new Promise(() => {});
       };
     });
-    await p.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
+    await pick(p, "切换到 SDR B（SDR）");
     await p.waitForFunction(() => window.__pendingPlayStarted, null, { timeout: 10000 });
     await p.waitForFunction(() => document.querySelector(".player-frame canvas")?.dataset.visible !== "true", null, { timeout: 3500 });
     const heldAfterPlayMs = await p.evaluate(() => performance.now() - window.__pendingPlayStarted);
@@ -339,7 +384,7 @@ let base;
   {
     const { context, page: p } = await newPage();
     const mark = await now(p);
-    await p.getByRole("button", { name: "切换到 SDR 损坏（SDR）" }).click();
+    await pick(p, "切换到 SDR 损坏（SDR）");
     await p.locator(".player-error[role='alert']").waitFor({ timeout: 20000 });
     assert.equal(await p.locator(".player-frame canvas").getAttribute("data-visible"), null, "error releases the held frame");
     const log = await events(p, mark);
@@ -349,9 +394,9 @@ let base;
     pass("A failing SDR master shows its error at once, never claims success, and drops the held frame");
 
     await p.getByRole("button", { name: "重试播放" }).waitFor();
-    await p.getByRole("button", { name: "切换到 SDR A（SDR）" }).click();
+    await pick(p, "切换到 SDR A（SDR）");
     await settle(p, "SDR A");
-    await p.getByRole("button", { name: "切换到 HDR10 损坏（HDR10）" }).click();
+    await pick(p, "切换到 HDR10 损坏（HDR10）");
     await p.locator(".player-warning[role='status']", { hasText: "已改用 SDR A" }).waitFor({ timeout: 20000 });
     await ready(p, "SDR A");
     pass("A failing HDR master keeps the existing SDR fallback");
@@ -367,7 +412,7 @@ let base;
       };
     });
     const refused = await now(p);
-    await p.getByRole("button", { name: "切换到 HLG（HLG）" }).click();
+    await pick(p, "切换到 HLG（HLG）");
     await settle(p, "HLG");
     const refusedLog = await events(p, refused);
     assert.ok(refusedLog.some((event) => event.type === "announce" && event.detail === "已切换到 HLG"));
@@ -381,7 +426,7 @@ let base;
     const { context, page: p } = await newPage();
     await seekTo(p, 1.2);
     const mark = await now(p);
-    await p.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
+    await pick(p, "切换到 SDR B（SDR）");
     // Simulate a decoder that ignores both the initial seek and its correction.
     // The old picture must still be released, without announcing a successful switch.
     await video(p).evaluate((element) => {
@@ -401,7 +446,7 @@ let base;
       element.requestVideoFrameCallback = () => 1;
       element.cancelVideoFrameCallback = () => {};
     });
-    await stalled.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
+    await pick(stalled, "切换到 SDR B（SDR）");
     await ready(stalled, "SDR B");
     const stalledLog = await events(stalled, start);
     assert.equal(stalledLog.some((event) => event.type === "announce" && event.detail.startsWith("已切换")), false);
@@ -417,7 +462,7 @@ let base;
       element.cancelVideoFrameCallback = () => {};
     });
     const sought0 = await now(sought);
-    await sought.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
+    await pick(sought, "切换到 SDR B（SDR）");
     await ready(sought, "SDR B");
     await sought.waitForFunction(() => window.__announcement === "已切换到 SDR B", null, { timeout: 2000 });
     const soughtLog = await events(sought, sought0);
@@ -426,6 +471,89 @@ let base;
     assert.ok(release.at - settled.at < 1000, `the held frame is not kept to the timeout (${Math.round(release.at - settled.at)}ms after seeked)`);
     pass("A paused seek with no frame callback still confirms the switch without waiting out the timeout");
     await seekContext.close();
+  }
+
+  // A constrained phone menu must keep its scroll offset when it follows the player.
+  {
+    const { context, page: p } = await newPage({ width: 390, height: 364 });
+    await p.locator(".player-version-trigger").click();
+    const menu = p.locator(".player-version-menu");
+    const offset = await menu.evaluate(async element => {
+      element.scrollTop = element.scrollHeight;
+      const before = element.scrollTop;
+      window.dispatchEvent(new Event("resize"));
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return { before, after: element.scrollTop };
+    });
+    assert.ok(offset.before > 0, "the options overflow the phone viewport");
+    assert.equal(offset.after, offset.before);
+    await p.screenshot({ path: path.join(output, "phone-menu-scrolled.png") });
+    await menu.locator(".master-option").last().click();
+    assert.equal(await menu.isHidden(), true);
+    pass("A scrolled phone menu keeps its last option reachable across repositioning");
+    await context.close();
+  }
+
+  {
+    const { context, page: p } = await newPage({ width: 1280, height: 430 });
+    await p.locator(".player-mute").hover();
+    await p.waitForFunction(() => document.querySelector(".player-volume-slider").getBoundingClientRect().width >= 63);
+    const fullscreen = p.locator(".player-fullscreen-button");
+    assert.ok(await fullscreen.evaluate(element => {
+      const rect = element.getBoundingClientRect();
+      return element.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    }), "fullscreen is hit-testable while the volume slider is expanded");
+    await p.screenshot({ path: path.join(output, "short-window-controls.png") });
+    await fullscreen.click();
+    await p.waitForFunction(() => document.querySelector(".player-shell").dataset.playerFullscreen === "true");
+    await fullscreen.click();
+    await p.waitForFunction(() => document.querySelector(".player-shell").dataset.playerFullscreen === "false");
+    pass("Fullscreen remains clickable from the expanded bar in a short desktop window");
+
+    // Exercise both unmute paths while paused so the fixture stays silent.
+    const slider = p.locator(".player-volume-slider");
+    for (const input of ["keyboard", "button"]) {
+      await slider.focus();
+      await p.keyboard.press("Home");
+      assert.equal(await video(p).evaluate(element => element.volume), 0);
+      if (input === "keyboard") await p.keyboard.press("m");
+      else await p.locator(".player-mute").click();
+      assert.ok(await video(p).evaluate(element => !element.muted && element.volume > 0));
+    }
+    pass("M and the mute button both unmute a zero-volume slider");
+
+    await video(p).evaluate(element => { element.muted = true; element.loop = true; });
+    const picture = video(p);
+    const position = { x: 60, y: 45 };
+    // clickCount: 2 on locator.click() sends two complete clicks. Only send the
+    // second down/up here, carrying the OS click count at the chosen interval.
+    const finishDoubleClick = async () => {
+      await p.mouse.down({ clickCount: 2 });
+      await p.mouse.up({ clickCount: 2 });
+    };
+    await seekTo(p, 0.7);
+    for (const interval of [340, 700]) {
+      const start = await picture.evaluate(element => element.currentTime);
+      const mark = await now(p);
+      await picture.click({ position });
+      await p.waitForTimeout(interval);
+      await finishDoubleClick();
+      await p.waitForFunction(() => document.querySelector(".player-shell").dataset.playerFullscreen === "true");
+      const after = await picture.evaluate(element => ({ paused: element.paused, time: element.currentTime }));
+      assert.ok(after.paused && Math.abs(after.time - start) < 0.05,
+        `double-click at ${interval}ms: expected paused at ${start}, got ${JSON.stringify(after)}`);
+      if (interval === 340) assert.ok(!(await events(p, mark)).some(event => event.type === "video:playing"));
+      await fullscreen.click();
+      await p.waitForFunction(() => document.querySelector(".player-shell").dataset.playerFullscreen === "false");
+    }
+    await picture.click({ position });
+    await p.waitForFunction(() => !document.querySelector("video").paused);
+    await picture.click({ position });
+    await p.waitForFunction(() => document.querySelector("video").paused);
+    await finishDoubleClick();
+    await p.waitForFunction(() => document.querySelector(".player-shell").dataset.playerFullscreen === "true" && !document.querySelector("video").paused);
+    pass("A single click toggles playback and a slow double-click preserves playing or paused intent and the paused frame");
+    await context.close();
   }
 
   // ---- Unmount mid-switch, reduced motion, phone size ----
@@ -438,7 +566,7 @@ let base;
     assert.doesNotMatch(await chip.evaluate((element) => getComputedStyle(element).transitionProperty), /transform|translate|all/);
     pass("Reduced motion: the status hint only fades (no movement)");
 
-    await p.getByRole("button", { name: "切换到 SDR B（SDR）" }).click();
+    await pick(p, "切换到 SDR B（SDR）");
     await p.waitForTimeout(260);
     await p.screenshot({ path: path.join(output, "switching-mobile.png") });
     assert.equal(await p.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);

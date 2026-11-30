@@ -239,9 +239,10 @@ a {
    so it never fights hover lifts or layout transforms. */
 :is(
   .site-header nav a,
-  .master-button,
+  .player-control,
+  .player-version-trigger,
+  .master-option,
   .master-add,
-  .info-toggle,
   .info-close,
   .retry-button,
   .upload-actions button:not(:disabled),
@@ -4202,6 +4203,7 @@ body:has(main[data-route-status]) .create-menu {
 
 
 .player-main {
+  container: video-player / inline-size;
   display: grid;
   gap: 14px;
   min-width: 0;
@@ -4314,56 +4316,528 @@ body:has(main[data-route-status]) .create-menu {
   outline-offset: 2px;
 }
 
-/* ---- Controls row ---- */
-.player-controls-row {
-  display: grid;
-  gap: 10px;
-}
-
 /* Short desktop windows: size the picture by the window's height so everything above
-   it (site header, back link, one-line title, meta, master bar: about 330px) and the
-   whole frame fit on the first screen together. Fullscreen is untouched. */
+   it (site header, back link, one-line title, meta: about 274px) and the whole frame
+   fit on the first screen together. In very short windows the full desktop bar,
+   including its expanded volume slider, takes precedence over fitting the height. */
 @media (min-width: 901px) {
   .video-detail .player-shell:not([data-player-fullscreen="true"]) {
-    width: min(1120px, 100%, calc((100dvh - 330px) * 16 / 9));
+    width: min(100%, clamp(30rem, calc((100dvh - 274px) * 16 / 9), 1120px));
     margin: 0;
   }
 }
 
-.info-toggle-row {
-  display: flex;
-  justify-content: flex-start;
+/* ---- Playback bar ----
+   The site's own controls over the bottom of the picture (PlayerControls). They sit on
+   their own scrim panel, so the picture around them is never tinted or blurred, and they
+   fade out while playing. The two variables size the panel for the menu above it. */
+.player-frame {
+  --player-bar-inset: 12px;
+  --player-bar-height: 72px;
 }
 
-/* ---- Master switcher ---- */
-.master-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
+.player-frame[data-controls="hidden"] {
+  cursor: none;
 }
 
-.master-button {
+.player-controls {
+  position: absolute;
+  right: var(--player-bar-inset);
+  bottom: var(--player-bar-inset);
+  left: var(--player-bar-inset);
+  z-index: 3;
+  display: grid;
+  gap: 2px;
+  border: 1px solid rgb(var(--white-rgb) / 0.08);
+  border-radius: var(--radius-lg);
+  background: rgb(var(--scrim-rgb) / 0.84);
+  padding: 4px 8px 6px;
+  color: var(--text);
+  transition: opacity var(--motion-control-duration) var(--motion-ease);
+}
+
+/* Hidden by MediaPlayer while playing: 2.5s after the last activity, or once the mouse
+   leaves the picture. Keyboard focus on a control in the player holds it. */
+.player-controls[data-visible="false"] {
+  opacity: 0;
+  pointer-events: none;
+  transition-duration: var(--motion-panel-duration);
+}
+
+/* Large play mark before the first play, centred on the picture above the bar. It is
+   only a sign: the click lands on the picture, which plays. */
+.player-center-play {
+  position: absolute;
+  top: calc((100% - var(--player-bar-height) - var(--player-bar-inset)) / 2);
+  left: 50%;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  border: 1px solid rgb(var(--white-rgb) / 0.12);
+  border-radius: 50%;
+  background: rgb(var(--scrim-rgb) / 0.84);
+  color: var(--text);
+  pointer-events: none;
+  translate: -50% -50%;
+}
+
+.player-center-play svg {
+  width: 28px;
+  height: 28px;
+  margin-left: 3px;
+}
+
+/* ---- Sliders: progress and volume ---- */
+.player-scrub,
+.player-volume-slider {
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 8px;
-  min-height: 42px;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.player-scrub {
+  height: 18px;
+  margin: 0 4px;
+}
+
+.slider-track {
+  position: relative;
+  flex: 1;
+  height: 3px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: rgb(var(--white-rgb) / 0.18);
+  transition: height var(--motion-control-duration) var(--motion-ease);
+}
+
+.slider-buffer,
+.slider-fill {
+  position: absolute;
+  inset: 0;
+  transform-origin: left center;
+}
+
+.slider-buffer {
+  background: rgb(var(--white-rgb) / 0.32);
+  transform: scaleX(var(--buffer, 0));
+}
+
+/* Played part in the text colour: no hue beside the picture. */
+.slider-fill {
+  background: var(--text);
+  transform: scaleX(var(--fill, 0));
+}
+
+.slider-thumb {
+  position: absolute;
+  top: 50%;
+  left: calc(var(--fill, 0) * 100%);
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
+  border-radius: 50%;
+  background: var(--text);
+  scale: 0;
+  transition: scale var(--motion-control-duration) var(--motion-ease);
+}
+
+.player-scrub[data-dragging] .slider-track,
+.player-scrub:focus-visible .slider-track {
+  height: 5px;
+}
+
+.player-scrub[data-dragging] .slider-thumb,
+.player-scrub:focus-visible .slider-thumb,
+.player-volume-slider .slider-thumb {
+  scale: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .player-scrub:hover .slider-track {
+    height: 5px;
+  }
+
+  .player-scrub:hover .slider-thumb {
+    scale: 1;
+  }
+}
+
+.player-scrub:focus-visible,
+.player-volume-slider:focus-visible {
+  outline: 2px solid var(--text-secondary);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+/* Time under the pointer, and the drag position. */
+.slider-readout {
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: clamp(24px, calc(var(--readout, 0) * 100%), calc(100% - 24px));
   border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: rgb(var(--scrim-rgb) / 0.94);
+  padding: 3px 7px;
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  pointer-events: none;
+  translate: -50% 0;
+}
+
+/* ---- Bar row ---- */
+.player-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+}
+
+.player-bar-start,
+.player-bar-end {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.player-bar-start {
+  flex-shrink: 0;
+}
+
+.player-control {
+  position: relative;
+  display: inline-grid;
+  flex: 0 0 auto;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border: 0;
   border-radius: var(--radius);
-  background: var(--surface);
-  padding: 8px 14px;
+  background: transparent;
+  padding: 0;
+  color: var(--text);
+  cursor: pointer;
+  transition: background var(--transition-fast);
+}
+
+.player-control[aria-pressed="true"],
+.player-control[aria-expanded="true"] {
+  background: rgb(var(--white-rgb) / 0.1);
+}
+
+.player-control:focus-visible,
+.player-version-trigger:focus-visible,
+.master-option:focus-visible {
+  outline: 2px solid var(--text-secondary);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .player-control:hover,
+  .player-version-trigger:hover {
+    background: rgb(var(--white-rgb) / 0.08);
+  }
+}
+
+/* Name and key above each icon button, on hover with a fine pointer and on keyboard focus. */
+.player-control[data-tip]::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 28px);
+  left: 50%;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: rgb(var(--scrim-rgb) / 0.94);
+  padding: 4px 8px;
+  color: var(--text);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  translate: -50% 0;
+  transition: opacity var(--motion-control-duration) var(--motion-ease);
+}
+
+.player-bar-start > .player-control[data-tip]::after {
+  left: 0;
+  translate: none;
+}
+
+.player-bar-end > .player-control[data-tip]:last-child::after {
+  right: 0;
+  left: auto;
+  translate: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .player-control[data-tip]:hover::after {
+    opacity: 1;
+  }
+}
+
+.player-control[data-tip]:focus-visible::after {
+  opacity: 1;
+}
+
+.player-controls:has(+ .player-version-menu:not([hidden])) .player-control[data-tip]::after {
+  display: none;
+}
+
+/* Volume: the slider opens beside the mute button on hover or focus. */
+.player-volume {
+  display: flex;
+  align-items: center;
+}
+
+.player-volume-slider {
+  width: 0;
+  height: 40px;
+  opacity: 0;
+  transition:
+    width var(--motion-panel-duration) var(--motion-ease),
+    margin var(--motion-panel-duration) var(--motion-ease),
+    opacity var(--motion-control-duration) var(--motion-ease);
+}
+
+.player-volume:focus-within .player-volume-slider,
+.player-volume-slider[data-dragging] {
+  width: 64px;
+  margin: 0 8px 0 4px;
+  opacity: 1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .player-volume:hover .player-volume-slider {
+    width: 64px;
+    margin: 0 8px 0 4px;
+    opacity: 1;
+  }
+}
+
+.player-time {
+  padding: 0 8px;
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.player-time-now {
+  color: var(--text);
+}
+
+/* ---- Master menu ----
+   The trigger names the master on screen, so the choice the page exists for is visible
+   whenever the bar is. The menu opens above the bar, right-aligned like the bar's end. */
+.player-version-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 240px;
+  height: 32px;
+  margin-right: 6px;
+  border: 1px solid rgb(var(--white-rgb) / 0.16);
+  border-radius: var(--radius);
+  background: rgb(var(--white-rgb) / 0.04);
+  padding: 0 8px 0 10px;
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  transition:
+    border-color var(--transition-fast),
+    background var(--transition-fast);
+}
+
+.player-version-trigger[aria-expanded="true"] {
+  border-color: rgb(var(--white-rgb) / 0.32);
+  background: rgb(var(--white-rgb) / 0.1);
+}
+
+.player-version-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.player-version-trigger svg {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  color: var(--text-secondary);
+  transition: rotate var(--motion-control-duration) var(--motion-ease);
+}
+
+/* The chevron points where the menu opens (down from the player on a phone page, unless
+   there is no room below) and turns over while it is open. */
+.player-version-trigger[aria-expanded="true"] svg,
+.player-version-trigger[data-drop="down"] svg {
+  rotate: 180deg;
+}
+
+.player-version-trigger[data-drop="down"][aria-expanded="true"] svg {
+  rotate: 0deg;
+}
+
+.player-version-menu {
+  position: absolute;
+  right: calc(var(--player-bar-inset) + 8px);
+  bottom: calc(var(--player-bar-inset) + var(--player-bar-height) + 8px);
+  z-index: 4;
+  display: grid;
+  gap: 2px;
+  width: min(320px, calc(100% - 2 * var(--player-bar-inset)));
+  max-height: calc(100% - var(--player-bar-height) - 2 * var(--player-bar-inset) - 20px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: 1px solid var(--line-light);
+  border-radius: var(--radius-lg);
+  background: rgb(var(--scrim-rgb) / 0.94);
+  box-shadow: 0 18px 40px -16px rgb(0 0 0 / 0.8);
+  padding: 6px;
+  color: var(--text);
+}
+
+.player-version-menu[hidden] {
+  display: none;
+}
+
+/* Phone page: hung under the player, its width, a short reach from the trigger, with the
+   picture still in view (PlayerControls sets top, left, width and max-height). Rendered at
+   the document root, above the page tools. */
+.player-version-menu[data-anchored] {
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  z-index: 75;
+  background: rgb(var(--scrim-rgb));
+}
+
+.player-version-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0;
+  padding: 6px 10px 8px;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.player-version-heading span + span {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.master-option {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 48px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  padding: 6px 10px 6px 8px;
   color: var(--text-secondary);
   cursor: pointer;
   font: inherit;
-  font-size: 0.84rem;
-  font-weight: 500;
   text-align: left;
   transition:
-    border-color var(--transition-fast),
     background var(--transition-fast),
     color var(--transition-fast);
 }
 
-/* Add-master affordance: a quiet dashed slot at the end of the switcher */
+.master-option[aria-pressed="true"] {
+  background: rgb(var(--white-rgb) / 0.08);
+  color: var(--text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .master-option:hover {
+    background: rgb(var(--white-rgb) / 0.06);
+    color: var(--text);
+  }
+}
+
+.master-option-check {
+  display: grid;
+  place-items: center;
+  color: var(--text);
+}
+
+.master-option-check svg {
+  width: 16px;
+  height: 16px;
+}
+
+.master-option-label {
+  display: grid;
+  gap: 2px;
+}
+
+.master-option-label > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.875rem;
+  font-weight: 600;
+  line-height: 1.25;
+}
+
+/* Second line: a readout (format when the label lacks it, height, bit depth), so it
+   uses the monospace numerals like every other measurement on the page. */
+.master-option small {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+}
+
+.master-option[aria-pressed="true"] small {
+  color: var(--text-secondary);
+}
+
+/* The device probe is a hint: a quiet sans note, no warning hue beside the picture. */
+.master-option small.master-caution {
+  color: var(--text-secondary);
+  font-family: inherit;
+}
+
+.master-option kbd {
+  min-width: 22px;
+  border: 1px solid var(--line-light);
+  border-radius: var(--radius-sm);
+  padding: 1px 6px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  text-align: center;
+}
+
+.player-version-menu .master-add {
+  justify-content: center;
+  margin-top: 4px;
+}
+
+/* Add-master affordance: a quiet dashed slot at the end of the master menu */
 .master-add {
   display: inline-flex;
   align-items: center;
@@ -4396,56 +4870,104 @@ body:has(main[data-route-status]) .create-menu {
   box-shadow: 0 0 0 3px var(--neutral-ref-glow);
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .master-button:hover {
-    border-color: var(--line-light);
-    background: var(--surface-raised);
-    color: var(--text);
+/* Touch: 44px targets, a taller progress strip, and no volume slider (the device's
+   own buttons set the volume) or key hints. */
+@media (pointer: coarse) {
+  .player-frame {
+    --player-bar-height: 82px;
+  }
+
+  .player-scrub {
+    height: 24px;
+  }
+
+  /* A 44px target for the thumb: the strip's hit area reaches 20px up over the
+     picture, never down into the buttons. */
+  .player-scrub::before {
+    position: absolute;
+    inset: -20px 0 0;
+    content: "";
+  }
+
+  .player-control {
+    width: 44px;
+    height: 44px;
+  }
+
+  .player-version-trigger {
+    height: 44px;
+  }
+
+  .master-add {
+    min-height: 44px;
+  }
+
+  .player-volume-slider,
+  .master-option kbd,
+  .player-version-heading span + span {
+    display: none;
+  }
+
+  .master-option {
+    min-height: 52px;
   }
 }
 
-.master-button:focus-visible {
-  border-color: var(--neutral-ref);
-  box-shadow: 0 0 0 3px var(--neutral-ref-glow);
+/* Compact the bar to fit the picture, including on height-limited desktop pages. */
+@container video-player (max-width: 640px) {
+  .player-frame {
+    --player-bar-inset: 0px;
+    --player-bar-height: 76px;
+  }
+
+  /* Flush with the picture's lower edge; the frame's rounded corners clip it. */
+  .player-controls {
+    border-width: 1px 0 0;
+    border-radius: 0;
+    padding: 2px 4px 4px;
+  }
+
+  .player-center-play {
+    width: 56px;
+    height: 56px;
+  }
+
+  .player-time {
+    padding: 0 4px;
+  }
+
+  .player-version-trigger {
+    gap: 6px;
+    max-width: none;
+    margin-right: 2px;
+    padding: 0 6px 0 8px;
+  }
 }
 
-.master-button.active {
-  border-color: var(--neutral-ref);
-  border-left-width: 2px;
-  background: var(--neutral-ref-active-bg);
-  color: var(--text);
+/* Phones omit the same secondary controls in either orientation. */
+@media (max-width: 640px), (pointer: coarse) and (orientation: landscape) and (max-height: 500px) {
+  .player-volume,
+  .player-pip,
+  .player-remote {
+    display: none;
+  }
 }
 
-.master-button-label {
-  display: grid;
-  gap: 1px;
+@container video-player (max-width: 480px) {
+  .player-time-total {
+    display: none;
+  }
 }
 
-.master-button span {
-  font-size: 0.84rem;
-  font-weight: 600;
-  line-height: 1.2;
-}
-
-/* Second line: a readout (format when the label lacks it, height, bit depth), so it
-   uses the monospace numerals like every other measurement on the page. */
-.master-button small {
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  font-weight: 500;
-  font-variant-numeric: tabular-nums;
-  line-height: 1.3;
-}
-
-.master-button.active small {
-  color: var(--text-secondary);
-}
-
-/* The device probe is a hint: a quiet sans note, no warning hue beside the picture. */
-.master-button small.master-caution {
-  color: var(--text-secondary);
-  font-family: inherit;
+@media (prefers-reduced-motion: reduce) {
+  .player-controls,
+  .slider-track,
+  .slider-thumb,
+  .player-volume-slider,
+  .player-version-trigger svg,
+  .player-control[data-tip]::after {
+    transition-duration: var(--motion-reduced-duration);
+  }
 }
 
 /* Master type indicator dot — neutral grays, no hue bias in reference environment */
@@ -4463,8 +4985,7 @@ body:has(main[data-route-status]) .create-menu {
 .master-dot-dolby_vision { background: var(--master-dot-dolby); }   /* darker — full profile */
 .master-dot-custom       { background: var(--master-dot-custom); }   /* darkest — custom */
 
-/* ---- Info toggle ---- */
-.info-toggle,
+/* ---- Info panel close and retry ---- */
 .info-close,
 .retry-button {
   min-height: 42px;
@@ -4485,7 +5006,6 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .info-toggle:hover,
   .info-close:hover,
   .retry-button:hover {
     border-color: var(--line-light);
@@ -4494,37 +5014,10 @@ body:has(main[data-route-status]) .create-menu {
   }
 }
 
-.info-toggle.active {
-  border-color: var(--neutral-ref);
-  background: var(--neutral-ref-active-bg);
-  color: var(--text);
-}
-
-.info-toggle:focus-visible,
 .info-close:focus-visible,
 .retry-button:focus-visible {
   border-color: var(--neutral-ref);
   box-shadow: 0 0 0 3px var(--neutral-ref-glow);
-}
-
-.info-toggle {
-  display: inline-flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  min-width: 148px;
-}
-
-.info-toggle-state {
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 1rem;
-  font-weight: 500;
-  line-height: 1;
-}
-
-.info-toggle.active .info-toggle-state {
-  color: var(--text);
 }
 
 .retry-button {
@@ -6758,11 +7251,6 @@ body:has(main[data-route-status]) .create-menu {
     width: 100%;
   }
 
-  .info-toggle-row,
-  .info-toggle {
-    width: 100%;
-  }
-
   .tech-grid {
     grid-template-columns: 1fr;
   }
@@ -6781,11 +7269,6 @@ body:has(main[data-route-status]) .create-menu {
 
   .player-info-panel .capability-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .master-button {
-    flex: 1 1 calc(50% - 8px);
-    min-width: 0;
   }
 
   .gaussian-splat-viewport {
@@ -9610,13 +10093,12 @@ h4,
 .eyebrow,
 .summary,
 .meta-line,
-.master-button-label,
+.master-option-label,
 .markdown-body {
   overflow-wrap: anywhere;
 }
 
-.master-button,
-.master-button-label {
+.master-option-label {
   min-width: 0;
   max-width: 100%;
 }
@@ -9698,7 +10180,7 @@ object {
   .gaussian-splat-loading small,
   .gaussian-splat-error > small,
   .gaussian-splat-config-error small,
-  .master-button small,
+  .master-option small,
   .tech-grid dt,
   .capability-grid dt,
   .album-frame-index,
@@ -10517,8 +10999,7 @@ object {
 .orbit-lab-entry strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Watching changes only chrome opacity: its layout footprint stays reserved. */
-.site-header, .video-detail > .back-link, .video-detail > .video-title, .video-detail > .video-notes,
-.player-controls-row { transition: opacity var(--motion-panel-duration); }
+.site-header, .video-detail > .back-link, .video-detail > .video-title, .video-detail > .video-notes { transition: opacity var(--motion-panel-duration); }
 html[data-watching="idle"] .site-header:not(:focus-within),
 html[data-watching="idle"] .video-detail > .back-link:not(:focus-within),
 html[data-watching="idle"] .video-detail > .video-title:not(:focus-within),
@@ -10539,27 +11020,14 @@ html[data-watching="fullscreen"] .create-menu { opacity: 0; pointer-events: none
 .player-shell[data-player-fullscreen="true"] .player-frame { flex: 1; min-height: 0; border-radius: 0; box-shadow: none; }
 .player-shell[data-player-fullscreen="true"] .video-player { height: 100%; aspect-ratio: auto; object-fit: contain; }
 .player-shell[data-player-fullscreen="true"] .player-info-panel.open { max-height: 30dvh; overflow-y: auto; flex-shrink: 0; }
-.player-shell[data-player-fullscreen="true"] .player-controls-row { padding: 0 12px 8px; flex-shrink: 0; }
-.player-shell[data-player-fullscreen="true"] .master-bar { padding: 8px 12px 0; flex-shrink: 0; transition: opacity var(--motion-panel-duration); }
-.info-toggle-row { gap: 8px; }
-.player-shell[data-player-fullscreen="true"][data-controls-idle="true"] :is(.player-controls-row, .master-bar) { opacity: 0; pointer-events: none; }
-.player-fullscreen-button { min-width: 88px; min-height: 44px; justify-content: center; }
-/* Fullscreen keeps one scrolling row so the picture keeps its height; buttons take their
-   own width there, so the next one peeks in at the edge instead of hiding behind it. */
-.player-shell[data-player-fullscreen="true"] .master-bar { flex-wrap: nowrap; overflow-x: auto; }
-.player-shell[data-player-fullscreen="true"] .master-button { flex: 0 0 auto; }
-/* On the page every master stays in view: the bar wraps (two per row at 900px and below)
-   rather than scrolling, so a phone never hides HLG or Dolby Vision past the edge. */
-@media (pointer: coarse) {
-  .player-shell .master-button { min-height: 44px; }
-  .player-shell :is(.master-add, .info-toggle) { min-height: 44px; }
-}
+/* Fullscreen: the shell already pads for the safe areas; the bar sits a little further in. */
+.player-shell[data-player-fullscreen="true"] .player-frame { --player-bar-inset: 16px; }
 @media (pointer: coarse) and (orientation: portrait) {
   .player-shell[data-playing="true"] .player-frame { position: sticky; top: env(safe-area-inset-top); z-index: 51; }
 }
 @media (prefers-reduced-motion: reduce) {
   .page-tools-swatches rect { transition: none; }
-  .site-header, .video-detail > .back-link, .video-detail > .video-title, .video-detail > .video-notes, .player-controls-row { transition-duration: var(--motion-reduced-duration, 100ms); }
+  .site-header, .video-detail > .back-link, .video-detail > .video-title, .video-detail > .video-notes { transition-duration: var(--motion-reduced-duration, 100ms); }
 }
 @media print { .author-menu, .author-drop-layer { display: none; } }
 

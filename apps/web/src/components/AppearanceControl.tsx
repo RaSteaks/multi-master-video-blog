@@ -399,7 +399,8 @@ export function AppearanceControl({
 
   function resetBackground() {
     liquid.reset();
-    saveHomeDiagram(null);
+    // Elsewhere the panel does not show the diagram choice, so a reset there keeps it.
+    if (isHome) saveHomeDiagram(null);
     removeLocal(MODE_KEY);
     removeLocal(BLUR_KEY);
     removeLocal(IMAGE_KEY);
@@ -903,7 +904,8 @@ export function AppearanceControl({
             <LiquidSettings controller={liquid} />
           )}
           </div>
-          <HomeDiagramSettings />
+          {/* The diagram only draws on the homepage, so only its panel offers the choice. */}
+          {isHome ? <HomeDiagramSettings /> : null}
           </section>
         )}
         </div>

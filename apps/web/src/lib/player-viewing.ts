@@ -12,6 +12,8 @@ export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, s
   const [fullscreen, setFullscreen] = useState(false);
   const [idle, setIdle] = useState(false);
   const [playing, setPlaying] = useState(false);
+  // Keyboard focus on a control inside the player, which keeps the controls shown.
+  const [focusHeld, setFocusHeld] = useState(false);
   const autoImmersive = useRef(false);
   // Manual exit wins for the rest of this landscape session, including resize/play.
   const dismissedLandscape = useRef(false);
@@ -51,6 +53,11 @@ export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, s
     if (!shell || !immersive) return;
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
+    // The fixed player takes the shell out of the page, which collapses behind it and
+    // clamps the scroll to a few leftover pixels. Park the hidden page at the top: exit
+    // restores the saved position, and a link followed from here (添加母版) opens the next
+    // page at its top, where the router would otherwise keep the leftover offset.
+    window.scrollTo({ top: 0, behavior: "instant" });
     // Keep keyboard users in the immersive surface; Esc and the button both exit.
     shell.focus({ preventScroll: true });
     return () => { document.body.style.overflow = previousOverflow; };
@@ -61,11 +68,15 @@ export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, s
     const shell = shellRef.current;
     if (!enabled || !video || !shell) return;
     let timer: ReturnType<typeof setTimeout>;
+    // Pointer playback also focuses <video>, and immersion focuses the shell itself. Only
+    // keyboard interaction on a control keeps the UI visible; a lingering mouse focus
+    // must not pin it.
+    const keyboardHold = () => keyboardFocus.current && document.activeElement !== shell && shell.contains(document.activeElement);
     function synchronize() {
       clearTimeout(timer);
       const full = Boolean(document.fullscreenElement || nativeFullscreen.current || immersiveRef.current);
       const running = !video!.paused && !video!.ended;
-      setFullscreen(full); setPlaying(running); setIdle(false);
+      setFullscreen(full); setPlaying(running); setIdle(false); setFocusHeld(keyboardHold());
       if (full && !expanded.current && savedScroll.current === null) savedScroll.current = scrollY;
       if (!full && expanded.current) {
         // Native Esc also counts as an explicit exit while still landscape.
@@ -80,9 +91,10 @@ export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, s
       else delete document.documentElement.dataset.watching;
       if (!running) return;
       timer = setTimeout(() => {
-        // Pointer playback also focuses <video>. Only keyboard interaction keeps
-        // focused controls visible; a lingering mouse focus must not pin the UI.
-        if (keyboardFocus.current && document.activeElement !== shell && shell!.contains(document.activeElement)) return;
+        // Checked again: a focused control that was hidden or removed drops focus
+        // without any focus event.
+        if (keyboardHold()) return;
+        setFocusHeld(false);
         setIdle(true);
         if (!full) document.documentElement.dataset.watching = "idle";
       }, IDLE_MS);
@@ -115,7 +127,7 @@ export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, s
       if (event.key.toLowerCase() === "f") { event.preventDefault(); void toggleFullscreen(); }
       if (event.key === "Escape" && immersiveRef.current) { event.preventDefault(); dismissedLandscape.current = true; autoImmersive.current = false; setImmersive(false); }
       if (event.key === "Tab" && immersiveRef.current) {
-        const controls = Array.from(shell!.querySelectorAll<HTMLElement>("button, a[href], video[controls], [tabindex='0']")).filter(element => element.getClientRects().length);
+        const controls = Array.from(shell!.querySelectorAll<HTMLElement>("button, a[href], [tabindex='0']")).filter(element => element.getClientRects().length);
         const first = controls[0]; const last = controls[controls.length - 1];
         if (event.shiftKey && (document.activeElement === first || document.activeElement === shell)) { event.preventDefault(); last?.focus(); }
         else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
@@ -177,5 +189,5 @@ export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, s
     window.addEventListener("scroll", keep, { once: true });
     setTimeout(() => window.removeEventListener("scroll", keep), FULLSCREEN_EXIT_MS);
   }, []);
-  return { immersive, fullscreen, idle, playing, toggleFullscreen };
+  return { immersive, fullscreen, idle, playing, focusHeld, toggleFullscreen };
 }
