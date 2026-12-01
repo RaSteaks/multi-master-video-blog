@@ -87,6 +87,37 @@ async function main() {
     assert.equal(saves.length, 0, "Clicking a handle does nothing.");
     pass("an author gets a handle on every card, and clicking it neither navigates nor saves");
 
+    const card = page.locator("a.content-card").first();
+    const photoTransfer = () => page.evaluateHandle(() => {
+      // Safari can include a file representation when dragging a card link or cover.
+      const data = new DataTransfer();
+      data.items.add(new File(["fixture"], "cover.png", { type: "image/png" }));
+      return data;
+    });
+    const transfer = await photoTransfer();
+    await card.dispatchEvent("dragstart", { dataTransfer: transfer });
+    const surface = page.locator("main");
+    for (const type of ["dragenter", "dragover", "drop"]) {
+      const unhandled = await surface.evaluate((element, { type, transfer }) =>
+        element.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: transfer })), { type, transfer });
+      assert.equal(unhandled, true, `The uploader must leave an internal ${type} alone.`);
+      assert.equal(await page.locator(".author-drop-layer").count(), 0);
+    }
+    await card.dispatchEvent("dragend", { dataTransfer: transfer });
+    await transfer.dispose();
+    assert.equal(page.url(), `${fixture.url}/posts`);
+    // The same file arriving from outside the page should still open the photo form.
+    const external = await photoTransfer();
+    await surface.dispatchEvent("dragenter", { dataTransfer: external });
+    await page.getByText("松开以上传", { exact: true }).waitFor();
+    await surface.dispatchEvent("drop", { dataTransfer: external });
+    await page.waitForURL(`${fixture.url}/albums?dialog=upload`);
+    await page.getByRole("dialog").getByText("cover.png", { exact: true }).waitFor();
+    await external.dispose();
+    await page.goto(`${fixture.url}/posts`, { waitUntil: "networkidle" });
+    await handles.first().waitFor();
+    pass("dragging an article card bypasses upload, while an external photo opens the upload form");
+
     const before = await page.locator("main .content-grid > li").first().boundingBox();
     const domOrder = () => page.locator("main .content-grid > li").evaluateAll(cards => cards.map(card => card.dataset.sortId));
     const domBefore = await domOrder();

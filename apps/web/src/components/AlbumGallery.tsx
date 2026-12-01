@@ -11,6 +11,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type CSSProperties,
   type FormEvent,
   type MouseEvent,
@@ -99,6 +100,14 @@ export type GalleryAlbum = {
   photos: GalleryPhoto[];
 };
 
+// The server snapshot also matches the existing script during hydration. A client
+// navigation mounts only the grid; its layout effect measures before paint.
+const subscribeToNothing = () => () => {};
+function AlbumInitialLayout() {
+  const initialHTML = useSyncExternalStore(subscribeToNothing, () => false, () => true);
+  return initialHTML ? <script suppressHydrationWarning dangerouslySetInnerHTML={{ __html: albumLayoutScript }} /> : null;
+}
+
 export function AlbumGallery({
   initialAlbum,
   initialManagedAlbum = null,
@@ -171,7 +180,8 @@ export function AlbumGallery({
   const hasPhotos = photos.length > 0;
   const managing = Boolean(managedAlbum);
 
-  // Row breaks depend on the list's width and its CSS row heights (smaller in management).
+  // Row breaks depend on the list's width, its CSS row heights (smaller in management)
+  // and the window height, which caps every row so a photo fits on screen whole.
   useLayoutEffect(() => {
     const list = gridRef.current;
     if (!list) return;
@@ -185,7 +195,11 @@ export function AlbumGallery({
     measure();
     const observer = new ResizeObserver(measure);
     observer.observe(list);
-    return () => observer.disconnect();
+    window.addEventListener("resize", measure);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", measure);
+    };
   }, [hasPhotos, managing]);
 
   /** Widths for the order on screen, which during a drag is the preview. */
@@ -612,9 +626,9 @@ export function AlbumGallery({
                       src={photo.thumbnailUrl}
                       srcSet={photo.thumbnailSrcSet ?? undefined}
                       sizes={
-                        // Match the 360px row-height ceiling and 1120px page shell.
+                        // Match the row-height ceilings (440px, 560px on phones) and the 1120px shell.
                         photo.thumbnailSrcSet
-                          ? `(max-width: 640px) calc(100vw - 40px), min(${Math.ceil(ratio * 360)}px, 1120px, calc(100vw - 40px))`
+                          ? `(max-width: 640px) min(${Math.ceil(ratio * 560)}px, calc(100vw - 40px)), min(${Math.ceil(ratio * 440)}px, 1120px, calc(100vw - 40px))`
                           : undefined
                       }
                       alt={photo.altText || ""}
@@ -685,8 +699,7 @@ export function AlbumGallery({
             };
           })}
         />
-        {/* Server-rendered pages arrange their rows before the first paint. */}
-        <script suppressHydrationWarning dangerouslySetInnerHTML={{ __html: albumLayoutScript }} /></>
+        <AlbumInitialLayout /></>
       ) : (
         <section className="album-empty-state" role="status">
           <span className="album-empty-mark" aria-hidden="true">

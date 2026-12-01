@@ -99,6 +99,7 @@ export function ProjectEditor({ project, onClose, onSaved }: {
     url: isWebsiteUrl(values.url) ? values.url : "https://example.com/",
     preview_url: isWebsiteUrl(values.preview_url) ? values.preview_url : null,
     cover_image: removeCover ? null : project?.cover_image || null, published: project?.published || false,
+    card_columns: project?.card_columns ?? null, card_rows: project?.card_rows ?? null,
   };
   const previewValid = isWebsiteUrl(values.url) && (!values.preview_enabled || !values.preview_url || isWebsiteUrl(values.preview_url));
 

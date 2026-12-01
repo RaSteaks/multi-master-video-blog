@@ -11,7 +11,11 @@ export type ActionMenuItem = {
   /** Feedback actions such as copy keep their result visible in the panel. */
   keepOpen?: boolean;
   description?: string;
+  /** A current setting shown at the end of the row, such as the layout in use. */
+  value?: string;
   shortcut?: string;
+  /** "danger" marks a destructive action: red label and icon. Put it in its own last group. */
+  tone?: "danger";
 } & ({ href: string } | { onSelect: () => void });
 
 export type ActionMenuGroup = {
@@ -193,6 +197,7 @@ export function ActionMenu({
                     className="action-menu-item"
                     aria-label={item.label}
                     aria-description={item.description}
+                    data-tone={item.tone}
                     href={item.href}
                     key={item.label}
                     onClick={() => close({ restoreFocus: false })}
@@ -205,7 +210,8 @@ export function ActionMenu({
                   <button
                     className="action-menu-item"
                     aria-label={item.label}
-                    aria-description={item.description}
+                    aria-description={item.description ?? (item.value ? `当前：${item.value}` : undefined)}
+                    data-tone={item.tone}
                     type="button"
                     key={item.label}
                     onClick={() => {
@@ -215,6 +221,7 @@ export function ActionMenu({
                   >
                     {item.icon}
                     <span className="action-menu-copy">{item.label}{item.description ? <small>{item.description}</small> : null}</span>
+                    {item.value ? <span className="action-menu-value" aria-hidden="true">{item.value}</span> : null}
                     {item.shortcut ? <kbd>{item.shortcut}</kbd> : null}
                   </button>
                 ),

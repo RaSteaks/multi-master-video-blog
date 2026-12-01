@@ -1,5 +1,6 @@
 import { authorHeaders, observeAuthorResponse } from "./author-session";
 import { isProjectLayout } from "../../../../shared/project-layouts.cjs";
+import { CARD_COLUMNS, CARD_ROWS, isCardSpan } from "../../../../shared/project-card-size.cjs";
 
 // A live thumbnail runs a complete website, even when its pixels are scaled down.
 export const WEBSITE_PREVIEW_LIMIT = 3;
@@ -19,6 +20,9 @@ export type WebsiteProject = {
   cover_image: string | null;
   published: boolean;
   sort_order: number;
+  /** Grid cells the card spans in 自由网格 on wide screens; null is the initial size. */
+  card_columns: number | null;
+  card_rows: number | null;
 };
 
 /** What a live picture of a site needs; a home contact frame carries only this. */
@@ -54,6 +58,9 @@ export function readWebsiteProject(value: unknown): WebsiteProject {
     preview_enabled: Boolean(item.preview_enabled), published: Boolean(item.published),
     open_mode: item.open_mode as WebsiteProject["open_mode"], cover_image: (item.cover_image as string | null) || null,
     sort_order: Number(item.sort_order || 0),
+    // A size edited out of range in the CMS falls back to the initial size, not an error.
+    card_columns: isCardSpan(item.card_columns, CARD_COLUMNS) ? item.card_columns : null,
+    card_rows: isCardSpan(item.card_rows, CARD_ROWS) ? item.card_rows : null,
   };
 }
 
@@ -61,6 +68,12 @@ export function readProjectList(value: unknown) {
   if (!value || typeof value !== "object" || !("projects" in value) || !Array.isArray(value.projects)
     || !("hasMore" in value) || typeof value.hasMore !== "boolean") throw new Error("网站列表响应无效。");
   return { projects: value.projects.map(readWebsiteProject), hasMore: value.hasMore };
+}
+
+/** A rejected project request; `status` tells "already gone" (404) apart from a failure. */
+export class ProjectRequestError extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) { super(message); this.name = "ProjectRequestError"; this.status = status; }
 }
 
 export async function projectRequest(path: string, options: RequestInit = {}, managed = true): Promise<unknown> {
@@ -73,12 +86,24 @@ export async function projectRequest(path: string, options: RequestInit = {}, ma
   if (managed) observeAuthorResponse(response.status, "");
   const data: unknown = await response.json();
   if (!response.ok) {
-    if (response.status === 401) throw new Error("登录已过期，请从页头工具重新登录。");
-    if (response.status === 403) throw new Error("当前登录状态无权执行此操作，请重新登录。");
+    if (response.status === 401) throw new ProjectRequestError("登录已过期，请从页头工具重新登录。", 401);
+    if (response.status === 403) throw new ProjectRequestError("当前登录状态无权执行此操作，请重新登录。", 403);
     const message = data && typeof data === "object" && "error" in data && typeof data.error === "string" ? data.error : "请求失败。";
-    throw new Error(response.status >= 500 ? "网站服务暂不可用，请检查 API 和 CMS 后重试。" : message);
+    throw new ProjectRequestError(response.status >= 500 ? "网站服务暂不可用，请检查 API 和 CMS 后重试。" : message, response.status);
   }
   return data;
+}
+
+/**
+ * Deletes a website's Lab card (its CMS row). A row that is already gone counts as
+ * deleted: the card it left behind is stale either way.
+ */
+export async function deleteProject(id: number) {
+  try {
+    await projectRequest(`/${id}`, { method: "DELETE" });
+  } catch (cause) {
+    if (!(cause instanceof ProjectRequestError && cause.status === 404)) throw cause;
+  }
 }
 
 export function readSavedProject(value: unknown) {

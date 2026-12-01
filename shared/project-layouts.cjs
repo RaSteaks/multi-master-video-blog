@@ -1,6 +1,6 @@
 // One persisted vocabulary shared by the CMS schema, API and author controls.
 const PROJECT_LAYOUTS = [
-  { value: "grid", label: "双列展示", description: "保留原有双列大预览。" },
+  { value: "grid", label: "自由网格", description: "默认两列；宽屏上可拖动卡片边缘按网格调整大小。" },
   { value: "catalogue", label: "目录与展台", description: "左侧选择项目，右侧集中展示。" },
   { value: "mosaic", label: "拼贴展墙", description: "宽窄卡片交错排列。" },
   { value: "alternating", label: "图文交替", description: "预览与介绍左右交替。" },

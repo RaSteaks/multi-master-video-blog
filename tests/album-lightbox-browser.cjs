@@ -265,7 +265,7 @@ let base;
     assert.ok(Math.abs(loaded[6].x - loaded[0].x) < 1 && loaded[6].height <= 261, "Last row stays left aligned at the target height.");
     assert.ok(control.requests.slice(before).every(request => request.thumb), "Layout never fetches full originals.");
     {
-      // Rows fill the list exactly, and the pre-hydration script reaches the same widths as React.
+      // A gallery mounted on the client is arranged by its layout effect alone.
       const list = p.locator(".album-photo-grid");
       const edges = await list.evaluate(element => {
         const box = element.getBoundingClientRect();
@@ -276,17 +276,7 @@ let base;
       const widths = () => list.evaluate(element => [...element.children].map(item => [item.style.getPropertyValue("--album-photo-width"), item.style.getPropertyValue("--album-photo-end")]));
       const fromReact = await widths();
       assert.ok(fromReact.every(([width]) => width.endsWith("px")));
-      const fromScript = await list.evaluate(element => {
-        const source = element.nextElementSibling.textContent;
-        element.removeAttribute("data-arranged");
-        for (const item of element.children) for (const name of ["width", "end", "grow"]) item.style.removeProperty(`--album-photo-${name}`);
-        const script = document.createElement("script");
-        script.textContent = source;
-        element.after(script);
-        script.remove();
-        return [...element.children].map(item => [item.style.getPropertyValue("--album-photo-width"), item.style.getPropertyValue("--album-photo-end")]);
-      });
-      assert.deepEqual(fromScript, fromReact, "The inline script and React agree.");
+      assert.equal(await p.locator(".album-photo-grid + script").count(), 0, "Client mounts must not create an inline script.");
     }
     control.thumbnailDelay = 0;
     await loadGalleryThumbnails(p);
@@ -312,19 +302,45 @@ let base;
     pass("Justified rows preserve proportions/white borders, pre-load geometry, compact captions and keyboard/lightbox order", loaded);
     await context.close();
   }
+  /** The photo frames grouped into rows by their top edge. */
+  const galleryRows = p => p.locator(".album-photo-grid").evaluate(element => {
+    const rows = [];
+    for (const item of element.querySelectorAll(".album-photo-open")) {
+      const box = item.getBoundingClientRect();
+      const entry = { id: Number(item.dataset.photoTile), x: box.x, y: box.y, right: box.right, width: box.width, height: box.height };
+      const row = rows.at(-1);
+      if (row && Math.abs(row[0].y - entry.y) < 1) row.push(entry); else rows.push([entry]);
+    }
+    return { right: element.getBoundingClientRect().right, rows };
+  });
   for (const width of [900, 640, 390, 320]) {
     const { context, page: p } = await newPage({ layout: "mixed", viewport: { width, height: 900 } });
-    const boxes = await p.locator(".album-photo-open").evaluateAll(items => items.map(item => {
-      const box = item.getBoundingClientRect(); return { x: box.x, y: box.y, width: box.width, height: box.height };
-    }));
+    const { right, rows } = await galleryRows(p);
     assert.ok(await p.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
-    if (width <= 640) {
-      assert.ok(boxes.every(item => Math.abs(item.x - boxes[0].x) < 1 && Math.abs(item.width - boxes[0].width) < 1));
-      assert.ok(boxes.every((item, index) => index === 0 || item.y > boxes[index - 1].y + boxes[index - 1].height));
-    } else assert.ok(Math.abs(boxes[0].height - boxes[2].height) < 1);
+    for (const row of rows) {
+      assert.ok(row.every(item => Math.abs(item.height - row[0].height) < 1), `One height per row at ${width}px.`);
+      if (row.length > 1) assert.ok(row.every(item => item.width >= 100), `No sliver in a shared row at ${width}px: ${JSON.stringify(row)}`);
+    }
+    for (const row of rows.slice(0, -1)) assert.ok(right - row.at(-1).right < 2, `Rows fill the width at ${width}px.`);
+    if (width <= 390) {
+      // Between landscapes a portrait takes the full width, not a sliver beside one.
+      assert.deepEqual(rows.map(row => row.length), [1, 1, 1, 1, 1, 1, 1]);
+      assert.ok(rows[2][0].height > rows[1][0].height * 1.8 && rows[2][0].height <= 900 * 0.8);
+    } else if (width === 900) assert.deepEqual(rows.map(row => row.length), [3, 3, 1]);
     await loadGalleryThumbnails(p);
     await p.locator(".album-photo-grid").screenshot({ path: path.join(output, `justified-${width}.png`) });
-    pass(`Justified gallery fits ${width}px; phones retain one natural-ratio column`);
+    pass(`Equal-area rows fit ${width}px without slivers`);
+    await context.close();
+  }
+  {
+    // A phone pairs consecutive portraits and gives each landscape the full width.
+    const { context, page: p } = await newPage({ layout: "drag", viewport: { width: 390, height: 844 } });
+    const { rows } = await galleryRows(p);
+    assert.deepEqual(rows.map(row => row.map(item => item.id)), [[21], [22], [23], [24], [25, 26], [27], [28]]);
+    assert.ok(rows[4][0].height > rows[0][0].height, "A portrait pair stands taller than a landscape row.");
+    await loadGalleryThumbnails(p);
+    await p.locator(".album-photo-grid").screenshot({ path: path.join(output, "justified-390-pairs.png") });
+    pass("Phones pair portraits and give each landscape the full width");
     await context.close();
   }
   {

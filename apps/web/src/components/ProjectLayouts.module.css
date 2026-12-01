@@ -1,26 +1,63 @@
 .collection { min-width: 0; }
-.settings { padding: 20px; border: 1px solid var(--line-light); border-radius: var(--radius-lg); background: var(--surface); }
-.settings fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
-.settings legend { font-size: 1.05rem; font-weight: 600; margin-bottom: 8px; }
-.settings p { color: var(--text-secondary); font-size: .85rem; line-height: 1.6; }
-.choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 16px 0; }
-.choice { display: flex; align-items: flex-start; gap: 10px; padding: 13px; min-height: 44px; border: 1px solid var(--line-light); border-radius: var(--radius); cursor: pointer; }
-.choice input { margin-top: 4px; accent-color: var(--accent-readable); }
-.choice span { display: grid; gap: 4px; min-width: 0; }
-.choice strong { font-size: .9rem; font-weight: 500; }
-.choice small { color: var(--text-secondary); font-size: .78rem; line-height: 1.6; }
-.choice:has(input:checked) { border-color: var(--accent-readable); background: var(--surface-raised); }
-.choice:hover { background: var(--surface-raised); }
-.choice:has(input:focus-visible) { outline: 2px solid var(--accent-readable); outline-offset: 3px; }
-.settingsActions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
-.settingsActions p { margin-right: auto; }
-.settingsActions button { min-height: 44px; min-width: 100px; padding: 8px 14px; border: 1px solid var(--line-light); border-radius: var(--radius); background: var(--surface); color: var(--text); font: inherit; font-size: .85rem; cursor: pointer; }
-.settingsActions button:last-child { border-color: var(--accent-readable); }
-.settingsActions button:hover:enabled { background: var(--surface-raised); }
-.settingsActions button:active:enabled, .choice:active { background: var(--surface-overlay); }
-.settingsActions button:focus-visible { outline: 2px solid var(--accent-readable); outline-offset: 3px; }
-.settingsActions button:disabled, .settings fieldset:disabled .choice { cursor: not-allowed; opacity: .55; }
-.settings .error { color: var(--danger); margin-top: 12px; }
+/* 页面工具 → 展示布局 (ProjectLayoutPanel). A compact panel standing just above the
+   页面工具 button, on the menu's own surface, so most of the gallery stays in view. */
+.layoutPanel {
+  position: fixed; z-index: 71;
+  right: max(20px, calc(env(safe-area-inset-right) + 14px));
+  bottom: calc(max(20px, calc(env(safe-area-inset-bottom) + 14px)) + 62px);
+  display: grid; gap: 10px; width: min(320px, calc(100vw - 40px)); max-height: calc(100dvh - 180px); overflow-y: auto;
+  padding: 12px; border: 1px solid var(--line-light); border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--surface-strong) 94%, transparent);
+  box-shadow: inset 0 1px 0 rgb(var(--white-rgb) / .05), 0 18px 44px -12px rgb(var(--scrim-rgb) / .6);
+  -webkit-backdrop-filter: blur(18px) saturate(140%); backdrop-filter: blur(18px) saturate(140%);
+  animation: layoutPanelIn var(--motion-panel-duration) var(--motion-ease);
+}
+@keyframes layoutPanelIn { from { opacity: 0; translate: 0 12px; } }
+.layoutPanelHeader { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding-left: 4px; }
+.layoutPanelHeader h2 { margin: 0; font-size: .95rem; font-weight: 600; }
+.layoutPanelClose { display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: var(--radius); background: none; color: var(--text-secondary); cursor: pointer; }
+.layoutPanelClose:hover { background: var(--surface-overlay); color: var(--text); }
+.layoutPanelClose:focus-visible { outline: 2px solid var(--accent-readable); outline-offset: -2px; }
+.layoutPanelStatus, .layoutPanelNote { margin: 0; padding-left: 4px; color: var(--text-secondary); font-size: .78rem; line-height: 1.5; }
+.layoutOptions { display: grid; gap: 2px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.layoutOption {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px;
+  min-height: 40px; padding: 6px 10px; border: 1px solid transparent; border-radius: var(--radius); cursor: pointer;
+  transition: background var(--motion-control-duration) var(--motion-ease), border-color var(--motion-control-duration) var(--motion-ease);
+}
+.layoutOption input { margin: 0; accent-color: var(--accent-readable); }
+.layoutOption span { display: grid; gap: 2px; min-width: 0; }
+.layoutOption strong { font-size: .875rem; font-weight: 500; }
+.layoutOption small { overflow: hidden; color: var(--text-secondary); font-size: .75rem; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
+/* Only the chosen layout explains itself, which keeps seven options short. */
+.layoutOption small { display: none; }
+.layoutOption:has(input:checked) small { display: block; white-space: normal; }
+.layoutOption:hover { background: var(--surface-overlay); }
+.layoutOption:has(input:checked) { border-color: var(--accent-readable); background: var(--surface-raised); }
+.layoutOption:has(input:focus-visible) { outline: 2px solid var(--accent-readable); outline-offset: 2px; }
+.layoutOptions:disabled .layoutOption { cursor: not-allowed; opacity: .55; }
+.layoutSavedTag { padding: 2px 6px; border: 1px solid var(--line-light); border-radius: var(--radius-sm); color: var(--text-secondary); font-size: .75rem; white-space: nowrap; }
+.layoutPanelActions { display: flex; justify-content: flex-end; gap: 10px; padding-top: 2px; }
+.layoutPanelActions button {
+  min-height: 40px; padding: 8px 14px; border: 1px solid var(--line-light); border-radius: var(--radius);
+  background: var(--surface); color: var(--text); font: inherit; font-size: .85rem; cursor: pointer;
+}
+.layoutPanelActions .layoutPanelSave { border-color: var(--accent-readable); }
+.layoutPanelActions button:hover:enabled { background: var(--surface-raised); }
+.layoutPanelActions button:active:enabled, .layoutOption:active { background: var(--surface-overlay); }
+.layoutPanelActions button:focus-visible { outline: 2px solid var(--accent-readable); outline-offset: 3px; }
+.layoutPanelActions button:disabled { cursor: not-allowed; opacity: .55; }
+.layoutPanel .error { margin: 0; padding-left: 4px; color: var(--danger-text); font-size: .8rem; line-height: 1.5; }
+@media (pointer: coarse) {
+  .layoutPanelClose { width: 44px; height: 44px; }
+  .layoutOption { min-height: 44px; }
+  .layoutPanelActions button { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .layoutPanel { animation: layoutPanelFade 100ms linear; }
+  .layoutOption { transition: none; }
+}
+@keyframes layoutPanelFade { from { opacity: 0; } }
 
 /* Scoped variants leave the shared video/article/album grids unchanged. */
 .grid { grid-auto-rows: 1fr; }
@@ -77,7 +114,6 @@
 .exhibit :global(.content-card p) { overflow-wrap: anywhere; }
 
 @media (max-width: 960px) {
-  .choices { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .group { grid-template-columns: minmax(0, 1fr); gap: 16px; }
   .masonry > li { grid-column: span 3; }
   .mosaic > li:nth-child(n) { grid-column: span 3; }
@@ -100,7 +136,77 @@
   .masonry > li:nth-child(n) { --project-preview-ratio: 1.6; }
   .masonry[data-masonry] { grid-auto-rows: auto; }
   .masonry[data-masonry] > li { grid-row-end: auto; }
-  .choices { grid-template-columns: minmax(0, 1fr); }
-  .settings { padding: 16px; }
-  .settingsActions p { flex-basis: 100%; }
+}
+
+/* 自由网格. On wide screens every card spans whole cells of a 12-column grid whose rows
+   are as tall as a column is wide, so each edge sits on a grid line. Narrower screens
+   keep the two-column and one-column cards, and the author's grips are hidden there. */
+.sizingHint, .resizeEdge, .resizeCorner, .resizeReadout { display: none; }
+@media (min-width: 961px) {
+  .sizingHint { display: block; }
+  .collection[data-project-layout="grid"] { container-type: inline-size; }
+  .sized {
+    --grid-gap: 24px;
+    --grid-cell: calc((100cqi - 11 * var(--grid-gap)) / 12);
+    grid-template-columns: repeat(12, minmax(0, 1fr));
+    grid-auto-rows: var(--grid-cell);
+    gap: var(--grid-gap);
+  }
+  .sized > li { grid-column: span var(--card-columns, 6); grid-row: span var(--card-rows, 5); min-height: 0; --project-preview-ratio: auto; }
+  /* The picture takes what the cell leaves after the copy, showing more or less of the site. */
+  .sized :global(.content-card) { grid-template-rows: minmax(0, 1fr) auto; min-height: 0; }
+  .sized :global(.content-card-media) { min-height: 0; }
+  .sized :global(.content-card-media) > * { height: 100%; }
+  /* The cells set the height, so long copy is clamped instead of pushing an edge off the grid. */
+  .sized :global(.content-card h2), .sized :global(.content-card-copy > p:not(.meta-line)) {
+    display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  }
+
+  /* In management the cells show through the gaps, with one spare row to grow into. */
+  .sized[data-editing] {
+    --grid-tone: .03;
+    padding-bottom: calc(var(--grid-cell) + var(--grid-gap));
+    background-image:
+      linear-gradient(to right, rgb(var(--white-rgb) / var(--grid-tone)) var(--grid-cell), transparent 0),
+      linear-gradient(to bottom, rgb(var(--white-rgb) / var(--grid-tone)) var(--grid-cell), transparent 0);
+    background-size: calc(var(--grid-cell) + var(--grid-gap)) 100%, 100% calc(var(--grid-cell) + var(--grid-gap));
+  }
+  .sized[data-resizing] { --grid-tone: .055; -webkit-user-select: none; user-select: none; }
+  .sized[data-resizing] :global(.content-card) { pointer-events: none; }
+  .sized > li[data-resizing-card] { outline: 1px dashed var(--accent-readable); outline-offset: 4px; border-radius: var(--radius-lg); }
+
+  /* Grips sit on the card's right and bottom edges and reach into the gutter beyond them. */
+  .resizeEdge, .resizeCorner { display: block; position: absolute; z-index: 3; touch-action: none; }
+  .resizeEdge[data-axis="x"] { top: 0; bottom: 4px; right: -16px; width: 20px; cursor: ew-resize; }
+  .resizeEdge[data-axis="y"] { left: 0; right: 4px; bottom: -16px; height: 20px; cursor: ns-resize; }
+  .resizeEdge::before, .resizeEdge::after { content: ""; position: absolute; border-radius: 2px; transition: background var(--motion-control-duration) var(--motion-ease); }
+  /* The edge line itself, lit while the grip is used. */
+  .resizeEdge[data-axis="x"]::before { left: 3px; top: 0; bottom: 0; width: 2px; }
+  .resizeEdge[data-axis="y"]::before { top: 3px; left: 0; right: 0; height: 2px; }
+  /* A short handle in the gutter says the edge can move. */
+  .resizeEdge::after { background: var(--line-light); }
+  .resizeEdge[data-axis="x"]::after { left: 8px; top: 50%; width: 4px; height: 32px; translate: 0 -50%; }
+  .resizeEdge[data-axis="y"]::after { top: 8px; left: 50%; width: 32px; height: 4px; translate: -50% 0; }
+  .resizeEdge:hover::before, li[data-resizing-card] > .resizeEdge::before { background: var(--accent-readable); }
+  .resizeEdge:hover::after, li[data-resizing-card] > .resizeEdge::after { background: var(--accent-readable); }
+  .resizeCorner { right: -16px; bottom: -16px; z-index: 4; width: 20px; height: 20px; padding: 0; border: 0; border-radius: var(--radius-xs); background: none; cursor: nwse-resize; }
+  /* A small corner mark drawn as two 2px strokes meeting at the grid corner. */
+  .resizeCorner::before {
+    --mark: var(--text-secondary);
+    content: ""; position: absolute; left: 4px; top: 4px; width: 10px; height: 10px;
+    background: linear-gradient(var(--mark), var(--mark)) right / 2px 100% no-repeat, linear-gradient(var(--mark), var(--mark)) bottom / 100% 2px no-repeat;
+  }
+  .resizeCorner:hover::before, li[data-resizing-card] > .resizeCorner::before { --mark: var(--accent-readable); }
+  .resizeCorner:focus-visible { outline: 2px solid var(--accent-readable); outline-offset: 2px; }
+  /* The size in cells, while a grip is dragged or the corner has keyboard focus. */
+  .resizeReadout {
+    position: absolute; z-index: 3; top: 10px; left: 10px; padding: 4px 8px; pointer-events: none;
+    border: 1px solid var(--line-light); border-radius: var(--radius-sm); background: var(--surface-strong);
+    color: var(--text); font-family: var(--font-mono); font-size: .75rem; font-variant-numeric: tabular-nums;
+    visibility: hidden;
+  }
+  li[data-resizing-card] > .resizeReadout, .resizeCorner:focus-visible + .resizeReadout { display: block; visibility: visible; }
+}
+@media (min-width: 961px) and (prefers-reduced-motion: reduce) {
+  .resizeEdge::before, .resizeEdge::after { transition: none; }
 }

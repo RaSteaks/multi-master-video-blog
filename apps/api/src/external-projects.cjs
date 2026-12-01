@@ -1,7 +1,11 @@
 const { isProjectLayout, readProjectLayout } = require("../../../shared/project-layouts.cjs");
-const FIELDS = "id,title,description,group_name,url,preview_url,preview_enabled,open_mode,cover_image,published,sort_order,created_at,updated_at";
+const { CARD_COLUMNS, CARD_ROWS, isCardSpan } = require("../../../shared/project-card-size.cjs");
+const FIELDS = "id,title,description,group_name,url,preview_url,preview_enabled,open_mode,cover_image,published,sort_order,card_columns,card_rows,created_at,updated_at";
+// Reads fall back through these while a CMS has not added the newer fields yet.
+const READ_FIELDS = [FIELDS, FIELDS.replace(",card_columns,card_rows", ""), FIELDS.replace(",card_columns,card_rows", "").replace(",group_name", "")];
 const PAGE_SIZE = 24;
-const EXTERNAL_PROJECT_FIELDS = ["title", "description", "group_name", "url", "preview_url", "preview_enabled", "open_mode", "published", "sort_order"];
+const EXTERNAL_PROJECT_FIELDS = ["title", "description", "group_name", "url", "preview_url", "preview_enabled", "open_mode", "published", "sort_order", "card_columns", "card_rows"];
+const CARD_SPANS = { card_columns: CARD_COLUMNS, card_rows: CARD_ROWS };
 
 function invalid(message, statusCode = 400) {
   return Object.assign(new Error(message), { statusCode });
@@ -43,6 +47,14 @@ function normalizeProject(input, { partial = false, allowLocal = false } = {}) {
     else if (field === "open_mode") {
       if (!["iframe", "external"].includes(value)) throw invalid("请选择全屏查看或独立打开。");
       result.open_mode = value;
+    } else if (field in CARD_SPANS) {
+      // Null returns the card to its initial size.
+      const range = CARD_SPANS[field];
+      const span = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+      if (span !== null && !isCardSpan(span, range)) {
+        throw invalid(`卡片${field === "card_columns" ? "宽度" : "高度"}必须是 ${range.min} 至 ${range.max} 之间的整数。`);
+      }
+      result[field] = span;
     } else {
       const order = typeof value === "string" && /^-?\d+$/.test(value) ? Number(value) : value;
       if (!Number.isSafeInteger(order) || Math.abs(order) > 1_000_000) throw invalid("排序必须是 -1000000 至 1000000 之间的整数。");
@@ -59,12 +71,13 @@ function createExternalProjects({ request, uploadCover, removeUploadedCover, all
     const params = new URLSearchParams({ fields: FIELDS, sort: "sort_order,-id", limit: String(PAGE_SIZE + 1), offset: String((page - 1) * PAGE_SIZE) });
     if (!managed) params.set("filter[published][_eq]", "true");
     let response;
-    try { response = await request(`/items/external_projects?${params}`); }
-    catch (error) {
-      if (error.directusHttpStatus !== 403) throw error;
-      // An additive rollout must keep old public projects readable before migration.
-      params.set("fields", FIELDS.replace(",group_name", ""));
-      response = await request(`/items/external_projects?${params}`);
+    for (const [index, fields] of READ_FIELDS.entries()) {
+      params.set("fields", fields);
+      try { response = await request(`/items/external_projects?${params}`); break; }
+      catch (error) {
+        // An additive rollout must keep old public projects readable before migration.
+        if (error.directusHttpStatus !== 403 || index === READ_FIELDS.length - 1) throw error;
+      }
     }
     return { projects: response.data.slice(0, PAGE_SIZE), hasMore: response.data.length > PAGE_SIZE };
   }
@@ -96,6 +109,31 @@ function createExternalProjects({ request, uploadCover, removeUploadedCover, all
       throw error;
     }
   }
+  /**
+   * Deletes the CMS row: its card, copy, group, order and cover link. The website
+   * itself lives elsewhere and is untouched. The cover file stays in the file
+   * library like a replaced cover; with no row naming it, it is no longer public.
+   */
+  async function remove(id) {
+    if (!Number.isSafeInteger(id) || id < 1) throw invalid("网站编号无效。");
+    // Directus answers a single-item read of an absent id with 403, so look it up
+    // through the collection: an empty result is a definite "already gone".
+    const params = new URLSearchParams({ fields: "id", "filter[id][_eq]": String(id), limit: "1" });
+    const [existing] = (await request(`/items/external_projects?${params}`)).data || [];
+    if (!existing) throw invalid("网站不存在。", 404);
+    try {
+      await request(`/items/external_projects/${id}`, { method: "DELETE" });
+    } catch (error) {
+      // A service account set up before deletion existed may lack the right. That is
+      // a CMS setup gap, not the author's session, so it must not read as a 403.
+      if (error.directusHttpStatus === 403) {
+        throw Object.assign(invalid("CMS 服务账号没有删除网站的权限，请为 API 账号开放 external_projects 的删除权限。", 502), { cause: error });
+      }
+      throw error;
+    }
+    return { deleted: id };
+  }
+
   async function getLayout() {
     const response = await request("/items/site_settings?fields=project_layout");
     return { layout: readProjectLayout(response.data?.project_layout) };
@@ -112,7 +150,7 @@ function createExternalProjects({ request, uploadCover, removeUploadedCover, all
     if (response.data?.project_layout !== input.layout) throw invalid("布局保存结果未确认，请刷新后核对。", 502);
     return { layout: input.layout };
   }
-  return { list, save, getLayout, saveLayout };
+  return { list, save, remove, getLayout, saveLayout };
 }
 
 module.exports = { createExternalProjects, normalizeProject, EXTERNAL_PROJECT_FIELDS, FIELDS, PAGE_SIZE };

@@ -1,6 +1,7 @@
 import { connection } from "next/server";
 import { unstable_rethrow } from "next/navigation";
 import { cache } from "react";
+import { countsArticleView, viewTotal } from "./article-views";
 import { contactFrames, type ContactWork } from "./contact-sheet";
 import { isWebsiteUrl, readWebsiteProject } from "./external-projects";
 import { readProjectLayout } from "../../../../shared/project-layouts.cjs";
@@ -37,7 +38,7 @@ export async function getExternalProjects(projectId?: number) {
   await connection();
   try {
     const params = new URLSearchParams({
-      fields: "id,title,description,group_name,url,preview_url,preview_enabled,open_mode,cover_image,published,sort_order",
+      fields: "id,title,description,group_name,url,preview_url,preview_enabled,open_mode,cover_image,published,sort_order,card_columns,card_rows",
       "filter[published][_eq]": "true", sort: "sort_order,-id", limit: "25",
     });
     const rows = await fetchWebsiteProjects(params);
@@ -58,9 +59,11 @@ export async function getExternalProjects(projectId?: number) {
 
 async function fetchWebsiteProjects(params: URLSearchParams) {
   let response = await fetchDirectusPreview(`/items/external_projects?${params}`);
-  if (response.status === 403 && params.get("fields")?.includes("group_name")) {
-    // Keep public cards available while the additive group field is being installed.
-    params.set("fields", params.get("fields")!.replace(",group_name", ""));
+  // Keep public cards available while the additive fields are being installed: drop
+  // the card sizes first, then the group.
+  for (const field of [",card_columns,card_rows", ",group_name"]) {
+    if (response.status !== 403 || !params.get("fields")?.includes(field)) continue;
+    params.set("fields", params.get("fields")!.replace(field, ""));
     response = await fetchDirectusPreview(`/items/external_projects?${params}`);
   }
   if (!response.ok) throw new Error(`CMS project request failed: ${response.status}`);
@@ -482,6 +485,29 @@ export async function getPosts(limit = 24, sort = "sort_order,-id", offset = 0) 
     );
     return response.data;
   }, sort, "-id");
+}
+
+/** Whether opening this article counts a view: published, and not on a draft-preview site. */
+export function shouldTrackPost(post: Post) {
+  return countsArticleView(post.published, showDrafts);
+}
+
+export async function getPostViewCount(id: number) {
+  const params = new URLSearchParams({
+    "filter[item_key][_eq]": `post:${id}`, fields: "view_count", limit: "1",
+  });
+  try {
+    const { data } = await directusFetch<DirectusListResponse<{ view_count: number }>>(
+      `/items/analytics_items?${params}`, [`analytics:post:${id}`],
+    );
+    // No row yet means no counted views: existing articles start at 0.
+    return viewTotal(Number(data[0]?.view_count ?? 0)) ?? 0;
+  } catch (error) {
+    unstable_rethrow(error);
+    // An unavailable counter must not prevent reading the article itself.
+    console.warn("[posts] Could not read article view count", id, error);
+    return 0;
+  }
 }
 
 export async function getPost(slug: string) {

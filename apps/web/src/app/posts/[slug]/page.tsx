@@ -3,6 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import {
   Children,
+  Fragment,
   isValidElement,
   type ComponentPropsWithoutRef,
   type ReactNode,
@@ -16,8 +17,10 @@ import readingStyles from "@/components/ArticleReading.module.css";
 import { BackLink } from "@/components/BackLink";
 import { TitlePhrases } from "@/components/TitlePhrases";
 import { CodeBlock } from "@/components/CodeBlock";
-import { AnalyticsTracker } from "@/components/AnalyticsTracker";
+import { ArticleViews } from "@/components/AnalyticsTracker";
 import { GaussianSplatEmbed } from "@/components/GaussianSplatEmbed";
+import { readingMinutes } from "@/lib/reading-time";
+import { chineseDateParts, updateShowsYear } from "@/lib/article-date";
 import { calendarDate } from "@/lib/calendar-date";
 import {
   assetIdsFromMarkdown,
@@ -25,6 +28,8 @@ import {
   getAssetDimensions,
   getPost,
   getPostNeighbours,
+  getPostViewCount,
+  shouldTrackPost,
   type AssetDimensions,
   type Post,
 } from "@/lib/directus";
@@ -75,18 +80,17 @@ export default async function PostPage({ params }: PostPageProps) {
     assetIdsFromMarkdown(content),
   );
   const markdownComponents = createMarkdownComponents(assetDimensions, content);
-  const neighbours = await getPostNeighbours(post.slug);
+  const [neighbours, views] = await Promise.all([getPostNeighbours(post.slug), getPostViewCount(post.id)]);
   const header = (
     <header className="page-header article-header">
       <h1 data-vt="title"><TitlePhrases title={post.title} /></h1>
-      <ArticleMeta post={post} />
+      <ArticleMeta post={post} views={views} />
     </header>
   );
   const ending = <ArticleNeighbours {...neighbours} />;
 
   return (
     <>
-      <AnalyticsTracker itemType="post" itemId={post.id} />
       {bgImageUrl ? (
         <div
           className="site-bg"
@@ -221,23 +225,43 @@ function markdownPreComponent({
   return <CodeBlock language={language} {...props}>{children}</CodeBlock>;
 }
 
-/** Category, publication and revision dates, and tags, under the article title. */
-function ArticleMeta({ post }: { post: Post }) {
+/** A long Chinese date; only its figures take the monospace face (globals.css). */
+function ChineseDate({ date, includeYear = true }: { date: string; includeYear?: boolean }) {
+  return (
+    <time dateTime={date}>
+      {chineseDateParts(date, includeYear).map(([figure, unit], index) => (
+        <Fragment key={unit}>{index ? " " : null}<span>{figure}</span> {unit}</Fragment>
+      ))}
+    </time>
+  );
+}
+
+/**
+ * Under the title: reading time · published · updated (when it differs) · views, in
+ * that order at every width. The category leads the chip row, marked apart from the tags.
+ */
+function ArticleMeta({ post, views }: { post: Post; views: number }) {
+  const minutes = readingMinutes(post.content);
   const published = calendarDate(post.created_at);
   const updated = calendarDate(post.updated_at);
-  const tags = post.tags?.filter(Boolean) ?? [];
-  if (!post.category && !published && !tags.length) return null;
+  const category = post.category?.trim() || null;
+  const tags = [...new Set(post.tags ?? [])].filter(tag => tag && tag !== category);
   return (
     <div className="article-meta">
       <p className="meta-line">
-        {post.category}
-        {post.category && published ? " · " : null}
-        {published ? <><time dateTime={published}>{published}</time> 发布</> : null}
-        {updated && updated !== published ? <> · <time dateTime={updated}>{updated}</time> 更新</> : null}
+        <span>预计阅读 <data value={minutes}>{minutes}</data> 分钟</span>
+        {published && <> · <ChineseDate date={published} /></>}
+        {updated && updated !== published && (
+          <> · <span><ChineseDate date={updated} includeYear={updateShowsYear(published, updated)} />更新</span></>
+        )}
+        {" · "}<span><ArticleViews key={post.id} id={post.id} track={shouldTrackPost(post)} initialViews={views} /></span>
       </p>
-      {tags.length ? (
-        <ul className="article-tags" aria-label="标签">
-          {tags.map((tag) => <li key={tag}>{tag}</li>)}
+      {category || tags.length ? (
+        <ul className="article-tags" aria-label="分类与标签">
+          {category ? (
+            <li className="article-category"><span className="visually-hidden">分类：</span>{category}</li>
+          ) : null}
+          {tags.map(tag => <li key={tag}>{tag}</li>)}
         </ul>
       ) : null}
     </div>

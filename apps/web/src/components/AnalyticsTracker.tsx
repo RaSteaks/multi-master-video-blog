@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { createArticleViewRecorder } from "@/lib/article-views";
 
 type AnalyticsItemType = "post" | "video";
 type AnalyticsEventType = "view" | "play";
@@ -23,7 +24,7 @@ export function AnalyticsTracker({
   itemType,
   itemId,
 }: {
-  itemType: AnalyticsItemType;
+  itemType: "video";
   itemId: number;
 }) {
   useEffect(() => {
@@ -49,16 +50,7 @@ export function trackAnalyticsEvent(event: AnalyticsEvent) {
     return;
   }
 
-  const payload = {
-    eventType: event.eventType,
-    itemType: event.itemType,
-    itemId: event.itemId,
-    masterId: event.masterId ?? null,
-    visitorId: getVisitorId(),
-    path: event.path || window.location.pathname,
-    referrer: event.referrer || document.referrer || "",
-  };
-  const body = JSON.stringify(payload);
+  const body = analyticsBody(event);
 
   if (navigator.sendBeacon) {
     const sent = navigator.sendBeacon(
@@ -74,6 +66,18 @@ export function trackAnalyticsEvent(event: AnalyticsEvent) {
     body,
     keepalive: true,
   }).catch(() => {});
+}
+
+function analyticsBody(event: AnalyticsEvent) {
+  return JSON.stringify({
+    eventType: event.eventType,
+    itemType: event.itemType,
+    itemId: event.itemId,
+    masterId: event.masterId ?? null,
+    visitorId: getVisitorId(),
+    path: event.path || window.location.pathname,
+    referrer: event.referrer || document.referrer || "",
+  });
 }
 
 function getVisitorId() {
@@ -105,4 +109,39 @@ function isRecentDuplicate(key: string, dedupeMs: number) {
   } catch {
     return false;
   }
+}
+
+const recordArticleView = createArticleViewRecorder({
+  storage: () => window.sessionStorage,
+  async deliver(id) {
+    const response = await fetch("/api/analytics/events", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: analyticsBody({ itemType: "post", eventType: "view", itemId: id }),
+      keepalive: true,
+    });
+    if (!response.ok) return { ok: false };
+    const reply: { views?: unknown } | null = await response.json().catch(() => null);
+    return { ok: true, views: reply?.views };
+  },
+});
+
+/** The CMS-backed About page shares the article's session marker without displaying a counter. */
+export function ArticleViews({ id, track, initialViews }: {
+  id: number;
+  track: boolean;
+  initialViews?: number;
+}) {
+  const [recorded, setRecorded] = useState<number | null>(null);
+  useEffect(() => {
+    if (!track) return;
+    let active = true;
+    recordArticleView(id).then(views => {
+      if (active && views !== null) setRecorded(views);
+    }, () => { /* Keep the server-rendered total when analytics is unavailable. */ });
+    return () => { active = false; };
+  }, [id, track]);
+  if (initialViews === undefined) return null;
+  const views = Math.max(initialViews, recorded ?? 0);
+  return <><data value={views}>{views.toLocaleString("zh-CN")}</data> 次阅读</>;
 }

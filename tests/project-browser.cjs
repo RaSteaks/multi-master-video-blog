@@ -380,6 +380,94 @@ async function main() {
     published = await (await context.request.get(`${fixture.url}/api/external-projects`)).json();
     assert.equal(published.projects.some(item => item.id === created.id), false);
     pass("unpublishing removes the public record and revokes cover access immediately");
+
+    const doomed = (await (await context.request.post(`${fixture.url}/api/external-projects`, { headers, data: {
+      title: "GitHub 主页面", url: "http://127.0.0.1:18098/github", published: true } })).json()).project;
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.goto(`${fixture.url}/project`, { waitUntil: "networkidle" });
+    await page.getByRole("button", { name: "管理网站", exact: true }).click();
+    const doomedMenu = page.getByRole("button", { name: "管理GitHub 主页面", exact: true });
+    const doomedCard = page.getByRole("button", { name: "查看GitHub 主页面", exact: true });
+    await doomedMenu.click();
+    const deleteItem = page.getByRole("button", { name: "删除实验室卡片", exact: true });
+    await deleteItem.waitFor();
+    // Alone in the last group, below the divider, in the danger tone.
+    assert.deepEqual(await page.locator(".action-menu-panel.open .action-menu-group").evaluateAll(groups =>
+      groups.map(group => [...group.querySelectorAll(".action-menu-item")].map(item => item.getAttribute("aria-label")))),
+    [["编辑网站", "取消发布"], ["删除实验室卡片"]]);
+    assert.equal(await deleteItem.getAttribute("data-tone"), "danger");
+    assert.equal(await deleteItem.evaluate(node => getComputedStyle(node).color), "rgb(232, 120, 120)");
+    assert.equal(await deleteItem.locator("svg").count(), 1);
+    await deleteItem.click();
+    const confirm = page.getByRole("alertdialog", { name: "从实验室删除“GitHub 主页面”卡片？", exact: true });
+    await confirm.waitFor();
+    const explanation = await confirm.innerText();
+    for (const phrase of ["删除后无法恢复", "127.0.0.1:18098", "公开展示在实验室", "取消发布"]) assert.ok(explanation.includes(phrase), phrase);
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), "取消", "Focus starts on the safe choice.");
+    // A focus ring reaches 5px past its button; the row and the buttons leave room for it.
+    const confirmSpacing = () => confirm.evaluate(dialog => {
+      const surface = dialog.querySelector(".album-dialog-surface").getBoundingClientRect();
+      const text = dialog.querySelector(".confirm-dialog-body").getBoundingClientRect();
+      const [cancel, accept] = [...dialog.querySelectorAll(".confirm-dialog-actions > button")].map(button => button.getBoundingClientRect());
+      return { above: Math.min(cancel.top, accept.top) - text.bottom, between: accept.top >= cancel.bottom ? accept.top - cancel.bottom : accept.left - cancel.right,
+        inside: cancel.left >= surface.left && accept.right <= surface.right };
+    });
+    let spacing = await confirmSpacing();
+    assert.ok(spacing.above >= 32 && spacing.between >= 16 && spacing.inside, JSON.stringify(spacing));
+    await page.screenshot({ path: path.join(fixture.output, "delete-confirm-desktop.png") });
+    await page.setViewportSize({ width: 320, height: 640 });
+    spacing = await confirmSpacing();
+    assert.ok(spacing.above >= 32 && spacing.between >= 16 && spacing.inside, `320px: ${JSON.stringify(spacing)}`);
+    await page.screenshot({ path: path.join(fixture.output, "delete-confirm-320.png") });
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.keyboard.press("Escape");
+    await confirm.waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("aria-label")), "管理GitHub 主页面");
+    assert.equal(await doomedCard.count(), 1);
+
+    let deleteAttempts = 0;
+    let releaseDelete;
+    const deleteRoute = `**/api/external-projects/${doomed.id}`;
+    await page.route(deleteRoute, async route => {
+      if (route.request().method() !== "DELETE") return route.fallback();
+      deleteAttempts++;
+      await new Promise(resolve => { releaseDelete = resolve; });
+      await route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "CMS unavailable" }) });
+    });
+    await doomedMenu.click();
+    await deleteItem.click();
+    await confirm.waitFor();
+    await confirm.getByRole("button", { name: "删除实验室卡片", exact: true }).click();
+    const busy = confirm.getByRole("button", { name: "正在删除…", exact: true });
+    await busy.waitFor();
+    assert.equal(await busy.getAttribute("aria-disabled"), "true");
+    assert.equal(await confirm.getByRole("button", { name: "取消", exact: true }).getAttribute("aria-disabled"), "true");
+    await busy.click({ force: true });
+    await page.keyboard.press("Escape");
+    await confirm.getByRole("button", { name: "取消", exact: true }).click({ force: true });
+    assert.equal(await confirm.isVisible(), true, "An in-flight deletion cannot be dismissed.");
+    while (!releaseDelete) await new Promise(resolve => setTimeout(resolve, 20));
+    releaseDelete();
+    await confirm.getByText("无法删除这张卡片，请重试。", { exact: true }).waitFor();
+    assert.equal(await confirm.getByText("网站服务暂不可用，请检查 API 和 CMS 后重试。", { exact: true }).count(), 1);
+    assert.equal(deleteAttempts, 1, "A busy confirm button sends nothing more.");
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), "删除实验室卡片", "Focus stays on the retry.");
+    assert.equal(await doomedCard.count(), 1);
+    await page.screenshot({ path: path.join(fixture.output, "delete-failed-desktop.png") });
+    await page.unroute(deleteRoute);
+
+    await confirm.getByRole("button", { name: "删除实验室卡片", exact: true }).click();
+    await confirm.waitFor({ state: "hidden" });
+    await page.getByText("卡片已从实验室删除。", { exact: true }).waitFor();
+    assert.equal(await doomedCard.count(), 0);
+    assert.match(await page.evaluate(() => document.activeElement?.getAttribute("aria-label") || ""), /^查看/, "Focus moves to the next card.");
+    const remaining = await (await context.request.get(`${fixture.url}/api/external-projects/manage`, { headers })).json();
+    assert.equal(remaining.projects.some(item => item.id === doomed.id), false);
+    await page.getByRole("button", { name: "返回公开展示", exact: true }).click();
+    assert.equal(await doomedCard.count(), 0, "Leaving management cannot restore a deleted card from the first render.");
+    assert.equal((await context.request.delete(`${fixture.url}/api/external-projects/${doomed.id}`)).status(), 403);
+    assert.equal((await context.request.delete(`${fixture.url}/api/external-projects/${doomed.id}`, { headers })).status(), 404);
+    pass("deleting asks by name, explains the public effect, survives a failed request and removes only the confirmed card");
     assert.deepEqual(report.errors, []);
     report.passed = true;
   } catch (error) {

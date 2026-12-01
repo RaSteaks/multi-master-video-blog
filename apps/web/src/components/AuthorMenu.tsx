@@ -96,16 +96,21 @@ export function AuthorMenu() {
 
   useEffect(() => {
     let depth = 0;
+    // Safari may expose a dragged link or image as Files. Only external drags should open the uploader.
+    let startedOnPage = false;
+    function start(event: DragEvent) { startedOnPage = !event.defaultPrevented; }
+    function reset() { startedOnPage = false; depth = 0; setDragging(false); }
     // Existing upload zones consume drops first. Global drops select, never submit.
-    const allowed = (event: DragEvent) => !event.defaultPrevented && session.author && !DROP_HIDDEN_ON.has(pathname)
+    const allowed = (event: DragEvent) => !startedOnPage && !event.defaultPrevented && session.author && !DROP_HIDDEN_ON.has(pathname)
       && !document.fullscreenElement && document.documentElement.dataset.watching !== "fullscreen"
       && !document.querySelector("dialog[open]") && event.dataTransfer?.types.includes("Files");
     function enter(event: DragEvent) { if (allowed(event)) { event.preventDefault(); depth++; setDragging(true); } }
     function over(event: DragEvent) { if (allowed(event)) { event.preventDefault(); if (event.dataTransfer) event.dataTransfer.dropEffect = "copy"; } }
     function leave() { if (--depth <= 0) { depth = 0; setDragging(false); } }
     function drop(event: DragEvent) {
-      depth = 0; setDragging(false);
-      if (!allowed(event) || !event.dataTransfer) return;
+      const accept = allowed(event);
+      reset();
+      if (!accept || !event.dataTransfer) return;
       event.preventDefault();
       const files = Array.from(event.dataTransfer.files);
       try {
@@ -114,11 +119,13 @@ export function AuthorMenu() {
         router.push({ video: "/upload", photo: "/albums?dialog=upload", film: "/albums?dialog=film", article: "/write" }[kind]);
       } catch (cause) { setNotice(cause instanceof Error ? cause.message : "文件无法导入。"); setOpen(true); }
     }
+    window.addEventListener("dragstart", start); window.addEventListener("dragend", reset);
     window.addEventListener("dragenter", enter); window.addEventListener("dragover", over);
-    window.addEventListener("dragleave", leave); window.addEventListener("drop", drop); window.addEventListener("dragend", leave);
+    window.addEventListener("dragleave", leave); window.addEventListener("drop", drop);
     return () => {
+      window.removeEventListener("dragstart", start); window.removeEventListener("dragend", reset);
       window.removeEventListener("dragenter", enter); window.removeEventListener("dragover", over);
-      window.removeEventListener("dragleave", leave); window.removeEventListener("drop", drop); window.removeEventListener("dragend", leave);
+      window.removeEventListener("dragleave", leave); window.removeEventListener("drop", drop);
     };
   }, [session.author, pathname, router]);
 

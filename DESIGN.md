@@ -13,6 +13,8 @@ colors:
   line: "#222A32"
   accentSecondary: "#4890C2"
   danger: "#D45252"
+  dangerText: "#E87878"
+  dangerFill: "#B23A3A"
   warning: "#D4922A"
   success: "#3DA87A"
   liquidBase: "#000000"
@@ -222,13 +224,38 @@ readout controls and the em-relative station signs use the `support*` radii.
   fallback notice to `#playback-recover`. `data-native-navigation` keeps these
   document links outside route wipes.
 
-- The `/project` laboratory reuses the reference-room palette and type. Its two-column
-  desktop / single-column mobile default remains available alongside six author-owned
-  templates: catalogue/exhibit, mosaic, alternating, masonry, groups and dual feature.
-  `site_settings.project_layout` is the shared persisted choice; only verified author
-  management shows the native radio options and explicit save/cancel-preview actions.
-  Unsaved choices affect the author's preview only; visitors have no layout selector,
-  local preference or URL override. `ProjectLayoutSettings` owns selection/save feedback,
+- The `/project` laboratory reuses the reference-room palette and type. Its default,
+  自由网格 (`grid`), sits alongside six author-owned templates: catalogue/exhibit,
+  mosaic, alternating, masonry, groups and dual feature. Above 960px 自由网格 is a
+  12-column grid whose rows are as tall as a column is wide; every card spans whole
+  cells (`card_columns` 3–12, `card_rows` 4–10, from `shared/project-card-size.cjs`;
+  empty is 6 × 5, the old half-width card), so each edge sits on a grid line. Cards
+  flow in the author's order and never jump to fill a gap. The picture takes what the
+  cells leave after the copy, which is clamped to two lines for the title and two for the
+  description. At 960px and below sizes are ignored: two columns, then one on phones.
+  In management the cells show faintly through the gutters, with a spare row beneath,
+  and each card has grips on its right edge, bottom edge and corner, reaching into the
+  gutter (a 2px line lights on the edge, a short handle sits in the gutter). Dragging a
+  grip follows the pointer from where it started and snaps to the nearest grid line on
+  every move, so later cards reflow live; the cells brighten, the card is outlined and a
+  monospaced readout ("8 栏 × 6 行") sits at its top left. Release saves at once, Escape
+  cancels, and dragging toward a window edge scrolls only while the card can still
+  change that way; scroll anchoring pauses during the drag. The corner is a button:
+  arrow keys step one cell, a run of presses saves once, and the size is announced.
+  A failed save returns the card to its saved size with a message.
+  `site_settings.project_layout` is the shared persisted choice. The page itself carries
+  no layout controls: in verified author management the page registers a 展示布局 entry
+  in 页面工具 (`page-tools-registry`), first in the menu above 回到顶部, with the layout on
+  screen named at the end of the row; the menu is then available at any scroll position.
+  It opens `ProjectLayoutPanel`, a compact non-modal panel (320px at most) just above the
+  页面工具 button on the menu's surface, so the gallery stays in view: the seven native
+  radio options as label rows with a one-line description, the chosen row outlined in the
+  accent and the saved one tagged 已保存 while another is previewed. Choosing previews at
+  once; 取消预览 returns to the saved layout and 保存布局 publishes the choice, both
+  keeping focus on the chosen option. Opening lands focus on the layout in use; Escape or
+  the close button returns it to 页面工具; opening that menu closes the panel; leaving
+  management removes both. Unsaved choices affect the author's preview only; visitors have
+  no layout selector, local preference or URL override. `ProjectLayoutPanel` owns selection/save feedback,
   `ProjectCollection` owns rendering, and `SortableGrid` continues to own ordering.
   In the catalogue at widths up to 700px, selecting a directory item immediately
   scrolls to the exhibit and focuses its view/open card; desktop focus stays in the directory.
@@ -237,7 +264,15 @@ readout controls and the em-relative station signs use the `support*` radii.
   website viewport without stretching it. Cards contain a title and description.
   `AuthorMenu` owns global creation; its device hint controls visibility and
   verified author sessions own management. `SiteDialog` reuses native modal geometry and focus
-  behavior for the editor/viewer. The full-window viewer reserves a neutral toolbar
+  behavior for the editor/viewer. A destructive menu action (`tone: "danger"`) sits alone
+  in the menu's last group, below the divider, with a red label and icon in `--danger-text`
+  (4.5:1 on menus and dialogs; `--danger` itself is too dark for text). It opens
+  `ConfirmDialog`, which names the item in its title, says whether it can be recovered and
+  what visitors lose, starts focus on 取消 and fills its confirm button with `--danger-fill`
+  under white text. Its button row sits 32px below the text, the buttons 16px apart, so a
+  focus ring (5px past the button) never touches either; on a phone the buttons split the
+  width and the confirm button takes its own row when its label does not fit. A running request leaves both buttons focusable but inert; a failure is
+  announced inside the dialog and returns focus to the confirm button. The full-window viewer reserves a neutral toolbar
   outside the target pixels. `Projects.module.css` and `ProjectLayouts.module.css` consume existing runtime tokens,
   not a separate palette. See `docs/external-projects.md` for lifecycle and permissions.
   Automatic website pictures share a budget of three on desktop and one at widths
@@ -249,7 +284,8 @@ readout controls and the em-relative station signs use the `support*` radii.
 
 - `ActionMenu` owns the shared disclosure panel, keyboard focus and the same
   circular reveal/conceal as `AppearanceControl`; its radius follows live panel
-  dimensions. `PageTools` owns public, route-specific tools and the `N` shortcut; its icon
+  dimensions. `PageTools` owns public, route-specific tools and the `N` shortcut, and lists a page's
+  own entries (`page-tools-registry`) first, a current value at the end of the row; its icon
   trigger shows "页面工具 N" beside it on hover or keyboard focus while closed.
   Its 26px SVG has four 8.5px swatches (1.8px gaps, 1.1px radii), with tones
   #E2E8EE / #A9B3BD / #737D88 on #1e2328; opening rotates only their fills
@@ -492,14 +528,23 @@ readout controls and the em-relative station signs use the `support*` radii.
   rows use the SDR aspect ratio for both basis and growth, keeping image heights
   equal within a row without DOM reordering. That CSS is the fallback; once the
   list has a width, `justifyRows` (`lib/album-layout.ts`) chooses every row break
-  at once so heights stay near the target instead of swinging with greedy
-  wrapping, and sets exact widths through custom properties. An inline script
+  at once and sets exact widths through custom properties. An inline script
   applies the same result to server-rendered markup before first paint, and a
-  `ResizeObserver` keeps it current. The target
-  height is 260px (210px up to 900px), capped at 360px; management uses 180px
-  (160px), capped at 250px (220px), so more photos fit while arranging. The final
-  row stays left aligned without enlarging a lone image. At 640px and below, a single-column
-  grid preserves each image's natural height. Numbering, keyboard focus, lightbox
+  `ResizeObserver` plus a window `resize` listener keep it current.
+  The rows are equal-area: every photo aims for the area of a square
+  `--album-row-target` tall (300px; 250px up to 900px; 230px on phones), so its ideal
+  row height is the target over the square root of its ratio, and a 2:3 portrait
+  row stands 1.5× as tall as a 3:2 landscape row instead of shrinking the portraits.
+  Breaks minimise each photo's squared log distance from its ideal, so rows tend to
+  break where the orientation changes. A panorama (2.4:1 or wider) always has a row
+  to itself at the full width. No photo narrower than half the target shares a row,
+  so on a phone a portrait between landscapes takes the full width rather than a
+  sliver beside one, while consecutive portraits pair up and landscapes span the
+  screen; phones keep rows, never a single column. Rows are capped at 440px (360px up
+  to 900px, 560px on phones) and at 80% of the window height, so every photo fits on
+  screen whole. Management uses targets of 180px (160px), capped at 250px (220px), so
+  more photos fit while arranging. The final row stops at its photos' ideal height,
+  left aligned. Numbering, keyboard focus, lightbox
   navigation and the first three eager images share the same source order.
   Photos and their embedded white borders remain uncropped, including on hover;
   there is no extra tile border, shadow, scale or saturation effect. The 32px
@@ -609,9 +654,16 @@ readout controls and the em-relative station signs use the `support*` radii.
   Playback Info labels are Chinese; values keep their source spellings, and a field
   the CMS never recorded shows "—". A failed master states the problem in Chinese,
   keeps the decoder's message as a monospaced detail, and offers 重试.
-- Articles: under the title, the meta line (category · published · updated) and tag
-  chips; after the last paragraph, the previous and next articles in the `/posts`
-  order and a link to the whole list. Code blocks carry their language and a copy
+- Articles: under the title, one meta line: reading time · publication date · update
+  date (only when it differs) · views ("预计阅读 6 分钟 · 2026 年 11 月 30 日 · 1,248 次阅读"),
+  in that order at every width; each item stays whole and the line wraps between items.
+  Dates are long Chinese dates with only the figures monospaced, so 年月日 and their
+  spaces read as narrow as the separators; an update in the publication year drops the
+  year. Under it, the chip row: the category first as a filled chip in the text colour
+  (named 分类 for screen readers), then the outlined tags. A view counts once per browser
+  session per published article; draft previews, `/write` and the list never count, and
+  an article with no recorded views shows 0. After the last paragraph, the previous and
+  next articles in the `/posts` order and a link to the whole list. Code blocks carry their language and a copy
   action that selects the code where the Clipboard API is unavailable. A Markdown
   image title becomes its caption. In one column (960px and below) the glass panel
   dissolves into its parts (`display: contents`) so the order is title, contents

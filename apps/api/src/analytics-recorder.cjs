@@ -74,7 +74,7 @@ function createAnalyticsRecorder({ request, now = Date.now, maxPending = 32, max
       const state = await summary(event, item);
       const dedupeKey = crypto.createHash("sha256").update(`${key}:${event.eventType}:${event.masterId || ""}:${event.visitorHash}:${Math.floor(now() / 1_800_000)}`).digest("hex");
       const duplicate = (await rows("analytics_events", { "filter[dedupe_key][_eq]": dedupeKey, fields: "id", limit: "1" }))[0];
-      if (duplicate) { await flush(state); return { id: duplicate.id, duplicate: true }; }
+      if (duplicate) { await flush(state); return { id: duplicate.id, duplicate: true, views: Number(state.view_count) }; }
       const seen = await rows("analytics_events", { "filter[item_key][_eq]": key,
         "filter[event_type][_eq]": event.eventType, "filter[visitor_hash][_eq]": event.visitorHash,
         fields: "id", sort: "id", limit: "1" });
@@ -87,7 +87,7 @@ function createAnalyticsRecorder({ request, now = Date.now, maxPending = 32, max
         path: event.path, referrer: event.referrer, user_agent: event.userAgent, created_at: new Date(now()).toISOString()
       });
       await flush(state);
-      return { id: created.data.id, duplicate: false };
+      return { id: created.data.id, duplicate: false, views: Number(state.view_count) };
     }).finally(() => { pending--; if (tails.get(key) === work) tails.delete(key); });
     tails.set(key, work);
     return work;

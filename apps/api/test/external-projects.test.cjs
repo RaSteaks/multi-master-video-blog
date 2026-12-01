@@ -18,6 +18,12 @@ test("website metadata is bounded, typed and never promotes arbitrary CMS files"
   assert.deepEqual(normalizeProject({ group_name: " 光与颜色 " }, { partial: true }), { group_name: "光与颜色" });
   assert.throws(() => normalizeProject({ group_name: "x".repeat(61) }, { partial: true }), /60/);
   assert.throws(() => normalizeProject({ group_name: null }, { partial: true }), /60/);
+  // Card sizes are whole grid cells inside the shared ranges; null restores the initial size.
+  assert.deepEqual(normalizeProject({ card_columns: 8, card_rows: "6" }, { partial: true }), { card_columns: 8, card_rows: 6 });
+  assert.deepEqual(normalizeProject({ card_columns: null, card_rows: null }, { partial: true }), { card_columns: null, card_rows: null });
+  for (const input of [{ card_columns: 2 }, { card_columns: 13 }, { card_columns: 6.5 }, { card_rows: 3 }, { card_rows: 11 }, { card_rows: "5px" }]) {
+    assert.throws(() => normalizeProject(input, { partial: true }), error => error.statusCode === 400 && /卡片/.test(error.message));
+  }
 });
 
 test("layout writes only the singleton's layout, validates choices and confirms persistence", async () => {
@@ -43,17 +49,23 @@ test("layout writes only the singleton's layout, validates choices and confirms 
   await assert.rejects(unconfirmed.saveLayout({ layout: "dual" }), error => error.statusCode === 502);
 });
 
-test("listing an unmigrated CMS drops only the new group field and keeps publication filters", async () => {
-  const calls = [];
-  const store = createExternalProjects({ request: async route => {
-    const url = new URL(route, "https://cms.invalid"); calls.push(url);
-    if (calls.length === 1) throw Object.assign(new Error("field missing"), { directusHttpStatus: 403 });
-    return { data: [] };
-  } });
-  await store.list({ page: 2 });
-  assert.equal(calls[1].searchParams.get("fields").includes("group_name"), false);
-  assert.equal(calls[1].searchParams.get("filter[published][_eq]"), "true");
-  assert.equal(calls[1].searchParams.get("offset"), "24");
+test("listing an unmigrated CMS drops only the newer fields, newest first, and keeps publication filters", async () => {
+  for (const missing of [1, 2]) {
+    const calls = [];
+    const store = createExternalProjects({ request: async route => {
+      const url = new URL(route, "https://cms.invalid"); calls.push(url);
+      if (calls.length <= missing) throw Object.assign(new Error("field missing"), { directusHttpStatus: 403 });
+      return { data: [] };
+    } });
+    await store.list({ page: 2 });
+    const fields = calls[missing].searchParams.get("fields");
+    assert.equal(fields.includes("card_columns") || fields.includes("card_rows"), false);
+    assert.equal(fields.includes("group_name"), missing === 1, "The group field goes only when the card fields were not enough.");
+    assert.equal(calls[missing].searchParams.get("filter[published][_eq]"), "true");
+    assert.equal(calls[missing].searchParams.get("offset"), "24");
+  }
+  const store = createExternalProjects({ request: async () => { throw Object.assign(new Error("field missing"), { directusHttpStatus: 403 }); } });
+  await assert.rejects(store.list(), /field missing/);
 });
 
 test("public listing filters publication and uses bounded pages; management is separate", async () => {
@@ -95,6 +107,30 @@ test("uncertain writes retain the uploaded cover for reconciliation", async () =
     uploadCover: async () => "new-cover", removeUploadedCover: async id => removed.push(id) });
   await assert.rejects(store.save(null, { title: "黑洞", url: "https://example.com" }, { cover: {} }), /uncertain/);
   assert.deepEqual(removed, []);
+});
+
+test("deleting removes only the confirmed row and reports an absent one as 404", async () => {
+  const rows = new Map([[3, { id: 3, cover_image: "cover-3" }]]);
+  const calls = [];
+  const store = createExternalProjects({ request: async (route, options) => {
+    const url = new URL(route, "https://cms.invalid"); calls.push({ url, method: options?.method || "GET" });
+    if (options?.method === "DELETE") { rows.delete(Number(url.pathname.split("/").pop())); return null; }
+    const id = Number(url.searchParams.get("filter[id][_eq]"));
+    return { data: rows.has(id) ? [{ id }] : [] };
+  } });
+  assert.deepEqual(await store.remove(3), { deleted: 3 });
+  assert.equal(calls[0].method, "GET");
+  assert.equal(calls[0].url.pathname, "/items/external_projects");
+  assert.equal(calls[0].url.searchParams.get("limit"), "1");
+  assert.deepEqual(calls.slice(1).map(call => [call.method, call.url.pathname]), [["DELETE", "/items/external_projects/3"]]);
+  await assert.rejects(store.remove(3), error => error.statusCode === 404);
+  assert.equal(calls.filter(call => call.method === "DELETE").length, 1, "An absent row is never deleted blindly.");
+  for (const id of [0, -1, 1.5, Number.NaN]) await assert.rejects(store.remove(id), error => error.statusCode === 400);
+  const unpermitted = createExternalProjects({ request: async (route, options) => {
+    if (options?.method === "DELETE") throw Object.assign(new Error("forbidden"), { directusHttpStatus: 403, statusCode: 403 });
+    return { data: [{ id: 4 }] };
+  } });
+  await assert.rejects(unpermitted.remove(4), error => error.statusCode === 502 && /删除权限/.test(error.message));
 });
 
 test("website cover access follows publication and author scope, including revocation", async () => {

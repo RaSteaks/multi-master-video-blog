@@ -7647,7 +7647,8 @@ async function handleAnalyticsEvent(req, res) {
     const event = normalizeAnalyticsEvent(await readJsonBody(req), req);
     const item = await getAnalyticsItemRecord(await directusLogin(), event);
     const recorded = await analyticsRecorder.record(event, item);
-    sendJson(res, 202, { status: "ok", event: recorded.id, duplicate: recorded.duplicate });
+    sendJson(res, 202, { status: "ok", event: recorded.id, duplicate: recorded.duplicate,
+      ...(event.itemType === "post" && event.eventType === "view" ? { views: recorded.views } : {}) });
   } catch (error) {
     sendJson(res, error.statusCode || 500, { status: "error", error: error.message });
   }
@@ -8403,6 +8404,10 @@ async function handleRequest(req, res) {
     const match = url.pathname.match(/^\/external-projects(?:\/([1-9]\d*))?$/);
     if (!match) throw httpError(404, "网站接口不存在。");
     const id = match[1] ? Number(match[1]) : null;
+    if (id !== null && req.method === "DELETE") {
+      sendJson(res, 200, await externalProjects.remove(id));
+      return;
+    }
     if ((id === null && req.method !== "POST") || (id !== null && req.method !== "PATCH")) throw httpError(405, "不支持此请求方法。");
     let parsed;
     try {

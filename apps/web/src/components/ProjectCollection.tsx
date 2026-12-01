@@ -1,21 +1,33 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useState, type CSSProperties, type ReactNode, type RefObject } from "react";
 import { flushSync } from "react-dom";
 import type { ProjectLayout } from "../../../../shared/project-layouts.cjs";
 import { groupWebsiteProjects, WEBSITE_PREVIEW_MOBILE_QUERY, type WebsiteProject } from "@/lib/external-projects";
 import { useWebsitePreviews } from "@/lib/use-website-previews";
+import { cardSize, type CardSize } from "@/lib/project-card-size";
 import { MediaCard } from "./MediaCard";
+import { ProjectCardResizer } from "./ProjectCardResizer";
 import { ProjectPreview } from "./ProjectPreview";
 import { SortableGrid } from "./SortableGrid";
 import projectStyles from "./Projects.module.css";
 import styles from "./ProjectLayouts.module.css";
 
-export function ProjectCollection({ projects, layout, blocked, linkedProject, pending, collectionRef, refreshes, onView, renderManagement }: {
+/** The author's handle on 自由网格 card sizes; absent for visitors and outside management. */
+export type CardSizing = {
+  drafts: ReadonlyMap<number, CardSize>;
+  change: (project: WebsiteProject, size: CardSize | null) => void;
+  commit: (project: WebsiteProject, size: CardSize, delay?: number) => void;
+};
+
+export function ProjectCollection({ projects, layout, blocked, linkedProject, pending, collectionRef, refreshes, onView, renderManagement, sizing }: {
   projects: WebsiteProject[]; layout: ProjectLayout; blocked: boolean; linkedProject?: number; pending: boolean;
   collectionRef: RefObject<HTMLDivElement | null>; refreshes: boolean;
   onView: (project: WebsiteProject) => void; renderManagement: (project: WebsiteProject) => ReactNode;
+  sizing?: CardSizing;
 }) {
+  // 自由网格 (the grid layout) places every card on whole cells of a 12-column grid.
+  const sized = layout === "grid";
   const [selectedId, setSelectedId] = useState(linkedProject);
   const selected = projects.find(project => project.id === selectedId) ?? projects[0];
   const [live, observeBudget] = useWebsitePreviews<number>();
@@ -82,8 +94,11 @@ export function ProjectCollection({ projects, layout, blocked, linkedProject, pe
   }
 
   function items(rows: WebsiteProject[]) {
-    return rows.map(project => ({ id: project.id, title: project.title,
-      props: { id: `project-${project.id}`, "data-preview-id": layout !== "catalogue" && project.preview_enabled ? project.id : undefined },
+    return rows.map(project => {
+      const size = sizing?.drafts.get(project.id) ?? cardSize(project);
+      return { id: project.id, title: project.title,
+      props: { id: `project-${project.id}`, "data-preview-id": layout !== "catalogue" && project.preview_enabled ? project.id : undefined,
+        style: sized ? { "--card-columns": size.columns, "--card-rows": size.rows } as CSSProperties : undefined },
       content: <>
         {layout === "catalogue" ? <button type="button" className={styles.directoryEntry} aria-label={`预览${project.title}`}
           aria-pressed={selected?.id === project.id} aria-controls="project-exhibit" onClick={() => {
@@ -98,13 +113,16 @@ export function ProjectCollection({ projects, layout, blocked, linkedProject, pe
           <strong>{project.title}</strong>{project.group_name ? <span>{project.group_name}</span> : null}
         </button> : entry(project)}
         {renderManagement(project)}
+        {sized && sizing ? <ProjectCardResizer title={project.title} size={size}
+          onChange={next => sizing.change(project, next)} onCommit={(next, delay) => sizing.commit(project, next, delay)} /> : null}
       </>,
-    }));
+    };
+    });
   }
 
   function grid(rows: WebsiteProject[], label = "网站作品") {
-    return <SortableGrid section="projects" label={label} className={`content-grid content-grid--wide ${styles.grid} ${layout === "grid" ? "" : styles[layout]}`}
-      refreshes={refreshes} items={items(rows)} />;
+    return <SortableGrid section="projects" label={label} className={`content-grid content-grid--wide ${styles.grid} ${sized ? styles.sized : styles[layout]}`}
+      listProps={sized && sizing ? { "data-editing": "" } : undefined} refreshes={refreshes} items={items(rows)} />;
   }
 
   return <div ref={collectionRef} className={styles.collection} data-project-layout={layout} data-media-pending={pending ? "" : undefined}>

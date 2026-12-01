@@ -214,6 +214,19 @@ test("analytics deduplicates concurrently and after restart, preserving exact in
   assert.equal(cms.calls.some(route => route.includes("countDistinct")), false);
 });
 
+test("article views return the current per-post total, including on duplicate delivery", async () => {
+  const cms = cmsFixture();
+  const recorder = createAnalyticsRecorder({ request: cms.request, now: () => 1 });
+  const visit = (id, visitorHash) => recorder.record(
+    { ...event, itemType: "post", itemId: id, visitorHash }, { ...item, id });
+  assert.equal((await visit(1, "first")).views, 1);
+  assert.equal((await visit(1, "second")).views, 2);
+  const repeat = await visit(1, "first");
+  assert.equal(repeat.duplicate, true);
+  assert.equal(repeat.views, 2);
+  assert.equal((await visit(2, "first")).views, 1);
+});
+
 test("analytics recovers an inserted event after counter failure without counting it twice", async () => {
   const cms = cmsFixture(); const recorder = createAnalyticsRecorder({ request: cms.request, now: () => 1 });
   cms.failNextCounter(); await assert.rejects(recorder.record(event, item), /unavailable/);

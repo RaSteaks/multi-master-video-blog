@@ -26,7 +26,7 @@ list, inspect `GET /api/external-projects`. A Directus 403 saying
 collection or service permissions are missing, not that there are zero projects.
 Run the narrow setup above on the intended deployment if the collection is
 missing. If it already exists, verify the API and Web service accounts can read
-the listed fields; the authoring API account also needs create/update access.
+the listed fields; the authoring API account also needs create/update/delete access.
 Keep anonymous Directus access disabled. Linux Manager's Pull applies required
 schema upgrades automatically when CMS, API and Web all run from its checkout.
 Windows Update API + Web and separate release/Docker deployments retain explicit migration steps.
@@ -59,7 +59,8 @@ installation before using the new author controls; deployment is a separate step
 
 ## Author-owned layout templates
 
-**管理网站 → 展示布局** offers the original **双列展示** plus six templates:
+In management, **页面工具 → 展示布局** (the floating button at the bottom right, or N)
+opens a compact panel above that button and offers **自由网格** plus six templates:
 
 - **目录与展台** (`catalogue`): select a project from the directory, then use its
   large card to view/open it. At widths up to 700px, selection scrolls directly to
@@ -76,7 +77,18 @@ installation before using the new author controls; deployment is a separate step
 - **双主推** (`dual`): the first two projects get large cards; remaining cards
   use compact horizontal entries. Existing author ordering determines the leads.
 
-Selecting a template previews it locally. **保存布局** persists it for all visitors;
+**自由网格** (`grid`) is the default. Above 960px it is a 12-column grid of square
+cells, and each card spans whole cells: `card_columns` (3–12) and `card_rows` (4–10),
+both nullable integers on `external_projects`; empty means 6 × 5, the old half-width
+card. In management, drag a card's right edge, bottom edge or corner; it snaps to the
+nearest grid line as you drag and saves on release (`PATCH /api/external-projects/<id>`
+with only the two fields). Escape cancels. The corner also takes arrow keys, one cell
+per press, with one save per run of presses. A failed save restores the saved size.
+Narrower screens ignore sizes. Readers fall back to the older field sets while a CMS
+lacks the fields; run `npm run setup:cms-schema` (or `--project-layouts-only`) to add them.
+
+Selecting a template previews it locally while the gallery stays in view. **保存布局**
+persists it for all visitors;
 **取消预览** or returning to public display restores the saved choice. Save failure
 keeps the selection and leaves the public layout unchanged. A save does not discard
 already-loaded pages. Visitors have no layout controls and cannot override the
@@ -101,7 +113,8 @@ The header author menu (`AuthorMenu`) owns **添加网站** and opens
 `/project?dialog=create`. The non-authorizing `author_device` hint reveals its
 entry; expired sessions sign in and then continue the selected action. No second login system or per-project token is introduced.
 The page's author-only **管理网站** control shows published records and drafts.
-Its per-card menu edits or changes publication. Sorting is edited in the form.
+Its per-card menu edits, changes publication or, below a divider, deletes the Lab card
+(**删除实验室卡片**); the website itself stays online. Sorting is edited in the form.
 
 - `GET /api/external-projects?page=1`: published rows, 24 per page with `hasMore`.
 - `/project?project=<id>`: the contact strip's public destination.
@@ -116,6 +129,14 @@ Its per-card menu edits or changes publication. Sorting is edited in the form.
   protected by the existing upload authority (session + CSRF or explicit token).
 - `POST /api/external-projects`: create; JSON or multipart.
 - `PATCH /api/external-projects/:id`: update; JSON or multipart.
+- `DELETE /api/external-projects/:id`: delete the row, returning `{ deleted }`. The
+  row is looked up through a collection filter first, because Directus answers a
+  single-item read of an absent id with 403; an absent row is a 404 and nothing is
+  sent to Directus. The website itself is untouched, and the cover file stays in the
+  file library like a replaced cover; with no row naming it, it is no longer public.
+  If the CMS refuses the delete (an API account without delete access), the API
+  answers 502 naming the missing permission rather than passing on Directus's 403,
+  which the web client would read as an expired author session.
 
 Writes use the existing author-session headers. Multipart accepts metadata and
 one `cover` image; `removeCover=true` removes the association, not the stored
@@ -124,6 +145,17 @@ Clients cannot assign arbitrary CMS file IDs. Published cover access is checked
 on every asset request; unpublishing revokes public access. Authenticated draft
 covers use the existing blob-preview component. An uncertain CMS mutation never
 deletes a potentially referenced upload. Existing/replaced originals are retained.
+
+**删除实验室卡片** asks first in a `ConfirmDialog` titled 从实验室删除“<title>”卡片？: it says
+deletion cannot be undone, that the website at its host is unaffected and, for a
+published site, that visitors lose it at once, that old share links show the
+unavailable notice, and that **取消发布** is the reversible alternative. Focus starts
+on **取消**. While the request runs both buttons are inert and Esc does nothing. On
+success the card leaves the list (also when management is left and the first
+server-rendered page returns), **卡片已从实验室删除。** is announced and focus moves to the
+next card. On failure the card stays, the dialog shows **无法删除这张卡片，请重试。** with
+the reason, and focus returns to **删除实验室卡片** for a retry. A 404 counts as already
+deleted.
 
 Create offers **保存草稿** and **发布到实验室**; edits preserve current publication
 unless the author explicitly changes it. Failure preserves form values; dismissing

@@ -46,6 +46,10 @@
 
   /* Feedback */
   --danger: #D45252;
+  /* Destructive actions: red text that keeps 4.5:1 on menus and dialogs, and a
+     confirm fill that keeps white text at 4.5:1. */
+  --danger-text: #E87878;
+  --danger-fill: #B23A3A;
   --warning: #D4922A;
   --success: #3DA87A;
 
@@ -1102,6 +1106,8 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
 .action-menu-copy { display: grid; gap: 3px; }
 .action-menu-copy small { color: var(--text-secondary); font-size: 0.7rem; font-weight: 400; white-space: normal; }
 .action-menu-item kbd { margin-left: auto; color: var(--text-secondary); font: 0.7rem var(--font-mono); }
+/* A setting the item changes, named at the end of its row (页面工具 → 展示布局). */
+.action-menu-value { margin-left: auto; padding-left: 16px; color: var(--text-secondary); font-size: 0.75rem; font-weight: 400; }
 .create-menu .action-menu-item { padding-block: 9px; }
 
 @media (hover: hover) and (pointer: fine) {
@@ -1118,6 +1124,22 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
   outline: 2px solid var(--accent-readable);
   outline-offset: -2px;
   background: var(--surface-overlay);
+}
+
+/* A destructive item sits alone in the last group, below a divider. */
+.action-menu-item[data-tone="danger"],
+.action-menu-item[data-tone="danger"] svg {
+  color: var(--danger-text);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .action-menu-item[data-tone="danger"]:hover {
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+  }
+
+  .action-menu-item[data-tone="danger"]:hover svg {
+    color: var(--danger-text);
+  }
 }
 
 @media (pointer: coarse) {
@@ -3531,6 +3553,25 @@ body:has(main[data-route-status]) .create-menu {
   margin: 0;
 }
 
+.article-meta .meta-line > :is(span, time) {
+  white-space: nowrap;
+}
+
+/* A long Chinese date: only its figures are a readout. 年月日 and the spaces
+   between them keep the line's face, as narrow as the spaces around each "·",
+   so the gaps inside a date never read wider than the gaps between items. */
+.article-meta .meta-line time {
+  font-family: inherit;
+  font-weight: inherit;
+  letter-spacing: inherit;
+}
+
+.article-meta .meta-line time > span {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  letter-spacing: 0;
+}
+
 .article-tags {
   display: flex;
   flex-wrap: wrap;
@@ -3547,6 +3588,13 @@ body:has(main[data-route-status]) .create-menu {
   color: var(--text-secondary);
   font-size: 0.8rem;
   line-height: 1.5;
+}
+
+/* The category leads the row as a filled chip in the text colour; tags stay outlined. */
+.article-tags .article-category {
+  border-color: var(--surface-overlay);
+  background: var(--surface-overlay);
+  color: var(--text);
 }
 
 /* ---- Article ending: the articles either side, then the whole list ---- */
@@ -7445,6 +7493,41 @@ body:has(main[data-route-status]) .create-menu {
   opacity: 0.42;
 }
 
+.album-action-button--danger {
+  border-color: transparent;
+  background: var(--danger-fill);
+  color: rgb(var(--white-rgb));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .album-action-button--danger:hover:not(:disabled) {
+    border-color: transparent;
+    background: color-mix(in srgb, var(--danger-fill) 88%, white);
+  }
+}
+
+/* Busy, not gone: the button keeps focus and its label, just inert. */
+.album-action-button[aria-disabled="true"] {
+  cursor: progress;
+  opacity: 0.6;
+  translate: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .album-action-button[aria-disabled="true"]:hover {
+    translate: none;
+  }
+
+  .album-action-button:not(.album-action-button--danger)[aria-disabled="true"]:hover {
+    border-color: rgb(var(--white-rgb) / 0.12);
+    background: rgb(var(--white-rgb) / 0.06);
+  }
+
+  .album-action-button--danger[aria-disabled="true"]:hover {
+    background: var(--danger-fill);
+  }
+}
+
 /* ---- Contact sheet card contents ---- */
 .album-card-frame {
   position: relative;
@@ -7644,6 +7727,70 @@ body:has(main[data-route-status]) .create-menu {
 .album-dialog-header h2 {
   margin: 0;
   font-size: clamp(1.45rem, 3vw, 2rem);
+}
+
+/* ---- Confirmation dialog (SiteDialog.tsx ConfirmDialog) ---- */
+.confirm-dialog {
+  width: min(460px, calc(100vw - 28px));
+}
+
+.confirm-dialog h2 {
+  margin: 0;
+  font-size: 1.25rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.confirm-dialog-body {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+  color: var(--text-secondary);
+  font-size: 0.9rem;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.confirm-dialog-body p,
+.confirm-dialog-error p {
+  margin: 0;
+}
+
+/* Kept in the tree while empty so the alert is announced when it fills. */
+.confirm-dialog-error {
+  display: grid;
+  gap: 4px;
+  color: var(--danger-text);
+  font-size: 0.86rem;
+  line-height: 1.6;
+}
+
+.confirm-dialog-error:not(:empty) {
+  margin-top: 14px;
+}
+
+/* The focus ring reaches 5px past a button (2px outline + 3px offset), so the row sits
+   32px below the text and the buttons 16px apart: a ring keeps clear space on every side. */
+.confirm-dialog-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 16px;
+  margin-top: 32px;
+}
+
+@media (pointer: coarse) {
+  .confirm-dialog-actions > button {
+    min-height: 44px;
+  }
+}
+
+/* Equal halves on a phone; the confirm button takes its own row when its label does not fit. */
+@media (max-width: 480px) {
+  .confirm-dialog-actions > button {
+    flex: 1 1 0;
+    min-width: max-content;
+  }
 }
 
 /* Native project dialogs reuse the site's modal geometry and semantic controls. */
@@ -8235,11 +8382,14 @@ body:has(main[data-route-status]) .create-menu {
 
 .album-photo-grid {
   --album-grid-gap: 16px;
-  --album-row-target: 260px;
-  --album-row-max: 360px;
+  /* Equal-area rows: every photo aims for the area of a square this tall, so a
+     portrait row is taller than a landscape row (lib/album-layout.ts). */
+  --album-row-target: 300px;
+  --album-row-max: 440px;
   /* Proportional bases and growth give each row equal image heights with CSS alone.
      Once the list is measured, justifyRows() replaces them with exact widths
-     (--album-photo-width / -grow / -end) whose row breaks keep heights even. */
+     (--album-photo-width / -grow / -end) and row breaks that give each photo about
+     the same area. */
   display: flex;
   flex-wrap: wrap;
   gap: 20px var(--album-grid-gap);
@@ -8883,7 +9033,8 @@ body:has(main[data-route-status]) .create-menu {
 
   .album-photo-grid {
     --album-grid-gap: 12px;
-    --album-row-target: 210px;
+    --album-row-target: 250px;
+    --album-row-max: 360px;
   }
 
   .album-photo-grid--managed {
@@ -9024,18 +9175,18 @@ body:has(main[data-route-status]) .create-menu {
     width: 100%;
   }
 
+  /* Phones keep the rows: a landscape takes the full width, portraits pair up and a
+     panorama has its row to itself, instead of one tall photo per screen. */
   .album-photo-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    --album-grid-gap: 10px;
+    --album-row-target: 230px;
+    --album-row-max: 560px;
+    row-gap: 16px;
   }
 
-  .album-photo-grid > li {
-    max-width: none;
-    margin-inline-end: 0;
-  }
-
-  .album-photo-grid::after {
-    display: none;
+  .album-photo-grid--managed {
+    --album-row-target: 160px;
+    --album-row-max: 220px;
   }
 
   .album-manual-hdr > header {

@@ -4,11 +4,17 @@ import { usePathname } from "next/navigation";
 import { useEffect, useState } from "react";
 import { ActionMenu, type ActionMenuItem } from "@/components/ActionMenu";
 import { useCreateMenuBehavior } from "@/lib/create-menu-behavior";
+import { PAGE_TOOLS_OPEN_EVENT, usePageTools } from "@/lib/page-tools-registry";
 
-/** Public tools have no knowledge of author identity, credentials or uploads. */
+/**
+ * Public tools have no knowledge of author identity, credentials or uploads. A page may
+ * add its own entries (page-tools-registry), listed first; while it has one the menu
+ * is available at any scroll position.
+ */
 export function PageTools() {
   const pathname = usePathname() || "/";
   const [open, setOpen] = useState(false);
+  const pageTools = usePageTools();
   const [pastScreen, setPastScreen] = useState(false);
   const [notice, setNotice] = useState("");
   const behavior = useCreateMenuBehavior(open);
@@ -16,7 +22,7 @@ export function PageTools() {
   const video = /^\/videos\/[^/]+$/.test(pathname);
   const album = /^\/albums\/[^/]+$/.test(pathname);
   const list = ["/posts", "/videos", "/albums", "/project", "/about"].includes(pathname);
-  const available = article || video || album || (list && pastScreen);
+  const available = article || video || album || (list && (pastScreen || pageTools.length > 0));
   useEffect(() => {
     const update = () => setPastScreen(scrollY > innerHeight);
     update(); setNotice("");
@@ -37,6 +43,8 @@ export function PageTools() {
     return () => document.removeEventListener("keydown", keydown);
   }, [available, behavior.hidden]);
   useEffect(() => { if (!available) setOpen(false); }, [available]);
+  // A page's own panel (the laboratory's 展示布局) steps aside for the menu.
+  useEffect(() => { if (open) window.dispatchEvent(new Event(PAGE_TOOLS_OPEN_EVENT)); }, [open]);
   if (!available) return null;
 
   function copy(timed = false) {
@@ -47,7 +55,7 @@ export function PageTools() {
     void navigator.clipboard.writeText(url.href).then(() => setNotice("已复制"))
       .catch(() => setNotice("复制失败，请从地址栏复制链接。"));
   }
-  const items: ActionMenuItem[] = [];
+  const items: ActionMenuItem[] = pageTools.map(tool => ({ label: tool.label, icon: tool.icon, value: tool.value, onSelect: tool.onSelect }));
   if (pastScreen && !video) items.push({ label: "回到顶部", icon: <ToolIcon path="m6 10 6-6 6 6M12 4v16" />,
     onSelect: () => window.scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" }) });
   if (article) items.push({ label: "本页目录", icon: <ToolIcon path="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" />,

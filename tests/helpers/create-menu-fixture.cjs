@@ -13,7 +13,7 @@ const root = path.resolve(__dirname, "../..");
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /** Real Next rewrites/API with a disposable CMS, ports and media tree. */
-async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 18062, webPort = 13002, production = false, oss = false, beforeCmsRead } = {}) {
+async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 18062, webPort = 13002, production = false, turbopack = false, showDrafts = false, oss = false, beforeCmsRead } = {}) {
   const output = path.join(root, "test-results", name);
   const cmsUrl = `http://127.0.0.1:${cmsPort}`;
   const apiUrl = `http://127.0.0.1:${apiPort}`;
@@ -29,6 +29,7 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
   const unmigratedCollections = new Set();
   const failedReads = new Map();
   const collections = {
+    analytics_items: [], analytics_events: [],
     site_settings: [{ id: 1, project_layout: null }],
     albums: [{ id: 1, title: "验收相簿", slug: "fixture-album", description: "隔离测试数据", published: true, photos: [] }],
     album_photos: [], album_photo_renditions: [], video_projects: [], video_masters: [], external_projects: [], files: [], film_scan_jobs: [], film_scan_sources: [], film_scan_frames: [],
@@ -104,6 +105,11 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
           });
         }
         if (url.searchParams.has("filter")) selected = selected.filter(row => matches(row, JSON.parse(url.searchParams.get("filter"))));
+        // The analytics recorder only folds events beyond its persisted cursor.
+        if (url.searchParams.has("filter[id][_gt]")) {
+          const cursor = Number(url.searchParams.get("filter[id][_gt]"));
+          selected = selected.filter(row => row.id > cursor);
+        }
         for (const [key, value] of url.searchParams) {
           const match = key.match(/^filter\[(\w+)\]\[_(eq|in|neq)\]$/);
           if (match) selected = selected.filter(row => match[2] === "in" ? value.split(",").includes(String(row[match[1]]))
@@ -224,6 +230,7 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
     await listen(cms, cmsPort);
     await restartApi();
     const webEnv = {
+      DIRECTUS_SHOW_DRAFTS: String(showDrafts),
       NEXT_DIST_DIR: `../../test-results/${name}/next`, API_INTERNAL_URL: apiUrl,
       NEXT_TSCONFIG_PATH: `../../test-results/${name}/tsconfig.json`,
       DIRECTUS_URL: cmsUrl, NEXT_PUBLIC_DIRECTUS_URL: cmsUrl,
@@ -234,7 +241,7 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
       const code = await new Promise(resolve => build.once("exit", resolve));
       if (code !== 0) throw new Error(`Production fixture build failed (${code}); see ${path.join(output, "build.log")}`);
     }
-    start("web", ["node_modules/next/dist/bin/next", ...(production ? ["start"] : ["dev", "--webpack"]), "-H", "127.0.0.1", "-p", String(webPort), "apps/web"], webEnv);
+    start("web", ["node_modules/next/dist/bin/next", ...(production ? ["start"] : ["dev", turbopack ? "--turbopack" : "--webpack"]), "-H", "127.0.0.1", "-p", String(webPort), "apps/web"], webEnv);
     await ready(`${webUrl}/albums`);
     // Compile navigation targets before opening a browser so dev HMR does not
     // interrupt the workflow while an unrelated optional viewer bundle builds.

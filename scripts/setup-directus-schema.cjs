@@ -726,6 +726,9 @@ const fields = {
     fileField("cover_image"),
     booleanField("published", false),
     integerField("sort_order", { defaultValue: 0 }),
+    // Grid cells the card spans on wide screens (shared/project-card-size.cjs); empty means the initial size.
+    integerField("card_columns"),
+    integerField("card_rows"),
     dateTimeField("created_at"), dateTimeField("updated_at")
   ],
   site_settings: [
@@ -1639,10 +1642,12 @@ async function main() {
   const token = await login();
 
   if (args.includes("--project-layouts-only")) {
-    await ensureField(token, "external_projects", fields.external_projects.find(field => field.field === "group_name"));
+    for (const name of ["group_name", "card_columns", "card_rows"]) {
+      await ensureField(token, "external_projects", fields.external_projects.find(field => field.field === name));
+    }
     await ensureField(token, "site_settings", fields.site_settings.find(field => field.field === "project_layout"));
     await repairSiteColorValidation(token);
-    console.log("Project layout and grouping fields are ready.");
+    console.log("Project layout, grouping and card size fields are ready.");
     return;
   }
 

@@ -5,7 +5,10 @@ import { readProjectLayout } from "../../../../shared/project-layouts.cjs";
 const row = { id: 1, title: "黑洞", url: "https://example.com/", preview_enabled: 1, published: 0, open_mode: "iframe" };
 describe("website response boundary", () => {
   it("normalizes nullable CMS fields and SQLite boolean values", () => {
-    expect(readWebsiteProject(row)).toEqual({ ...row, description: "", group_name: "", cover_image: null, preview_url: null, sort_order: 0, preview_enabled: true, published: false });
+    expect(readWebsiteProject(row)).toEqual({ ...row, description: "", group_name: "", cover_image: null, preview_url: null, sort_order: 0, preview_enabled: true, published: false, card_columns: null, card_rows: null });
+    // Sizes inside the grid ranges pass; one edited out of range in the CMS falls back to the initial size.
+    expect(readWebsiteProject({ ...row, card_columns: 8, card_rows: 7 })).toMatchObject({ card_columns: 8, card_rows: 7 });
+    expect(readWebsiteProject({ ...row, card_columns: 40, card_rows: "5" })).toMatchObject({ card_columns: null, card_rows: null });
     expect(readProjectList({ projects: [row], hasMore: true }).hasMore).toBe(true);
   });
   it("rejects unsafe URLs and malformed CMS records", () => {

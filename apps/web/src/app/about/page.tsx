@@ -2,8 +2,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import Image from "next/image";
 import { MarkdownContent } from "@/components/MarkdownContent";
-import { AnalyticsTracker } from "@/components/AnalyticsTracker";
-import { assetIdsFromMarkdown, assetUrl, getAssetDimensions, getPost } from "@/lib/directus";
+import { ArticleViews } from "@/components/AnalyticsTracker";
+import { assetIdsFromMarkdown, assetUrl, getAssetDimensions, getPost, shouldTrackPost } from "@/lib/directus";
 import { markdownImageComponent } from "@/components/MarkdownImage";
 import { siteConfig } from "@/lib/site-config";
 
@@ -54,7 +54,7 @@ export default async function AboutPage() {
 
     return (
       <>
-        <AnalyticsTracker itemType="post" itemId={cmsPost.id} />
+        <ArticleViews key={cmsPost.id} id={cmsPost.id} track={shouldTrackPost(cmsPost)} />
         {bgImageUrl ? (
           <div
             className="site-bg"
