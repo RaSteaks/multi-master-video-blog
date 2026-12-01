@@ -456,9 +456,9 @@ For production, replace the Directus admin credentials in API and frontend `.env
   For CMS files used only in local `content/about.md` or `SITE_HOME_AVATAR_URL`,
   explicitly list their IDs in the API's comma-separated `PUBLIC_ASSET_IDS`;
   these are intentional public exceptions and must be removed there to revoke
-  access. New article cover and inline uploads have a service-written
-  `description=article-image:<UUID>` provenance marker; a Markdown link alone
-  cannot grant access to an unrelated file. Older inline images lack this proof:
+  access. New cover and inline uploads receive their `article_upload` grant
+  in the transaction that saves the post. Existing service-written
+  `description=article-image:<UUID>` markers remain valid. For older inline images lacking this proof,
   an administrator must verify their article ownership and set that marker in
   Directus before they can be reused privately. Do not automatically adopt IDs
   from untrusted Markdown or add private draft images to `PUBLIC_ASSET_IDS`.

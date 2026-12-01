@@ -1,5 +1,5 @@
 import type { Metadata } from "next";
-import Link from "next/link";
+import { IntentLink } from "@/components/IntentLink";
 import { BackgroundControl } from "@/components/BackgroundControl";
 import { LiquidBackground } from "@/components/LiquidBackground";
 import { PageTools } from "@/components/PageTools";
@@ -38,6 +38,7 @@ export default async function RootLayout({
   children: React.ReactNode;
 }>) {
   const settings = await getSiteSettings();
+  const eagerPrefetch = process.env.RESOURCE_PROFILE !== "low-2gb";
   const bgImages = siteBackgroundImages(settings);
   const bgUrl = bgImages[0]?.url ?? null;
   const blur = settings?.background_blur ?? 8;
@@ -79,11 +80,11 @@ export default async function RootLayout({
         </a>
 
         <header className="site-header" role="banner">
-          <Link className="brand" href="/" prefetch aria-label={`${siteConfig.title} - 首页`}>
+          <IntentLink className="brand" href="/" eager={eagerPrefetch} aria-label={`${siteConfig.title} - 首页`}>
             {siteConfig.title}
-          </Link>
+          </IntentLink>
           <div className="site-header-actions">
-            <NavBar />
+            <NavBar eagerPrefetch={eagerPrefetch} />
             <AuthorControl />
             <BackgroundControl
               images={bgImages}

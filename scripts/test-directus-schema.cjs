@@ -6,6 +6,7 @@ const {
 const { assertManagedAssetPresets } = require("./directus-asset-presets.cjs");
 
 const expectedTables = {
+  directus_files: ["id", "image_fingerprint", "article_upload", "article_origin"],
   site_settings: [
     "id",
     "background_image",
@@ -108,6 +109,7 @@ const expectedTables = {
     "updated_at"
   ],
   album_photos: [
+    "upload_key",
     "id",
     "album_id",
     "sdr_image",
@@ -184,6 +186,7 @@ const expectedTables = {
 };
 
 const expectedRelations = [
+  ["directus_files", "article_origin", "posts"],
   ["site_settings", "background_image", "directus_files"],
   ["site_settings_files", "directus_files_id", "directus_files"],
   ["site_settings_files", "site_settings_id", "site_settings"],

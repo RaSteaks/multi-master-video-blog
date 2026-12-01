@@ -1,6 +1,6 @@
 "use client";
 
-import Link from "next/link";
+import { IntentLink } from "./IntentLink";
 import { usePathname } from "next/navigation";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
@@ -69,7 +69,7 @@ function isActive(activeHrefs: string[], pathname: string) {
   return activeHrefs.some((activeHref) => pathname.startsWith(activeHref));
 }
 
-export function NavBar() {
+export function NavBar({ eagerPrefetch }: { eagerPrefetch: boolean }) {
   const pathname = usePathname();
   const navRef = useRef<HTMLElement>(null);
   const pillRef = useRef<HTMLSpanElement>(null);
@@ -171,18 +171,16 @@ export function NavBar() {
     <nav aria-label="主要导航" ref={navRef}>
       <span ref={pillRef} className="nav-pill" aria-hidden="true" />
       {NAV_LINKS.map(({ href, activeHrefs, label, icon }) => (
-        <Link
+        <IntentLink
           key={href}
           href={href}
-          // Fetch dynamic content too, not just a loading boundary: the route
-          // wipe needs the destination ready before taking its new snapshot.
-          prefetch
+          eager={eagerPrefetch}
           data-active={href === targetHref ? "true" : undefined}
           aria-current={isActive(activeHrefs, pathname) ? "page" : undefined}
         >
           {icon}
           {label}
-        </Link>
+        </IntentLink>
       ))}
     </nav>
   );

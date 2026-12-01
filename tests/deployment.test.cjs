@@ -8,7 +8,7 @@ const { promisify } = require("node:util");
 const exec = promisify(execFile);
 
 // Fault injection exercises the actual deployment script without Docker or host services.
-for (const mode of ["success", "build-failure", "restart-failure", "stop-failure", "legacy-helper"]) {
+for (const mode of ["success", "build-failure", "restart-failure", "homepage-failure", "stop-failure", "legacy-helper"]) {
   test(`Docker maintenance update: ${mode}`, async t => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "blog-deploy-"));
     t.after(() => fs.rm(dir, { recursive: true, force: true }));
@@ -27,6 +27,7 @@ if (mode === 'legacy-helper' && args.includes('drain')) process.exit(2);
 if (mode === 'build-failure' && args.includes('build') && args.at(-1) === 'api') process.exit(1);
 if (mode === 'stop-failure' && args.includes('stop')) process.exit(1);
 if (mode === 'restart-failure' && args.includes('up') && !previous.some(a=>a.includes('up'))) process.exit(1);
+if (mode === 'homepage-failure' && args.includes('exec') && args.includes('web')) process.exit(1);
 process.exit(0);
 `, { mode: 0o755 });
     // Node eagerly scans --env-file in argv; terminate its option parsing before the stub.

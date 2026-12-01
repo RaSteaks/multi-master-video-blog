@@ -110,7 +110,7 @@ async function reconcileAlbumBatchResources({
   fileIds = [],
   reconciliationTags = [],
   findFileByTag,
-  findPhotosBySdrFiles
+  findPhotosByUploadKeys
 }) {
   const reconciledPhotoIds = new Set(photoIds.map(String));
   const reconciledFileIds = new Set(fileIds.filter(Boolean).map(String));
@@ -135,7 +135,7 @@ async function reconcileAlbumBatchResources({
   }
 
   try {
-    const photos = await findPhotosBySdrFiles([...reconciledFileIds]);
+    const photos = await findPhotosByUploadKeys(reconciliationTags);
     for (const photo of photos || []) {
       const id =
         photo && typeof photo === "object"

@@ -80,16 +80,15 @@ const SLOW_NAV_THRESHOLD_MS = 100;
 const TRANSITION_RECOVERY_TIMEOUT_MS = 15_000;
 
 // Native snapshots must wait for the destination to preserve real old/new
-// pixels. Header routes are fully prefetched, and strip frames once a pointer
-// rests on them, but a cold production response can still take hundreds of
-// milliseconds. Bound that wait below the browser's
-// own snapshot timeout; on failure show content directly, never a fake late wipe.
+// pixels. On small hosts header links and strip frames start prefetching on
+// intent, so a quick click may still need a cold response. Stay below the
+// browser's snapshot timeout; on failure show content directly.
 const NAVIGATION_READY_MS = 3000;
 // Card/cover morphs keep the short image-readiness budget.
 const VT_DECISION_MS = 180;
 // The home page is the way back from everywhere and has no skeleton to show, so
 // it may hold the old page a little longer for the wipe to play. Production
-// normally has it prefetched and cached, and does not use this margin.
+// can reuse a prefetched route without using this margin.
 const HOME_DECISION_MS = 450;
 // A cold image or coverless preview may hold the wipe this long past content
 // arriving, and no longer: the old page is frozen meanwhile, and either can still

@@ -27,6 +27,8 @@ import { ARTICLE_IMAGE_PREFIX, ARTICLE_IMAGE_TARGET_PATTERN } from "../../../../
 import { markdownHeadings } from "@/lib/markdown-headings";
 import { authorHeaders, canAuthorize, observeAuthorResponse, useAuthorSession } from "@/lib/author-session";
 import { AuthorCredential } from "@/components/AuthorCredential";
+import { ImageLibraryStatus } from "./ImageLibraryStatus";
+import { imageUsageText, type ImageUsage } from "@/lib/image-library";
 
 type SubmitPhase = "idle" | "uploading" | "success" | "error";
 type ViewMode = "write" | "split" | "preview";
@@ -53,6 +55,7 @@ type ArticleResult = {
 
 type ArticleResponse = {
   status?: string;
+  imageUsage?: ImageUsage;
   archivePending?: boolean;
   article?: ArticleResult & {
     coverImage?: { id: string; url: string } | null;
@@ -1125,15 +1128,15 @@ export function ArticleEditor() {
         setSavedFingerprint(persistedFingerprint);
         setLastArticle(responseArticle);
         setAttemptedAction(null);
+        const imageMessage = imageUsageText(payload.imageUsage);
         if (payload.archivePending) {
-          setMessage("文章已保存，OSS 归档正在等待重试，无需重新提交。");
+          setMessage("文章已保存，OSS 归档正在等待重试，无需重新提交。" + imageMessage);
           return;
         }
-        setMessage(
-          responseArticle.published
-            ? "文章已上传并发布，Directus 已完成资源处理。"
-            : "草稿已上传，Directus 已完成资源处理。",
-        );
+        const savedMessage = responseArticle.published
+          ? "文章已上传并发布，Directus 已完成资源处理。"
+          : "草稿已上传，Directus 已完成资源处理。";
+        setMessage(savedMessage + imageMessage);
         return;
       }
       if (request.status >= 200 && request.status < 300) {
@@ -1397,6 +1400,7 @@ export function ArticleEditor() {
                   </button>
                 )}
               </div>
+              {cover && !cover.persistedId && <ImageLibraryStatus file={cover.file} scope="article" token={token} maxBytes={MAX_IMAGE_BYTES} />}
             </div>
           </aside>
         </div>
@@ -1570,7 +1574,7 @@ export function ArticleEditor() {
           </div>
 
           {images.length > 0 ? (
-            <div className={styles.attachmentTray}>
+            <div className={styles.attachmentTray} role="region" aria-label="正文图片">
               <div className={styles.trayHeading}>
                 <div>
                   <strong>正文图片</strong>
@@ -1586,6 +1590,7 @@ export function ArticleEditor() {
                       <Image src={image.previewUrl} alt="" width={76} height={68} unoptimized loading="eager" />
                       <div>
                         <strong title={image.file.name}>{image.file.name}</strong>
+                        <ImageLibraryStatus file={image.file} scope="article" token={token} maxBytes={MAX_IMAGE_BYTES} />
                         <label>
                           <span>替代文字</span>
                           <input

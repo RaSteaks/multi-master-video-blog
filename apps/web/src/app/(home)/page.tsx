@@ -3,6 +3,7 @@ import Image from "next/image";
 import Link from "next/link";
 import { ContactStrip } from "@/components/ContactStrip";
 import { HomeDiagram } from "@/components/HomeDiagram";
+import { IntentLink } from "@/components/IntentLink";
 import { getContactSheet, getCounts } from "@/lib/directus";
 import {
   homeLayout,
@@ -12,14 +13,19 @@ import { siteConfig } from "@/lib/site-config";
 
 type HomeWidgetStyle = CSSProperties & Record<`--${string}`, string | number>;
 
+const lowMemory = process.env.RESOURCE_PROFILE === "low-2gb";
+const HomeLink = lowMemory ? IntentLink : Link;
+
 export default async function Home() {
-  // Start the optional strip alongside the counts; it can stream after the profile.
-  const frames = getContactSheet();
+  // Three count queries fill the small CMS pool. Start the optional strip after
+  // they finish on 2 GB hosts; larger profiles can overlap both sets of reads.
+  const counts = getCounts();
+  const frames = lowMemory ? undefined : getContactSheet();
   const {
     posts: postCount,
     videos: videoCount,
     albums: albumCount,
-  } = await getCounts();
+  } = await counts;
 
   return (
     <>
@@ -49,7 +55,7 @@ export default async function Home() {
         <HomeDiagram />
         <div className="home-contact-slot">
           <Suspense fallback={null}>
-            <HomeContactStrip frames={frames} />
+            <HomeContactStrip frames={frames ?? getContactSheet()} />
           </Suspense>
         </div>
       </main>
@@ -123,26 +129,26 @@ function CollectionCard({
       <p>{siteConfig.home.collectionSummary}</p>
       {/* Counts for the collections; the laboratory has its own entry beside the social links. */}
       <div className="collection-links">
-        <Link href="/videos">
+        <HomeLink href="/videos">
           <span>{siteConfig.home.collectionBlogLabel}</span>
           <data value={videoCount}>{videoCount}</data>
-        </Link>
-        <Link href="/posts">
+        </HomeLink>
+        <HomeLink href="/posts">
           <span>{siteConfig.home.collectionPostLabel}</span>
           <data value={postCount}>{postCount}</data>
-        </Link>
-        <Link href="/albums">
+        </HomeLink>
+        <HomeLink href="/albums">
           <span>{siteConfig.home.collectionAlbumLabel}</span>
           <data value={albumCount}>{albumCount}</data>
-        </Link>
-        <Link href="/about">
+        </HomeLink>
+        <HomeLink href="/about">
           <span>{siteConfig.home.collectionAboutLabel}</span>
           {siteConfig.home.collectionAboutValue ? (
             <strong>{siteConfig.home.collectionAboutValue}</strong>
           ) : (
             <ArrowIcon />
           )}
-        </Link>
+        </HomeLink>
         <a href="/support" data-native-navigation>
           <span>播放与色彩支持</span>
           <ArrowIcon />
@@ -154,13 +160,13 @@ function CollectionCard({
 
 function LabWidget() {
   return (
-    <Link className="floating-widget home-free-widget orbit-card orbit-lab-entry" href="/project">
+    <HomeLink className="floating-widget home-free-widget orbit-card orbit-lab-entry" href="/project">
       <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
         <rect x="3" y="3" width="18" height="18" rx="2" />
         <path d="M3 8h18M8 12l-3 3 3 3M16 12l3 3-3 3" />
       </svg>
       <strong>实验室</strong>
-    </Link>
+    </HomeLink>
   );
 }
 

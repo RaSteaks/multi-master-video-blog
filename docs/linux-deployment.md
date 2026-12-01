@@ -20,6 +20,10 @@
 | CMS 连接池 min / max | 0 / 3 | 0 / 5 | `DB_POOL__MIN` / `DB_POOL__MAX` |
 | PostgreSQL shared_buffers / 连接数 | 128MB / 20 | 256MB / 30 | 配置片段或 Compose 变量 |
 
+`low-2gb` 下，首页先读取三个栏目计数，再读取下方的作品时间线。顶部导航和首页栏目在指针停留、按下或键盘聚焦时预取目标页。4 GiB swap 的机器可沿用本档位的堆和线程预算。
+
+Docker 的周期探针和 Manager 面板轮询通过 Web 端口请求 `HEAD /favicon.ico`，避免空闲时反复渲染首页。CMS 和 API 各有健康检查。Docker 更新脚本、原生更新脚本和 Manager 启动检查仍会访问一次首页，验证新版本能提供内容。
+
 线程限制不改变编码预设、CRF、色彩转换和 Dolby RPU 校验。HDR 自动 SDR 转换仍需 FFmpeg 的 libplacebo、zscale、apply_dolbyvision 和可用 Vulkan；没有设备时保持原有明确失败和 HDR 母版保留行为，不自动改用另一套转换算法。
 
 胶片输入像素上限在读取图像头后、完整解码前检查，多页图像累计计算。超限明确拒绝，不降低画质；旧任务的预览、分析、重新发布也检查。提高上限前必须重新测量峰值内存。

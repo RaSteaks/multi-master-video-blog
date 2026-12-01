@@ -38,6 +38,7 @@ async function main() {
     articleForm.append("cover", new Blob([png], { type: "image/png" }), "article-cover.png");
     articleForm.append("inlineImages", new Blob([png], { type: "image/png" }), "picture.png");
     const article = await request("/articles", { method: "POST", headers: { "X-Article-Token": fixture.token }, body: articleForm });
+    assert.deepEqual(article.imageUsage, { created: 1, reused: 1 });
     function verifyAsset(id, location, directory, bytes) {
       const file = fixture.collections.files.find(file => file.id === id);
       assert.equal(file.storage, location);
@@ -46,11 +47,11 @@ async function main() {
       return key;
     }
     const coverKey = verifyAsset(article.article.coverImage.id, "oss_article", "article", png);
-    const inlineKey = verifyAsset(article.uploadedImages[0].id, "oss_article", "article", png);
+    assert.equal(article.uploadedImages[0].id, article.article.coverImage.id);
     const archivedArticle = await waitForSnapshot(`blog_all/article/${article.article.id}/latest.json`);
     assert.match(fixture.cloud.objects.get(archivedArticle.pointer.contentKey).bytes.toString(), /# OSS 正文/);
-    assert.deepEqual(archivedArticle.snapshot.files.map(file => file.object_key).sort(), [coverKey, inlineKey].sort());
-    pass("article cover and inline image use article/assets and both archive keys match the stored objects");
+    assert.deepEqual(archivedArticle.snapshot.files.map(file => file.object_key), [coverKey]);
+    pass("article cover and inline image share one original and one archived object key");
 
     const websiteForm = new FormData();
     websiteForm.set("title", "OSS website"); websiteForm.set("url", "https://example.invalid/");
@@ -81,20 +82,31 @@ async function main() {
     await waitForSnapshot(`blog_all/article/${pendingArticle.article.id}/latest.json`);
     pass("a confirmed save reports its pending archive and retries after the outbox is writable");
     const photoForm = new FormData();
+    const assetWrites = () => fixture.cloud.calls.filter(call => call.method === "PUT" && call.key.includes("/assets/")).length;
+    const beforeCheck = assetWrites();
+    const check = await request("/albums/image-check", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ size: png.length, mimeType: "image/png", sha256: require("node:crypto").createHash("sha256").update(png).digest("hex") }) });
+    assert.deepEqual(check, { exists: true });
+    assert.equal(assetWrites(), beforeCheck);
+    pass("album preflight confirms an existing article original without writing an OSS asset");
     photoForm.set("manifest", JSON.stringify({ photos: [{ key: "photo", caption: "OSS 相片", published: true }] }));
     photoForm.append("sdrFiles", new Blob([png], { type: "image/png" }), "photo.png");
     const hdrPath = path.join(fixture.temp, "photo.avif");
     const ffmpeg = process.env.FFMPEG_PATH || require("ffmpeg-static");
-    await promisify(execFile)(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "color=size=48x32", "-frames:v", "1",
+    await promisify(execFile)(ffmpeg, ["-v", "error", "-f", "lavfi", "-i",
+      "color=size=48x32,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc", "-frames:v", "1",
       "-c:v", "libaom-av1", "-pix_fmt", "yuv420p10le", "-color_primaries", "bt2020", "-color_trc", "smpte2084",
       "-colorspace", "bt2020nc", hdrPath]);
     const hdr = await fs.readFile(hdrPath);
     photoForm.append("hdrFiles", new Blob([hdr], { type: "image/avif" }), "photo.avif");
     const photos = await request(`/albums/${album.album.id}/photos`, { method: "POST", body: photoForm });
-    verifyAsset(photos.photos[0].sdrImage, "oss_album", "album", png);
-    verifyAsset(photos.photos[0].hdrImage, "oss_album", "album", hdr);
-    await waitForSnapshot(`blog_all/album/${album.album.id}/latest.json`, snapshot => snapshot.photos?.length === 1);
-    pass("album SDR and HDR uploads use album/assets and the album snapshot references the photo");
+    assert.deepEqual(photos.imageUsage, { created: 1, reused: 1 });
+    assert.equal(photos.photos[0].sdrImage, article.article.coverImage.id);
+    const hdrKey = verifyAsset(photos.photos[0].hdrImage, "oss_album", "album", hdr);
+    const archivedAlbum = await waitForSnapshot(`blog_all/album/${album.album.id}/latest.json`, snapshot => snapshot.photos?.length === 1);
+    assert.deepEqual(archivedAlbum.snapshot.files.map(file => file.object_key).sort(), [coverKey, hdrKey].sort());
+    assert.deepEqual([...fixture.cloud.objects.keys()].filter(key => key.startsWith("blog_all/album/assets/")), [hdrKey]);
+    pass("the album reuses the article's SDR original and stores only the distinct HDR file under album/assets");
 
     const videoPath = path.join(fixture.temp, "input.mp4");
     await promisify(execFile)(ffmpeg, ["-v", "error", "-f", "lavfi", "-i",

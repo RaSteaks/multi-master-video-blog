@@ -232,7 +232,45 @@ async function main(fixture) {
     report.checks.push({ name: "inline-and-display-math", status: "passed" });
     if (fixture) {
       await verifyFolderImport(page, fixture);
-      report.checks.push({ name: "folder-import-recovery-preview-and-draft-save", status: "passed" });
+      report.checks.push({ name: "folder-import-recovery-preview-and-draft-save-with-library-checks", status: "passed" });
+      // Reverse direction in the same production fixture: the other original
+      // now exists only through the draft article, under its original filename.
+      const album = fixture.collections.albums[0];
+      await page.goto(`${fixture.url}/albums/${album.slug}?action=upload`, { waitUntil: "networkidle" });
+      await page.getByLabel("管理员令牌", { exact: true }).fill(fixture.token);
+      await page.getByRole("button", { name: "进入管理模式", exact: true }).click();
+      const uploader = page.locator(".album-photo-uploader");
+      const bytes = await fs.readFile(path.join(fixture.temp, "图文稿", "hdr", "图 1.png"));
+      await uploader.locator('input[type="file"]').first().setInputFiles({ name: "from-story.png", mimeType: "image/png", buffer: bytes });
+      await uploader.getByRole("status", { name: "from-story.png 的图库核对结果" }).filter({ hasText: "图库已有相同原图" }).waitFor();
+      await uploader.locator(".album-pair-list").screenshot({ path: path.join(output, "album-image-check.png") });
+      const [saved] = await Promise.all([
+        page.waitForResponse(response => response.url().endsWith(`/api/albums/${album.id}/photos`) && response.request().method() === "POST"),
+        uploader.getByRole("button", { name: "验证并上传", exact: true }).click(),
+      ]);
+      assert.equal(saved.status(), 201, await saved.text());
+      assert.deepEqual((await saved.json()).imageUsage, { created: 0, reused: 1 });
+      assert.equal(fixture.collections.files.length, 2);
+      report.checks.push({ name: "album-confirms-renamed-draft-article-image-before-upload", status: "passed" });
+
+      const large = await require("sharp")({ create: { width: 2048, height: 1370, channels: 3, background: "#567986" } })
+        .png({ compressionLevel: 0 }).toBuffer();
+      assert.ok(large.length >= 8 * 1024 ** 2);
+      const story = new FormData();
+      story.set("slug", "large-cover"); story.set("title", "Large cover");
+      story.append("cover", new Blob([large], { type: "image/png" }), "large-cover.png");
+      const seeded = await fetch(fixture.apiUrl + "/articles", { method: "POST", headers: { Authorization: `Bearer ${fixture.token}` }, body: story });
+      assert.equal(seeded.status, 201, await seeded.text());
+      const probes = [];
+      page.on("request", req => {
+        if (req.url().endsWith("/api/albums/image-check") && req.postDataJSON()?.size === large.length) probes.push(req.postDataJSON());
+      });
+      await uploader.locator('input[type="file"]').first().setInputFiles({ name: "large-renamed.png", mimeType: "image/png", buffer: large });
+      await uploader.getByRole("status", { name: "large-renamed.png 的图库核对结果" }).filter({ hasText: "图库已有相同原图" }).waitFor();
+      const metadata = { size: large.length, mimeType: "image/png" };
+      assert.deepEqual(probes, [metadata, { ...metadata, sha256: require("node:crypto").createHash("sha256").update(large).digest("hex") }]);
+      assert.equal(fixture.collections.files.length, 3);
+      report.checks.push({ name: "large-image-match-requires-a-full-browser-digest-after-the-size-probe", status: "passed" });
     }
     assert.deepEqual(report.errors, []);
     report.status = "passed";
@@ -356,12 +394,54 @@ async function verifyFolderImport(page, fixture) {
   await page.getByRole("region", { name: "Markdown 正文", exact: true }).screenshot({ path: path.join(output, "local-image-preview.png") });
 
   await page.locator("#article-slug").fill("folder-photo-test");
+  // One of the two selected originals already belongs to an album under a different name.
+  const firstBytes = await fs.readFile(path.join(root, "sdr", "图 1.png"));
+  const albumForm = new FormData();
+  albumForm.set("manifest", JSON.stringify({ photos: [{ key: "album-original", published: false }] }));
+  albumForm.append("sdrFiles", new Blob([firstBytes], { type: "image/png" }), "album-original.png");
+  const seeded = await fetch(fixture.apiUrl + `/albums/${fixture.collections.albums[0].id}/photos`, {
+    method: "POST", headers: { Authorization: `Bearer ${fixture.token}` }, body: albumForm
+  });
+  assert.equal(seeded.status, 201, await seeded.text());
+  const tray = page.getByRole("region", { name: "正文图片", exact: true });
+  assert.equal(await tray.getByText("登录或填写令牌后可核对图库").count(), 2);
+  const firstHash = require("node:crypto").createHash("sha256").update(firstBytes).digest("hex");
+  let interruptCheck = true;
+  await page.route("**/api/articles/image-check", route => {
+    const body = route.request().postDataJSON();
+    assert.deepEqual(Object.keys(body).sort(), ["mimeType", "sha256", "size"]);
+    if (body.sha256 === firstHash && interruptCheck) {
+      interruptCheck = false;
+      return route.fulfill({ status: 503, body: "temporarily unavailable" });
+    }
+    return route.continue();
+  });
   await page.locator("#article-token").fill(fixture.token);
+  await tray.getByText("暂未确认，提交时会再核对").waitFor();
+  await tray.getByText("图库暂无相同原图").waitFor();
+  assert.equal(await page.getByRole("button", { name: /^保存草稿/ }).isEnabled(), true);
+  await tray.getByRole("button", { name: "重新核对" }).focus();
+  await page.keyboard.press("Enter");
+  await tray.getByText("图库已有相同原图").waitFor();
+  assert.equal(fixture.collections.files.length, 1, "preflight creates no CMS files");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await tray.screenshot({ path: path.join(output, "image-check-mobile.png") });
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await tray.screenshot({ path: path.join(output, "image-check-desktop.png") });
+  // The narrow editor switches split view to write mode.
+  await page.getByRole("button", { name: "分栏", exact: true }).click();
+  const [coverPicker] = await Promise.all([
+    page.waitForEvent("filechooser"), page.getByRole("button", { name: /选择或拖入封面/ }).click(),
+  ]);
+  await coverPicker.setFiles({ name: "renamed-cover.png", mimeType: "image/png", buffer: firstBytes });
+  await page.getByRole("status", { name: "renamed-cover.png 的图库核对结果" }).filter({ hasText: "图库已有相同原图" }).waitFor();
   const [response] = await Promise.all([
     page.waitForResponse(res => res.url().endsWith("/api/articles") && res.request().method() === "POST"),
     page.getByRole("button", { name: /^保存草稿/ }).click(),
   ]);
   assert.ok(response.ok(), `Save returned ${response.status()}: ${await response.text()}`);
+  assert.deepEqual((await response.json()).imageUsage, { created: 1, reused: 2 });
+  await page.getByText(/新增 1 份原图，复用 2 次/).first().waitFor();
   const post = fixture.collections.posts.find(row => row.slug === "folder-photo-test");
   assert.equal(post.published, false);
   assert.equal(fixture.collections.files.length, 2);

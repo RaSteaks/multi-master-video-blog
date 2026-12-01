@@ -30,7 +30,7 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
   const failedReads = new Map();
   const collections = {
     analytics_items: [], analytics_events: [],
-    site_settings: [{ id: 1, project_layout: null }],
+    site_settings: [{ id: 1, project_layout: null, background_image: null }],
     albums: [{ id: 1, title: "验收相簿", slug: "fixture-album", description: "隔离测试数据", published: true, photos: [] }],
     album_photos: [], album_photo_renditions: [], video_projects: [], video_masters: [], external_projects: [], files: [], film_scan_jobs: [], film_scan_sources: [], film_scan_frames: [],
     posts: [{ id: 1, title: "验收文章", slug: "fixture-post", published: true,
@@ -46,6 +46,16 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
       const url = new URL(req.url, "http://fixture");
       if (beforeCmsRead && req.method === "GET") await beforeCmsRead(url);
       if (url.pathname === "/auth/login") return json(res, { data: { access_token: "fixture-cms", expires: 3600000 } });
+      if (url.pathname === "/policies/me/globals") return json(res, { data: { admin_access: true } });
+      if (url.pathname === "/relations") {
+        const refs = { directus_users: ["avatar"], directus_settings: ["project_logo"], posts: ["cover_image", "backgroundimage"],
+          site_settings: ["background_image"], site_settings_files: ["directus_files_id"], albums: ["cover_image"],
+          album_photos: ["sdr_image", "hdr_image"], album_photo_renditions: ["file"], external_projects: ["cover_image"], video_projects: ["cover_image"] };
+        return json(res, { data: Object.entries(refs).flatMap(([collection, fields]) =>
+          fields.map(field => ({ collection, field, related_collection: "directus_files" }))) });
+      }
+      if (url.pathname === "/users") return json(res, { data: [] });
+      if (url.pathname === "/settings") return json(res, { data: { project_logo: null } });
       if (url.pathname === "/files" && req.method === "POST") {
         const fields = {}; let bytes = Buffer.alloc(0); let info;
         const parser = busboy({ headers: req.headers });
@@ -53,7 +63,7 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
         parser.on("file", (name, stream, metadata) => { info = metadata; stream.on("data", chunk => { bytes = Buffer.concat([bytes, chunk]); }); });
         await new Promise((resolve, reject) => { parser.on("close", resolve); parser.on("error", reject); req.pipe(parser); });
         const dimensions = await sharp(bytes).metadata();
-        const file = { ...fields, id: randomUUID(), filename_download: info.filename, type: info.mimeType,
+        const file = { ...fields, id: randomUUID(), uploaded_on: new Date().toISOString(), filename_download: info.filename, type: info.mimeType,
           width: dimensions.width, height: dimensions.height, filesize: bytes.length, storage: fields.storage || "local" };
         file.filename_disk = `${file.id}${path.extname(info.filename)}`;
         if (cloud) {
@@ -89,21 +99,22 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
         return json(res, { data: collections.site_settings[0] });
       }
       const rows = collections[collection] || [];
+      function matches(row, filter) {
+        return Object.entries(filter).every(([key, value]) => {
+          if (key === "_or") return value.some(part => matches(row, part));
+          if (key === "_and") return value.every(part => matches(row, part));
+          if (key === "_eq") return String(row) === String(value);
+          if (key === "_in") return value.map(String).includes(String(row));
+          if (key === "_contains") return String(row || "").includes(value);
+          if (key === "_icontains") return String(row || "").toLowerCase().includes(String(value).toLowerCase());
+          if (key === "_null") return (row == null) === value;
+          const child = key === "album_id" && !Object.keys(value).some(key => key.startsWith("_"))
+            ? collections.albums.find(album => album.id === row.album_id) : row?.[key];
+          return matches(child, value);
+        });
+      }
       if (req.method === "GET") {
         let selected = rows.filter(row => !id || String(row.id) === id);
-        function matches(row, filter) {
-          return Object.entries(filter).every(([key, value]) => {
-            if (key === "_or") return value.some(part => matches(row, part));
-            if (key === "_and") return value.every(part => matches(row, part));
-            if (key === "_eq") return String(row) === String(value);
-            if (key === "_in") return value.map(String).includes(String(row));
-            if (key === "_contains") return String(row || "").includes(value);
-            if (key === "_null") return (row == null) === value;
-            const child = key === "album_id" && !Object.keys(value).some(key => key.startsWith("_"))
-              ? collections.albums.find(album => album.id === row.album_id) : row?.[key];
-            return matches(child, value);
-          });
-        }
         if (url.searchParams.has("filter")) selected = selected.filter(row => matches(row, JSON.parse(url.searchParams.get("filter"))));
         // The analytics recorder only folds events beyond its persisted cursor.
         if (url.searchParams.has("filter[id][_gt]")) {
@@ -156,7 +167,17 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
       }
       let body = ""; for await (const chunk of req) body += chunk;
       const data = body ? JSON.parse(body) : {};
+      if (collection === "posts" && data.verified_uploads) {
+        const parent = id ? Number(id) : rows.length + 1;
+        for (const patch of data.verified_uploads.update) {
+          Object.assign(collections.files.find(file => file.id === patch.id), patch, { article_origin: parent });
+        }
+        delete data.verified_uploads;
+      }
       if (req.method === "POST") { const row = { ...data, id: rows.length + 1 }; rows.push(row); return json(res, { data: row }); }
+      if (req.method === "PATCH" && !id && data.query?.filter) {
+        return json(res, { data: rows.filter(row => matches(row, data.query.filter)).map(row => Object.assign(row, data.data)) });
+      }
       if (req.method === "PATCH" && Array.isArray(data)) {
         return json(res, { data: data.flatMap(({ id: key, ...patch }) => {
           const target = rows.find(item => item.id === key);

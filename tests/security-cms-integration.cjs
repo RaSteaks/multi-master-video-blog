@@ -92,6 +92,7 @@ async function port() {
       ASSETS_TRANSFORM_IMAGE_MAX_DIMENSION: "6000", ASSETS_TRANSFORM_IMAGE_MAX_OUTPUT_DIMENSION: "6000" });
     await ready(cms + "/server/health", cmsChild);
     await command("schema", [path.join(root, "scripts/setup-directus-schema.cjs")]);
+    await command("image-reuse-upgrade", [path.join(root, "scripts/setup-directus-schema.cjs"), "--image-reuse-only"]);
     checks.push("Directus bootstrap and schema succeed on an empty isolated database");
     let token;
     async function request(route, method = "GET", body) {
@@ -209,6 +210,232 @@ async function port() {
     const stats = await request("/items/analytics_items");
     assert.equal(stats[0].view_count, 1); assert.equal(stats[0].visitor_count, 1);
     checks.push("Persistent analytics dedupe and cursor counters work against real Directus");
+    async function authorRequest(route, options) {
+      const response = await fetch(api + route, { ...options, headers: { ...headers, ...options.headers } });
+      const result = await response.json();
+      assert.ok(response.ok, `${route}: ${response.status} ${JSON.stringify(result)}`);
+      return result;
+    }
+    // This album photo predates content fingerprints and API upload tags.
+    await request(`/items/albums/${album.id}`, "PATCH", { published: false });
+    const beforeLibraryCheck = await request(`/files/${file.id}?fields=article_upload,image_fingerprint`);
+    const descriptor = { size: image.length, mimeType: "image/png", sha256: require("node:crypto").createHash("sha256").update(image).digest("hex") };
+    const checkImage = (scope, body, auth = {}) => fetch(api + `/${scope}/image-check`, {
+      method: "POST", headers: { "Content-Type": "application/json", ...auth }, body: JSON.stringify(body)
+    });
+    const articleHeaders = { "X-Article-Token": "fixture-article" };
+    for (const [scope, auth, wrongAuth] of [["articles", articleHeaders, headers], ["albums", headers, articleHeaders]]) {
+      assert.equal((await checkImage(scope, descriptor)).status, 401);
+      assert.equal((await checkImage(scope, descriptor, wrongAuth)).status, 401);
+      const hit = await checkImage(scope, descriptor, auth);
+      assert.equal(hit.status, 200);
+      assert.match(hit.headers.get("cache-control"), /no-store/);
+      assert.deepEqual(await hit.json(), { exists: true });
+      assert.deepEqual(await (await checkImage(scope, { size: image.length, mimeType: "image/png" }, auth)).json(), { needsHash: true });
+      assert.deepEqual(await (await checkImage(scope, { size: 1234567, mimeType: "image/png" }, auth)).json(), { exists: false });
+      assert.deepEqual(await (await checkImage(scope, { ...descriptor, sha256: "0".repeat(64) }, auth)).json(), { exists: false });
+      assert.equal((await checkImage(scope, { ...descriptor, sha256: "bad" }, auth)).status, 400);
+      assert.equal((await checkImage(scope, { ...descriptor, size: 0 }, auth)).status, 400);
+      assert.equal((await checkImage(scope, { ...descriptor, size: 300 * 1024 ** 2 }, auth)).status, 413);
+      assert.equal((await checkImage(scope, { ...descriptor, mimeType: "text/plain" }, auth)).status, 415);
+    }
+    const checkedFile = await request(`/files/${file.id}`);
+    assert.equal(checkedFile.image_fingerprint, beforeLibraryCheck.image_fingerprint);
+    assert.equal(checkedFile.article_upload, beforeLibraryCheck.article_upload);
+    checks.push("Authenticated preflight identifies legacy originals before any multipart upload and returns only existence without changing file ownership or metadata");
+    const story = new FormData();
+    story.set("slug", "shared-image"); story.set("title", "Shared image");
+    story.set("content", "![Story caption](article-image://detail)");
+    story.set("inlineImageManifest", JSON.stringify([{ key: "detail", name: "renamed.png", alt: "Story caption" }]));
+    story.append("inlineImages", new Blob([image], { type: "image/png" }), "renamed.png");
+    await request("/fields/posts/title", "PATCH", { meta: { validation: { title: { _neq: "Rejected fixture title" } } } });
+    story.set("title", "Rejected fixture title");
+    const rejectedArticle = await fetch(api + "/articles", { method: "POST", headers: articleHeaders, body: story });
+    assert.equal(rejectedArticle.status, 400, await rejectedArticle.text());
+    assert.deepEqual(await request("/items/posts?filter[slug][_eq]=shared-image&fields=id"), []);
+    assert.equal(Number((await request(`/files/${file.id}?fields=article_upload`)).article_upload), 0);
+    story.set("title", "Shared image");
+    // Reject the child mutation too: the parent row must not escape its transaction.
+    await request("/fields/directus_files/article_upload", "PATCH", { meta: { validation: { article_upload: { _neq: true } } } });
+    const rejectedGrant = await fetch(api + "/articles", { method: "POST", headers: articleHeaders, body: story });
+    assert.equal(rejectedGrant.status, 400, await rejectedGrant.text());
+    assert.deepEqual(await request("/items/posts?filter[slug][_eq]=shared-image&fields=id"), []);
+    await request("/fields/directus_files/article_upload", "PATCH", { meta: { validation: null } });
+    const article = await authorRequest("/articles", { method: "POST", headers: { "X-Article-Token": "fixture-article" }, body: story });
+    assert.deepEqual(article.imageUsage, { created: 0, reused: 1 });
+    assert.equal(article.uploadedImages[0].id, file.id);
+    const storedStory = await request(`/items/posts/${article.article.id}`);
+    assert.equal(storedStory.content, `![Story caption](/api/assets/${file.id})`);
+    const adopted = await request(`/files/${file.id}`);
+    assert.equal(Number(adopted.article_upload), 1);
+    assert.equal(adopted.article_origin, article.article.id);
+    checks.push("Rejecting an article leaves album provenance untouched; an accepted post and its verified file grant commit together");
+    assert.match(adopted.image_fingerprint, /[0-9a-f]{64}$/);
+    assert.equal(adopted.filename_download, file.filename_download);
+    assert.equal(adopted.title, file.title);
+    assert.equal(adopted.description, file.description);
+    await authorRequest(`/albums/${album.id}/photos/${detail.album.photos[0].id}`, { method: "DELETE" });
+    assert.deepEqual(Buffer.from(await (await fetch(cms + `/assets/${file.id}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    })).arrayBuffer()), image);
+    assert.equal((await fetch(api + `/assets/${file.id}`)).status, 404);
+    assert.equal((await fetch(api + `/assets/${file.id}`, { headers: { "X-Article-Token": "fixture-article" } })).status, 200);
+    await request(`/items/albums/${album.id}`, "PATCH", { published: true });
+    checks.push("A pre-existing untagged album original is reused by article Markdown and survives removing its last album photo; the draft remains private");
+
+    async function addPhoto(bytes, name, albumId = album.id) {
+      const form = new FormData();
+      form.set("manifest", JSON.stringify({ photos: [{ key: name, caption: name, published: true }] }));
+      form.append("sdrFiles", new Blob([bytes], { type: "image/png" }), name + ".png");
+      return (await authorRequest(`/albums/${albumId}/photos`, { method: "POST", body: form })).photos[0];
+    }
+    const [red, blue] = await Promise.all(["#ff0000", "#0000ff"].map(background =>
+      require("sharp")({ create: { width: 12, height: 10, channels: 3, background } }).png({ compressionLevel: 0 }).toBuffer()));
+    assert.equal(red.length, blue.length);
+    const [left, right] = await Promise.all([addPhoto(red, "first"), addPhoto(red, "second")]);
+    assert.equal(left.sdrImage, right.sdrImage);
+    assert.notEqual(left.id, right.id);
+    assert.deepEqual([left.caption, right.caption], ["first", "second"]);
+    const different = await addPhoto(blue, "first");
+    assert.notEqual(different.sdrImage, left.sdrImage);
+    const originalCount = await request(`/files?filter[filesize][_eq]=${red.length}&fields=id`);
+    assert.equal(originalCount.length, 2);
+    // Reject the second write after the first row has borrowed a shared asset.
+    await request("/fields/album_photos/caption", "PATCH", { meta: { validation: { caption: { _neq: "reject-test-row" } } } });
+    const rejected = new FormData();
+    rejected.set("manifest", JSON.stringify({ photos: [{ key: "borrowed", caption: "temporary" }, { key: "fresh", caption: "reject-test-row" }] }));
+    rejected.append("sdrFiles", new Blob([red], { type: "image/png" }), "borrowed.png");
+    const green = await require("sharp")({ create: { width: 12, height: 10, channels: 3, background: "#00ff00" } }).png({ compressionLevel: 0 }).toBuffer();
+    rejected.append("sdrFiles", new Blob([green], { type: "image/png" }), "fresh.png");
+    const failed = await fetch(api + `/albums/${album.id}/photos`, { method: "POST", headers, body: rejected });
+    assert.ok([400, 422].includes(failed.status), await failed.text());
+    const surviving = await request(`/items/album_photos?filter[sdr_image][_eq]=${left.sdrImage}&sort=id&fields=id`);
+    assert.deepEqual(surviving.map(row => row.id), [left.id, right.id].sort((a, b) => a - b));
+    assert.equal((await request(`/files?filter[filesize][_eq]=${green.length}&fields=id`)).length, 2);
+    checks.push("Failed batch rolls back its own photo row and newly allocated file while preserving both older uses of the same SDR original");
+    await authorRequest(`/albums/${album.id}/cover`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ photoId: left.id }) });
+    await authorRequest(`/albums/${album.id}/photos/${left.id}`, { method: "DELETE" });
+    assert.equal((await request(`/items/albums/${album.id}?fields=cover_image`)).cover_image, right.sdrImage);
+    assert.equal((await fetch(api + `/assets/${right.sdrImage}`)).status, 200);
+    await authorRequest(`/albums/${album.id}/photos/${right.id}`, { method: "DELETE" });
+    assert.deepEqual(await request(`/files?filter[id][_eq]=${right.sdrImage}&fields=id`), []);
+    const cachedBlue = await fetch(api + `/assets/${different.sdrImage}`);
+    assert.equal(cachedBlue.status, 200);
+    assert.deepEqual(Buffer.from(await cachedBlue.arrayBuffer()), blue);
+    checks.push("Concurrent uploads share one file across two independent photo rows; equal-size different bytes stay separate and the final unlink removes the unused original");
+    // Directus can replace a library file under the same UUID. Warm the stored
+    // fingerprint before replacing it with equally long bytes.
+    assert.equal((await addPhoto(blue, "warm")).sdrImage, different.sdrImage);
+    const beforeReplace = await request(`/files/${different.sdrImage}?fields=uploaded_on,modified_on,image_fingerprint`);
+    const replacement = new FormData();
+    replacement.append("file", new Blob([red], { type: "image/png" }), "replaced.png");
+    const changed = await fetch(cms + `/files/${different.sdrImage}`, { method: "PATCH", headers: { Authorization: `Bearer ${token}` }, body: replacement });
+    assert.ok(changed.ok, await changed.text());
+    const afterReplace = await request(`/files/${different.sdrImage}?fields=uploaded_on,modified_on,image_fingerprint`);
+    const replacedBytes = await fetch(cms + `/assets/${different.sdrImage}`, { headers: { Authorization: `Bearer ${token}` } });
+    assert.deepEqual(Buffer.from(await replacedBytes.arrayBuffer()), red);
+    assert.notEqual((await addPhoto(blue, "blue-again")).sdrImage, different.sdrImage, JSON.stringify({ beforeReplace, afterReplace }));
+    assert.equal((await addPhoto(red, "red-again")).sdrImage, different.sdrImage);
+    const servedAgain = await fetch(api + `/assets/${different.sdrImage}`, { headers: { "If-None-Match": cachedBlue.headers.get("etag") } });
+    assert.equal(servedAgain.status, 200);
+    assert.deepEqual(Buffer.from(await servedAgain.arrayBuffer()), red);
+    checks.push("Replacing a CMS original with equally long bytes invalidates its fingerprint and the reused image's public ETag");
+    const makeAlbum = slug => request("/items/albums", "POST", { title: slug, slug, published: true });
+    const removePhoto = (albumId, photoId) => authorRequest(`/albums/${albumId}/photos/${photoId}`, { method: "DELETE" });
+    const fileRows = id => request(`/files?filter[id][_eq]=${id}&fields=id`);
+    const picture = (width, background) => require("sharp")({ create: { width, height: 19, channels: 3, background } }).png({ compressionLevel: 0 }).toBuffer();
+
+    // Remove the last blog use while a different Directus collection still owns the file.
+    await request("/users/me", "PATCH", { avatar: file.id });
+    await request(`/items/posts/${article.article.id}`, "PATCH", { content: "Detached from article" });
+    const avatarAlbum = await makeAlbum("other-cms-owners");
+    async function unlinkBlogUse() {
+      const photo = await addPhoto(image, "reused-avatar", avatarAlbum.id);
+      assert.equal(photo.sdrImage, file.id);
+      assert.equal((await removePhoto(avatarAlbum.id, photo.id)).cleanupRequired, false);
+      assert.equal((await fileRows(file.id)).length, 1);
+    }
+    await unlinkBlogUse();
+    assert.equal((await request("/users/me?fields=avatar")).avatar, file.id);
+    await request("/settings", "PATCH", { project_logo: file.id });
+    await request("/users/me", "PATCH", { avatar: null });
+    await unlinkBlogUse();
+    await request("/collections", "POST", { collection: "fixture_file_uses", schema: {}, meta: {} });
+    await request("/fields/fixture_file_uses", "POST", { field: "illustration", type: "uuid", schema: { is_nullable: true } });
+    await request("/relations", "POST", { collection: "fixture_file_uses", field: "illustration", related_collection: "directus_files", schema: { on_delete: "SET NULL" } });
+    const custom = await request("/items/fixture_file_uses", "POST", { illustration: file.id });
+    await request("/settings", "PATCH", { project_logo: null });
+    await unlinkBlogUse();
+    assert.equal((await request(`/items/fixture_file_uses/${custom.id}`)).illustration, file.id);
+    await request("/fields/fixture_file_uses", "POST", { field: "target_collection", type: "string" });
+    await request("/fields/fixture_file_uses", "POST", { field: "target_item", type: "string" });
+    await request("/relations", "POST", { collection: "fixture_file_uses", field: "target_item",
+      related_collection: null, meta: { one_collection_field: "target_collection", one_allowed_collections: ["posts", "directus_files"] } });
+    await request(`/items/fixture_file_uses/${custom.id}`, "PATCH", { illustration: null, target_collection: "directus_files", target_item: file.id });
+    await unlinkBlogUse();
+    assert.equal((await request(`/items/fixture_file_uses/${custom.id}?fields=target_item`)).target_item, file.id);
+    checks.push("File cleanup preserves native avatars, singleton logos, custom file fields and polymorphic Directus relations");
+
+    const emptyAlbum = await makeAlbum("parallel-last-photos");
+    const pairBytes = await picture(83, "#46752a");
+    const p1 = await addPhoto(pairBytes, "row-a", emptyAlbum.id);
+    const p2 = await addPhoto(pairBytes, "row-b", emptyAlbum.id);
+    assert.equal(p1.sdrImage, p2.sdrImage);
+    const removed = await Promise.all([removePhoto(emptyAlbum.id, p1.id), removePhoto(emptyAlbum.id, p2.id)]);
+    assert.ok(removed.every(result => !result.cleanupRequired));
+    assert.equal((await request(`/items/albums/${emptyAlbum.id}?fields=cover_image`)).cover_image, null);
+    assert.deepEqual(await fileRows(p1.sdrImage), []);
+    assert.equal((await fetch(api + `/assets/${p1.sdrImage}`)).status, 404);
+    checks.push("Concurrent removal of the last two uses clears the published cover and releases its original");
+
+    const [cold, warm] = await Promise.all([picture(101, "#235243"), picture(101, "#772344")]);
+    assert.equal(cold.length, warm.length);
+    const checkBytes = async bytes => (await checkImage("albums", { size: bytes.length, mimeType: "image/png",
+      sha256: require("node:crypto").createHash("sha256").update(bytes).digest("hex") }, headers)).json();
+    async function detachObject(id) {
+      const stored = await request(`/files/${id}`);
+      assert.equal(stored.storage, "local");
+      await fsp.rename(path.join(env.STORAGE_LOCAL_ROOT, stored.filename_disk), path.join(dir, id + ".detached"));
+      return stored;
+    }
+    const missing = await addPhoto(cold, "before-restore", emptyAlbum.id);
+    await detachObject(missing.sdrImage);
+    assert.deepEqual(await checkBytes(warm), { exists: false });
+    const other = await addPhoto(warm, "same-size-new-bytes", emptyAlbum.id);
+    assert.notEqual(other.sdrImage, missing.sdrImage);
+    await delay(1200);
+    await addPhoto(warm, "warm-a", emptyAlbum.id);
+    await addPhoto(warm, "warm-b", emptyAlbum.id);
+    assert.match((await detachObject(other.sdrImage)).image_fingerprint, /\|[0-9a-f]{64}$/);
+    assert.deepEqual(await checkBytes(warm), { exists: false });
+    const restoredFile = await addPhoto(warm, "upload-again", emptyAlbum.id);
+    assert.notEqual(restoredFile.sdrImage, other.sdrImage);
+    assert.deepEqual(Buffer.from(await (await fetch(api + `/assets/${restoredFile.sdrImage}`)).arrayBuffer()), warm);
+    checks.push("Cold and fingerprinted missing objects neither produce a positive preflight nor block a readable replacement");
+
+    const scanAlbum = await makeAlbum("failed-scan-cover");
+    const job = await request("/items/film_scan_jobs", "POST", { album_id: scanAlbum.id, status: "review_required",
+      scanner: "hasselblad-x5", frame_format: "135-full", film_type: "slide", film_stock: "Fixture slide", iso: 100, process: "e6" });
+    const sourceDir = path.join(dir, "film-private", String(job.id), "sources");
+    await fsp.mkdir(sourceDir, { recursive: true });
+    const scanBytes = await require("sharp")({ create: { width: 231, height: 142, channels: 3, background: "#3c728c" } }).tiff().toBuffer();
+    await fsp.writeFile(path.join(sourceDir, "scan.tif"), scanBytes);
+    const source = await request("/items/film_scan_sources", "POST", { job_id: job.id, original_name: "scan.tif",
+      relative_path: `film-scans/${job.id}/sources/scan.tif`, format: "tiff", mime_type: "image/tiff", size_bytes: scanBytes.length,
+      sha256: require("node:crypto").createHash("sha256").update(scanBytes).digest("hex"), width: 231, height: 142, bit_depth: 8, decode_status: "ready" });
+    await request("/items/film_scan_frames", "POST", { job_id: job.id, source_id: source.id, crop_x: 0, crop_y: 0,
+      crop_width: 1, crop_height: 1, confidence: 1, review_status: "confirmed", accepted: true, published: true });
+    await request("/fields/film_scan_jobs/status", "PATCH", { meta: { validation: { status: { _neq: "committed" } } } });
+    const filesBeforeScan = await request("/files?fields=id&sort=id&limit=-1");
+    const rejectedScan = await fetch(api + `/albums/${scanAlbum.id}/film-scans/${job.id}/commit`,
+      { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: "{}" });
+    assert.equal(rejectedScan.status, 400);
+    assert.match((await rejectedScan.json()).error, /committed/);
+    assert.equal((await request(`/items/film_scan_jobs/${job.id}?fields=status`)).status, "failed");
+    assert.deepEqual(await request(`/items/album_photos?filter[album_id][_eq]=${scanAlbum.id}`), []);
+    assert.equal((await request(`/items/albums/${scanAlbum.id}?fields=cover_image`)).cover_image, null);
+    assert.deepEqual(await request("/files?fields=id&sort=id&limit=-1"), filesBeforeScan);
+    checks.push("Rejecting the final film commit restores the prior cover and removes the rendered photos and files");
     if (process.env.HOLD_FIXTURE === "1") {
       const web = `http://127.0.0.1:${webPort}`;
       const child = start("web", [path.join(root, "node_modules/next/dist/bin/next"), "dev", "-H", "127.0.0.1", "-p", String(webPort)], {

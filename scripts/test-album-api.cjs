@@ -92,32 +92,15 @@ async function directusRequest(pathname, directusToken, options = {}) {
   });
 }
 
-async function cleanup(albumId, knownFileIds) {
+async function cleanup(albumId) {
   if (!albumId) return;
   const directusToken = await directusLogin();
-  const fileIds = new Set(knownFileIds.filter(Boolean));
-
-  try {
-    const album = await directusRequest(
-      `/items/albums/${albumId}?fields=id,photos.id,photos.sdr_image,photos.hdr_image`,
-      directusToken
-    );
-    for (const photo of album.data.photos || []) {
-      if (photo.sdr_image) fileIds.add(String(photo.sdr_image));
-      if (photo.hdr_image) fileIds.add(String(photo.hdr_image));
-    }
-  } catch {
-    // The album may already be gone after a failed test cleanup.
-  }
-
+  const { album } = await albumRequest(`/albums/${albumId}/manage`);
+  // Let the API check ownership before removing any shared original.
+  for (const photo of album.photos) await albumRequest(`/albums/${albumId}/photos/${photo.id}`, { method: "DELETE" });
   await directusRequest(`/items/albums/${albumId}`, directusToken, {
     method: "DELETE"
-  }).catch(() => {});
-  for (const fileId of fileIds) {
-    await directusRequest(`/files/${encodeURIComponent(fileId)}`, directusToken, {
-      method: "DELETE"
-    }).catch(() => {});
-  }
+  });
 }
 
 async function main() {
@@ -127,7 +110,6 @@ async function main() {
   );
 
   let albumId = null;
-  const fileIds = [];
   try {
     const created = await albumRequest("/albums", {
       method: "POST",
@@ -151,14 +133,9 @@ async function main() {
     );
     assert.match(draftPageBody, /404|could not be found/i);
 
-    const pngPath = path.join(
-      ROOT,
-      "apps",
-      "web",
-      "src",
-      "app",
-      "favicon.png"
-    );
+    // The draft-only access assertion needs bytes unique to this run.
+    const png = await require("sharp")(require("node:crypto").randomBytes(8 * 8 * 3),
+      { raw: { width: 8, height: 8, channels: 3 } }).png().toBuffer();
     const form = new FormData();
     form.append(
       "manifest",
@@ -175,7 +152,7 @@ async function main() {
     );
     form.append(
       "sdrFiles",
-      new Blob([fs.readFileSync(pngPath)], { type: "image/png" }),
+      new Blob([png], { type: "image/png" }),
       "api-album-sdr.final.png"
     );
     const uploaded = await albumRequest(`/albums/${albumId}/photos`, {
@@ -184,7 +161,6 @@ async function main() {
     });
     assert.equal(uploaded.photos.length, 1);
     const photo = uploaded.photos[0];
-    fileIds.push(photo.sdrImage);
     assert.ok(photo.sdrImage);
     assert.equal(photo.hdrImage, null);
     const directusToken = await directusLogin();
@@ -292,7 +268,7 @@ async function main() {
     console.log("album_api_preset=ok");
     console.log("album_api_crud=ok");
   } finally {
-    await cleanup(albumId, fileIds);
+    await cleanup(albumId);
   }
 }
 

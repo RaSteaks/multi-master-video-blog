@@ -11,7 +11,7 @@ async function fixture(t, overrides = {}) {
   const source = await fs.readFile(path.join(__dirname, "../src/server.cjs"), "utf8");
   const names = ["enqueueFilmScanPreview", "filmScanJobDirectory", "saveFilmScanRollback",
     "cleanupFilmScanPartialCommit", "cleanupFilmScanJobAssets", "cleanupFilmScanJobAssetsNow",
-    "rerenderFilmScanFrame", "handleFilmScanCancel"];
+    "rerenderFilmScanFrame", "handleFilmScanCancel", "restoreBatchCover", "parseBoolean"];
   const declarations = names.map(name => {
     const match = source.match(new RegExp("^(?:async )?function " + name + "\\([\\s\\S]*?^}", "m"));
     assert.ok(match, name);
@@ -21,11 +21,14 @@ async function fixture(t, overrides = {}) {
     fsp: fs, path, FILM_SCAN_ROOT: root, URLSearchParams,
     console: { error() {} }, assertInside() {},
     ALBUM_PHOTO_FIELDS: "*", directusFileId: value => value,
+    withAlbumMutation: require("../src/task-limiter.cjs").createKeyedQueue(),
     directusRelationId: value => value, listFilmScanFrames: async () => [],
     listFilmScanSources: async () => [], directusRequest: async () => ({ data: [] }),
     filmScanCanceledError: () => new Error("canceled"),
     ...overrides
   });
+  // The ledger owns retry sequencing; image ownership is exercised by the library tests.
+  context.imageLibrary = { removeIfUnused: (token, id) => context.directusRequest(`/files/${id}`, token, { method: "DELETE" }) };
   vm.runInContext("let filmScanPreviewTail = Promise.resolve();\n" + declarations, context);
   return { api: context, root };
 }
@@ -162,4 +165,49 @@ test("cleanup without a token preserves an existing rollback ledger", async t =>
   await api.saveFilmScanRollback(1, { files: ["pending-file"] });
   assert.equal((await api.cleanupFilmScanJobAssets(null, 1, "offline")).filesDeleted, false);
   assert.deepEqual(JSON.parse(await fs.readFile(path.join(root, "1/rollback.json"), "utf8")).files, ["pending-file"]);
+});
+
+test("restart recovery undoes only the job's cover and preserves an editor's later choice", async t => {
+  for (const [name, initial, survivingPhotos, expected] of [
+    ["assigned cover", "rendered", [], null],
+    ["editor changed cover", "editor-choice", [], "editor-choice"],
+    ["another published photo uses the cover", "rendered", [{ id: 9, published: true, sdr_image: "rendered" }], "rendered"],
+  ]) {
+    await t.test(name, async t => {
+      let cover = initial;
+      const { api, root } = await fixture(t);
+      await api.saveFilmScanRollback(1, { cover: { albumId: "2", previous: null, assigned: "rendered" } });
+      await api.saveFilmScanRollback(1, { files: [], cover: null });
+      const { api: restarted } = await fixture(t, {
+        getAlbumById: async () => ({ cover_image: cover }), listAlbumPhotos: async () => survivingPhotos,
+        setAlbumCoverFile: async (token, albumId, value, expectedCurrent) => {
+          assert.equal(cover, expectedCurrent);
+          cover = value;
+        }
+      });
+      restarted.FILM_SCAN_ROOT = root;
+      await restarted.cleanupFilmScanPartialCommit("token", { id: 1 }, []);
+      assert.equal(cover, expected);
+      await assert.rejects(fs.access(path.join(root, "1/rollback.json")), { code: "ENOENT" });
+    });
+  }
+});
+
+test("an old film journal can restore its own allocated SDR cover", async t => {
+  let cover = "old-render";
+  let photo = { id: 5, album_id: 2, sdr_image: cover, upload_key: "old-batch" };
+  const { api } = await fixture(t, {
+    listFilmScanFrames: async () => [{ id: 8 }], listAlbumPhotos: async () => [],
+    getAlbumById: async () => ({ cover_image: cover }),
+    setAlbumCoverFile: async (token, albumId, value, expected) => { assert.equal(expected, cover); cover = value; },
+    directusRequest: async (route, token, options) => {
+      if (!options) return { data: photo ? [photo] : [] };
+      if (route === "/items/album_photos/5") photo = null;
+      return {};
+    },
+  });
+  await api.saveFilmScanRollback(1, { photos: [5], files: ["old-render"] });
+  await api.cleanupFilmScanPartialCommit("token", { id: 1, album_id: 2 });
+  assert.equal(photo, null);
+  assert.equal(cover, null);
 });

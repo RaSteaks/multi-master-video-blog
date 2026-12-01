@@ -1,5 +1,7 @@
 "use client";
 import Image from "next/image";
+import { ImageLibraryStatus } from "./ImageLibraryStatus";
+import { imageUsageText, type ImageUsage } from "@/lib/image-library";
 import { useDroppedFiles } from "@/lib/dropped-files";
 
 import {
@@ -100,9 +102,11 @@ export function FileDropZone({
 
 export function UploadPairEditor({
   pair,
+  token,
   value,
   onChange,
 }: {
+  token: string;
   pair: {
     key: string;
     sdr: File;
@@ -129,7 +133,9 @@ export function UploadPairEditor({
       </div>
       <div className="album-pair-copy">
         <strong>{pair.sdr.name}</strong>
+        <ImageLibraryStatus file={pair.sdr} scope="album" token={token} maxBytes={MAX_FILE_BYTES} />
         <small>{pair.hdr?.name ?? "无 HDR 文件"}</small>
+        {pair.hdr && <ImageLibraryStatus file={pair.hdr} scope="album" token={token} maxBytes={MAX_FILE_BYTES} />}
       </div>
       <label className="album-field">
         <span>说明</span>
@@ -260,7 +266,7 @@ export function AlbumPhotoUploader({
     setBusy(true);
     setProgress(0);
     try {
-      await uploadAlbumFormData(
+      const response = await uploadAlbumFormData<{ imageUsage?: ImageUsage }>(
         `/api/albums/${albumId}/photos`,
         token,
         formData,
@@ -268,7 +274,7 @@ export function AlbumPhotoUploader({
       );
       const message = `已上传 ${pairing.pairs.length} 张照片，其中 ${
         pairing.pairs.filter((pair) => pair.hdr).length
-      } 张带 HDR。`;
+      } 张带 HDR。${imageUsageText(response.imageUsage)}`;
       setSdrFiles([]);
       setHdrFiles([]);
       setMetadata({});
@@ -347,6 +353,7 @@ export function AlbumPhotoUploader({
               <UploadPairEditor
                 key={pair.key}
                 pair={pair}
+                token={token}
                 value={
                   metadata[pair.key] ?? {
                     caption: "",

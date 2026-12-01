@@ -57,13 +57,14 @@ const {
   validateFilmScanUpload
 } = require("./film-scan-utils.cjs");
 const { createDirectusClient } = require("./directus-client.cjs");
-const { createTaskLimiter } = require("./task-limiter.cjs");
+const { createTaskLimiter, createKeyedQueue } = require("./task-limiter.cjs");
 const { createVideoUploadStore } = require("./video-upload-store.cjs");
 const { createVideoStorage } = require("./video-storage.cjs");
 const { createContentArchive } = require("./content-archive.cjs");
 const { createCachedProbe } = require("./cached-probe.cjs");
 const { createAssetAuthorizer } = require("./asset-access.cjs");
 const { createAssetCache } = require("./asset-cache.cjs");
+const { createImageLibrary } = require("./image-library.cjs");
 const { createExternalProjects, EXTERNAL_PROJECT_FIELDS } = require("./external-projects.cjs");
 const { createContentOrder } = require("./content-order.cjs");
 const { canReadMedia } = require("./media-access.cjs");
@@ -242,6 +243,23 @@ const assetCache = createAssetCache({
 });
 const PUBLIC_ASSET_IDS = new Set(String(env.PUBLIC_ASSET_IDS || "")
   .split(",").map(value => value.trim()).filter(Boolean));
+const imageLibrary = createImageLibrary({
+  request: directusRequest, uploadFile: directusUploadFile, publicAssetIds: PUBLIC_ASSET_IDS,
+  storageLocations: sharedStorageConfig ? [fileStorageLocations.album, fileStorageLocations.article, "oss"] : undefined,
+  async fetchOriginal(token, id, method, signal) {
+    const timeout = AbortSignal.timeout(120_000);
+    const response = await fetchDirectusAsset(`${DIRECTUS_URL}/assets/${encodeURIComponent(id)}`,
+      token, {}, method, false, signal ? AbortSignal.any([signal, timeout]) : timeout);
+    if (response.ok) return response;
+    await response.body?.cancel();
+    // Directus 12 also returns 403 when the row survives a missing storage
+    // object. An unreadable candidate cannot be reused; other candidates can.
+    if ([403, 404].includes(response.status)) return null;
+    throw httpError(502, `Could not read original CMS image ${id} (HTTP ${response.status}).`);
+  }
+});
+const imageCheckSlots = createTaskLimiter({ concurrency: 2, maxPending: 12, waitMs: 15_000 });
+const withAlbumMutation = createKeyedQueue();
 // Limits are process-wide as well as per client; spoofed visitor IDs cannot evade them.
 const TRUST_PROXY = env.TRUST_PROXY === "true";
 const authorSessions = createAuthorSessions({ token: UPLOAD_API_TOKEN, trustProxy: TRUST_PROXY });
@@ -3712,15 +3730,48 @@ function ambiguousPostMutationError(cause) {
   return error;
 }
 
-async function rollbackDirectusFiles(token, fileIds) {
+async function rollbackDirectusFiles(token, fileIds, remove = imageLibrary.removeIfUnused) {
   for (const fileId of [...fileIds].reverse()) {
     try {
-      await directusRequest(`/files/${encodeURIComponent(fileId)}`, token, {
-        method: "DELETE"
-      });
+      await remove(token, fileId);
     } catch (error) {
       console.error(`[articles] Could not roll back Directus file ${fileId}: ${error.message}`);
     }
+  }
+}
+
+async function handleImageCheck(req, res, forArticle) {
+  res.setHeader("Cache-Control", "private, no-store");
+  if (forArticle) requireArticleAuth(req);
+  else requireAlbumAuth(req);
+  if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
+    throw httpError(415, "图片核对请求需要 JSON。");
+  }
+  const file = await readJsonBody(req, 1024);
+  if (!Number.isSafeInteger(file?.size) || file.size < 1 ||
+      (file.sha256 !== undefined && (typeof file.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(file.sha256)))) {
+    throw httpError(400, "图片大小或 SHA-256 无效。");
+  }
+  if (file.size > (forArticle ? MAX_ARTICLE_IMAGE_BYTES : MAX_ALBUM_IMAGE_BYTES)) throw httpError(413, "图片超过上传大小限制。");
+  if (!(forArticle ? ARTICLE_IMAGE_MIME_EXTENSIONS : SDR_IMAGE_MIME_EXTENSIONS).has(file.mimeType)) {
+    throw httpError(415, "此上传入口不支持该图片格式。");
+  }
+  const controller = new AbortController();
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]);
+  const disconnect = () => controller.abort();
+  res.once("close", disconnect);
+  let release;
+  try {
+    release = await imageCheckSlots.acquire({ signal });
+    sendJson(res, 200, await imageLibrary.check(await directusLogin(), file, signal));
+  } catch (error) {
+    // The author was already verified. A denied CMS field, e.g. during schema
+    // rollout, is a service failure and must not invalidate their session.
+    if ([401, 403].includes(error.directusHttpStatus)) throw httpError(502, "CMS 暂时无法核对图库。");
+    throw error;
+  } finally {
+    res.off("close", disconnect);
+    release?.();
   }
 }
 
@@ -3729,7 +3780,7 @@ async function handleArticleCreate(req, res) {
   let directusToken = null;
   let articleCommitted = false;
   let preserveUploadedFiles = false;
-  const uploadedFileIds = [];
+  const images = imageLibrary.batch();
 
   try {
     requireArticleAuth(req);
@@ -3759,28 +3810,24 @@ async function handleArticleCreate(req, res) {
 
     let coverImageId = directusFileId(existingPost?.cover_image);
     if (article.cover) {
-      coverImageId = await directusUploadFile(
+      coverImageId = await images.upload(
         directusToken,
         article.cover,
         `${article.title} cover`,
-        // Covers remain article-owned when replaced or removed but still referenced in Markdown.
-        { reconciliationTag: `article-image:${crypto.randomUUID()}` }
+        { reconciliationTag: `article-upload:${crypto.randomUUID()}` }
       );
-      uploadedFileIds.push(coverImageId);
     } else if (article.removeCover) {
       coverImageId = null;
     }
 
     const uploadedImages = [];
     for (const inlineImage of article.inlineImages) {
-      const fileId = await directusUploadFile(
+      const fileId = await images.upload(
         directusToken,
         inlineImage.file,
         inlineImage.alt || inlineImage.name || `${article.title} image`,
-        // Provenance is service-written metadata, never a grant inferred from Markdown text.
-        { reconciliationTag: `article-image:${crypto.randomUUID()}` }
+        { reconciliationTag: `article-upload:${crypto.randomUUID()}` }
       );
-      uploadedFileIds.push(fileId);
       uploadedImages.push({
         key: inlineImage.key,
         name: inlineImage.name,
@@ -3801,6 +3848,11 @@ async function handleArticleCreate(req, res) {
       category: article.category,
       published: article.published,
       updated_at: now,
+      // Directus applies this nested file update in the same transaction as
+      // the article. A rejected post cannot grant access to an album original.
+      ...(images.articleGrants.size ? { verified_uploads: {
+        update: [...images.articleGrants].map(id => ({ id, article_upload: true }))
+      } } : {}),
       ...(!article.articleId ? { created_at: now } : {})
     };
     const mutationPath = article.articleId
@@ -3862,6 +3914,7 @@ async function handleArticleCreate(req, res) {
       status: archivePending ? "partial" : "ok",
       ...(archivePending ? { archivePending: true } : {}),
       operation: article.articleId ? "updated" : "created",
+      imageUsage: images.usage(),
       article: {
         id: savedPost.id || article.articleId,
         title: savedPost.title || article.title,
@@ -3880,9 +3933,9 @@ async function handleArticleCreate(req, res) {
       directusToken &&
       !articleCommitted &&
       !preserveUploadedFiles &&
-      uploadedFileIds.length
+      images.created.size
     ) {
-      await rollbackDirectusFiles(directusToken, uploadedFileIds);
+      await rollbackDirectusFiles(directusToken, images.created, images.discard);
     }
 
     if (!res.headersSent) {
@@ -3896,6 +3949,7 @@ async function handleArticleCreate(req, res) {
       });
     }
   } finally {
+    await images.release(preserveUploadedFiles && !articleCommitted);
     if (parsed?.tempDir) {
       await fsp.rm(parsed.tempDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -4060,35 +4114,12 @@ function albumUploadTag(batchId, index, rendition) {
   return `album-upload:${batchId}:${index}:${rendition}`;
 }
 
-async function findAlbumPhotoBySdrFile(token, albumId, sdrFileId) {
+async function findAlbumPhotosByUploadKeys(token, albumId, keys) {
+  if (!keys.length) return [];
+  // A photo is a usage. Several rows in this album can share one original.
   const params = new URLSearchParams({
     "filter[album_id][_eq]": albumId,
-    "filter[sdr_image][_eq]": sdrFileId,
-    fields: ALBUM_PHOTO_FIELDS,
-    limit: "2"
-  });
-  const data = await directusRequest(
-    `/items/album_photos?${params.toString()}`,
-    token
-  );
-  const photos = Array.isArray(data.data) ? data.data : [];
-  if (photos.length > 1) {
-    throw httpError(
-      409,
-      `Multiple album photos reference SDR file ${sdrFileId}.`
-    );
-  }
-  return photos[0] || null;
-}
-
-async function findAlbumPhotosBySdrFiles(token, albumId, sdrFileIds) {
-  const uniqueIds = [...new Set(sdrFileIds.filter(Boolean).map(String))];
-  if (!uniqueIds.length) {
-    return [];
-  }
-  const params = new URLSearchParams({
-    "filter[album_id][_eq]": albumId,
-    "filter[sdr_image][_in]": uniqueIds.join(","),
+    "filter[upload_key][_in]": keys.join(","),
     fields: ALBUM_PHOTO_FIELDS,
     limit: "-1"
   });
@@ -4421,11 +4452,9 @@ async function downloadDirectusAssetToFile(token, fileId, targetPath) {
   await downloadToFile(response, targetPath, MAX_ALBUM_IMAGE_BYTES);
 }
 
-async function deleteDirectusFileSafely(token, fileId, context = "file") {
+async function deleteDirectusFileSafely(token, fileId, context = "file", remove = imageLibrary.removeIfUnused) {
   try {
-    await directusRequest(`/files/${encodeURIComponent(fileId)}`, token, {
-      method: "DELETE"
-    });
+    await remove(token, fileId);
     return null;
   } catch (error) {
     console.error(
@@ -4440,7 +4469,8 @@ async function rollbackAlbumUpload(
   albumId,
   photoIds,
   fileIds,
-  reconciliationTags = []
+  reconciliationTags,
+  removeFile
 ) {
   const reconciled = await reconcileAlbumBatchResources({
     photoIds,
@@ -4448,8 +4478,8 @@ async function rollbackAlbumUpload(
     reconciliationTags,
     findFileByTag: (tag) =>
       findDirectusFileByUploadTag(token, tag),
-    findPhotosBySdrFiles: (sdrFileIds) =>
-      findAlbumPhotosBySdrFiles(token, albumId, sdrFileIds)
+    findPhotosByUploadKeys: (keys) =>
+      findAlbumPhotosByUploadKeys(token, albumId, keys)
   });
 
   const errors = await rollbackAlbumBatch({
@@ -4461,10 +4491,7 @@ async function rollbackAlbumUpload(
         token,
         { method: "DELETE" }
       ),
-    deleteFile: (fileId) =>
-      directusRequest(`/files/${encodeURIComponent(fileId)}`, token, {
-        method: "DELETE"
-      })
+    deleteFile: (fileId) => removeFile(token, fileId)
   });
   const failures = [...reconciled.errors, ...errors];
   for (const failure of failures) {
@@ -4522,9 +4549,9 @@ function serializeManagedPhoto(photo) {
 async function createAlbumPhotoWithReconciliation(
   token,
   albumId,
-  sdrFileId,
   payload,
-  uploadKey
+  uploadKey,
+  images
 ) {
   try {
     const response = await directusRequest("/items/album_photos", token, {
@@ -4542,19 +4569,17 @@ async function createAlbumPhotoWithReconciliation(
     error.directusAmbiguous = true;
     throw error;
   } catch (error) {
+    if (error.committedRecord?.id) return error.committedRecord;
     if (error.directusAmbiguous) {
       try {
-        const reconciledPhoto = await findAlbumPhotoBySdrFile(
-          token,
-          albumId,
-          sdrFileId
-        );
+        const [reconciledPhoto] = await findAlbumPhotosByUploadKeys(token, albumId, [payload.upload_key]);
         if (reconciledPhoto) {
           return reconciledPhoto;
         }
       } catch (reconciliationError) {
         error.reconciliationError = reconciliationError;
       }
+      images.retainUnconfirmed([payload.sdr_image, payload.hdr_image]);
     }
     throw error;
   }
@@ -4565,14 +4590,15 @@ async function handleAlbumPhotoUpload(req, res, albumId) {
   let token = null;
   const batchId = crypto.randomUUID();
   const createdPhotoIds = [];
-  const uploadedFileIds = [];
+  const images = imageLibrary.batch();
   const reconciliationTags = [];
+  let coverChange;
 
   try {
     parsed = await parseAlbumMultipart(req);
     const uploads = await validateAlbumUpload(parsed);
     token = await directusLogin();
-    const album = await getAlbumById(token, albumId);
+    await getAlbumById(token, albumId);
     const existingPhotos = await listAlbumPhotos(token, albumId);
     const maxSortOrder = existingPhotos.reduce(
       (maximum, photo) =>
@@ -4586,33 +4612,31 @@ async function handleAlbumPhotoUpload(req, res, albumId) {
       const upload = uploads[index];
       const sdrUploadTag = albumUploadTag(batchId, index, "sdr");
       reconciliationTags.push(sdrUploadTag);
-      const sdrFileId = await directusUploadFile(
+      const sdrFileId = await images.upload(
         token,
         upload.sdr,
         upload.caption || upload.altText || upload.sdr.originalName,
         { reconciliationTag: sdrUploadTag, storageKind: "album" }
       );
-      uploadedFileIds.push(sdrFileId);
 
       let hdrFileId = null;
       if (upload.hdr) {
         const hdrUploadTag = albumUploadTag(batchId, index, "hdr");
         reconciliationTags.push(hdrUploadTag);
-        hdrFileId = await directusUploadFile(
+        hdrFileId = await images.upload(
           token,
           upload.hdr,
           `${upload.caption || upload.altText || upload.hdr.originalName} HDR`,
           { reconciliationTag: hdrUploadTag, storageKind: "album" }
         );
-        uploadedFileIds.push(hdrFileId);
       }
 
       const savedPhoto = await createAlbumPhotoWithReconciliation(
         token,
         albumId,
-        sdrFileId,
         {
           album_id: Number(albumId),
+          upload_key: sdrUploadTag,
           sdr_image: sdrFileId,
           hdr_image: hdrFileId,
           caption: upload.caption,
@@ -4625,56 +4649,39 @@ async function handleAlbumPhotoUpload(req, res, albumId) {
           created_at: now,
           updated_at: now
         },
-        upload.key
+        upload.key,
+        images
       );
       createdPhotoIds.push(savedPhoto.id);
       createdPhotos.push(savedPhoto);
     }
 
-    if (!directusFileId(album.cover_image)) {
-      const firstPublished = createdPhotos.find((photo) =>
-        parseBoolean(photo.published, false)
-      );
-      if (firstPublished) {
-        await directusRequest(
-          `/items/albums/${encodeURIComponent(albumId)}`,
-          token,
-          {
-            method: "PATCH",
-            body: {
-              cover_image: directusFileId(firstPublished.sdr_image),
-              updated_at: new Date().toISOString()
-            }
-          }
-        );
-      }
-    }
+    await assignBatchCover(token, albumId, createdPhotoIds, change => { coverChange = change; });
 
     sendJson(res, 201, {
       status: "ok",
       albumId: Number(albumId),
+      imageUsage: images.usage(),
       photos: createdPhotos.map(serializeManagedPhoto)
     });
   } catch (error) {
     if (
       token &&
       (createdPhotoIds.length ||
-        uploadedFileIds.length ||
+        images.created.size ||
         reconciliationTags.length)
     ) {
-      const cleanupFailures = await rollbackAlbumUpload(
-        token,
-        albumId,
-        createdPhotoIds,
-        uploadedFileIds,
-        reconciliationTags
-      );
+      const cleanupFailures = await withAlbumMutation(albumId, async () => {
+        if (coverChange) await restoreBatchCover(token, coverChange, createdPhotoIds);
+        return rollbackAlbumUpload(token, albumId, createdPhotoIds, [...images.created], reconciliationTags, images.discard);
+      });
       if (cleanupFailures.length) {
         error.cleanupFailures = cleanupFailures;
       }
     }
     throw error;
   } finally {
+    await images.release();
     if (parsed?.tempDir) {
       await fsp
         .rm(parsed.tempDir, { recursive: true, force: true })
@@ -4711,27 +4718,78 @@ function pickAlbumPhotoPatch(body) {
   return patch;
 }
 
-function firstPublishedCoverPhoto(photos, excludedPhotoId = null) {
-  return photos.find(
-    (photo) =>
-      String(photo.id) !== String(excludedPhotoId ?? "") &&
-      parseBoolean(photo.published, false) &&
-      directusFileId(photo.sdr_image)
-  ) || null;
+function remainingAlbumCover(photos, excludedPhotoId, currentCover) {
+  let first = null;
+  for (const photo of photos) {
+    if (String(photo.id) === String(excludedPhotoId) || !parseBoolean(photo.published, false)) continue;
+    const file = directusFileId(photo.sdr_image);
+    if (!file) continue;
+    // Another published photo can still supply this exact cover.
+    if (file === currentCover) return file;
+    first ??= file;
+  }
+  return first;
 }
 
-async function setAlbumCoverFile(token, albumId, fileId) {
-  await directusRequest(
-    `/items/albums/${encodeURIComponent(albumId)}`,
-    token,
-    {
-      method: "PATCH",
-      body: {
-        cover_image: fileId || null,
-        updated_at: new Date().toISOString()
-      }
+// File transfer and rendering run outside the album queue. Re-read both the
+// cover and eligible photos inside it before publishing any automatic cover.
+async function assignBatchCover(token, albumId, photoIds, recordChange) {
+  if (!photoIds.length) return;
+  await withAlbumMutation(String(albumId), async () => {
+    const previous = directusFileId((await getAlbumById(token, albumId)).cover_image);
+    if (previous) return;
+    const query = new URLSearchParams({ "filter[album_id][_eq]": albumId, "filter[id][_in]": photoIds.join(","),
+      "filter[published][_eq]": "true", fields: "sdr_image", sort: "sort_order,id", limit: "1" });
+    const [photo] = (await directusRequest(`/items/album_photos?${query}`, token)).data;
+    const assigned = directusFileId(photo?.sdr_image);
+    if (!assigned) return;
+    await recordChange({ albumId: String(albumId), previous, assigned });
+    await setAlbumCoverFile(token, albumId, assigned, previous);
+  });
+}
+
+// Called under the same album queue as manual cover edits and photo removals.
+async function restoreBatchCover(token, change, removedPhotoIds) {
+  const current = directusFileId((await getAlbumById(token, change.albumId)).cover_image);
+  if (current !== change.assigned) return;
+  const removed = new Set(removedPhotoIds.map(String));
+  const remaining = await listAlbumPhotos(token, change.albumId);
+  if (remaining.some(photo => !removed.has(String(photo.id)) && parseBoolean(photo.published, false) &&
+      directusFileId(photo.sdr_image) === current)) return;
+  await setAlbumCoverFile(token, change.albumId, change.previous, change.assigned);
+}
+
+async function setAlbumCoverFile(token, albumId, fileId, expected) {
+  const patch = { cover_image: fileId, updated_at: new Date().toISOString() };
+  try {
+    if (expected !== undefined) {
+      // Send the expected value to the CMS too, so an intervening Data Studio
+      // edit is respected when applying or undoing an automatic assignment.
+      const filter = { id: { _eq: albumId }, cover_image: expected === null ? { _null: true } : { _eq: expected } };
+      const { data } = await directusRequest("/items/albums?fields=id,cover_image", token, {
+        method: "PATCH", body: { query: { filter }, data: patch }
+      });
+      return data.length > 0;
     }
-  );
+    await directusRequest(`/items/albums/${encodeURIComponent(albumId)}`, token, {
+      method: "PATCH", body: patch
+    });
+    return true;
+  } catch (error) {
+    // A lost cover response can follow a committed photo batch. Confirm the
+    // assignment before rolling back photos that now supply the album cover.
+    if (!error.directusAmbiguous) throw error;
+    const saved = Array.isArray(error.committedRecord) ? error.committedRecord[0] : error.committedRecord;
+    const album = saved || await getAlbumById(token, albumId);
+    const current = directusFileId(album.cover_image);
+    if (current !== fileId) {
+      if (expected !== undefined && current !== expected) return false;
+      throw error;
+    }
+    // A lost response bypassed the successful-write archive hook.
+    await contentArchive.after({ collection: "albums", method: "PATCH" }, album);
+    return true;
+  }
 }
 
 async function handleAlbumPhotoPatch(req, res, albumId, photoId) {
@@ -4762,14 +4820,10 @@ async function handleAlbumPhotoPatch(req, res, albumId, photoId) {
     const photoSdr = directusFileId(photo.sdr_image);
     if (!nextPublished && currentCover === photoSdr) {
       const photos = await listAlbumPhotos(token, albumId);
-      const replacement = firstPublishedCoverPhoto(photos, photoId);
-      await setAlbumCoverFile(
-        token,
-        albumId,
-        directusFileId(replacement?.sdr_image)
-      );
+      const replacement = remainingAlbumCover(photos, photoId, currentCover);
+      if (replacement !== currentCover) await setAlbumCoverFile(token, albumId, replacement, currentCover);
     } else if (nextPublished && !currentCover) {
-      await setAlbumCoverFile(token, albumId, photoSdr);
+      await setAlbumCoverFile(token, albumId, photoSdr, null);
     }
   } catch (error) {
     if (
@@ -4804,6 +4858,7 @@ async function handleAlbumPhotoPatch(req, res, albumId, photoId) {
 async function handleAlbumPhotoHdrUpload(req, res, albumId, photoId) {
   let parsed = null;
   let token = null;
+  const images = imageLibrary.batch();
   let uploadedHdrFileId = null;
   let hdrCommitted = false;
   let preserveUploadedFile = false;
@@ -4873,7 +4928,7 @@ async function handleAlbumPhotoHdrUpload(req, res, albumId, photoId) {
 
     const reconciliationTag =
       `album-hdr:${albumId}:${photoId}:${crypto.randomUUID()}`;
-    uploadedHdrFileId = await directusUploadFile(
+    uploadedHdrFileId = await images.upload(
       token,
       hdrUpload,
       `${photo.caption || photo.alt_text || hdrUpload.originalName} HDR`,
@@ -4945,6 +5000,7 @@ async function handleAlbumPhotoHdrUpload(req, res, albumId, photoId) {
         });
       }
     } catch (error) {
+      if (error.directusAmbiguous && !error.committedRecord) preserveUploadedFile = true;
       if (renditionKind === "pq") {
         await directusRequest(`/items/album_photos/${photoId}`, token, {
           method: "PATCH",
@@ -4979,6 +5035,7 @@ async function handleAlbumPhotoHdrUpload(req, res, albumId, photoId) {
 
     sendJson(res, cleanupFailure ? 202 : 200, {
       status: cleanupFailure ? "partial" : "ok",
+      imageUsage: images.usage(),
       photo: serializeManagedPhoto(savedPhoto),
       cleanupRequired: Boolean(cleanupFailure),
       orphanFileIds: cleanupFailure ? [cleanupFailure.fileId] : []
@@ -4986,18 +5043,19 @@ async function handleAlbumPhotoHdrUpload(req, res, albumId, photoId) {
   } catch (error) {
     if (
       token &&
-      uploadedHdrFileId &&
+      images.created.has(uploadedHdrFileId) &&
       !hdrCommitted &&
       !preserveUploadedFile
     ) {
       await deleteDirectusFileSafely(
         token,
         uploadedHdrFileId,
-        "uncommitted manual HDR upload"
+        "uncommitted manual HDR upload", images.discard
       );
     }
     throw error;
   } finally {
+    await images.release(preserveUploadedFile && !hdrCommitted);
     if (parsed?.tempDir) {
       await fsp
         .rm(parsed.tempDir, { recursive: true, force: true })
@@ -5015,16 +5073,14 @@ async function handleAlbumPhotoDelete(res, albumId, photoId) {
   ]);
   const originalCover = directusFileId(album.cover_image);
   const photoSdr = directusFileId(photo.sdr_image);
+  let replacement = originalCover;
   let coverChanged = false;
 
   if (originalCover === photoSdr) {
-    const replacement = firstPublishedCoverPhoto(photos, photoId);
-    await setAlbumCoverFile(
-      token,
-      albumId,
-      directusFileId(replacement?.sdr_image)
-    );
-    coverChanged = true;
+    replacement = remainingAlbumCover(photos, photoId, originalCover);
+    if (replacement !== originalCover) {
+      coverChanged = await setAlbumCoverFile(token, albumId, replacement, originalCover);
+    }
   }
 
   try {
@@ -5035,13 +5091,16 @@ async function handleAlbumPhotoDelete(res, albumId, photoId) {
     );
   } catch (error) {
     if (coverChanged) {
-      await setAlbumCoverFile(token, albumId, originalCover).catch(
-        (rollbackError) => {
-          console.error(
-            `[albums] Could not restore album ${albumId} cover: ${rollbackError.message}`
-          );
+      try {
+        // A missing DELETE response can follow an actual deletion. Restore
+        // only when the photo still exists and the replacement is still ours.
+        const surviving = await listAlbumPhotos(token, albumId);
+        if (surviving.some(row => String(row.id) === String(photoId) && parseBoolean(row.published, false))) {
+          await setAlbumCoverFile(token, albumId, originalCover, replacement);
         }
-      );
+      } catch (rollbackError) {
+        console.error(`[albums] Could not restore album ${albumId} cover: ${rollbackError.message}`);
+      }
     }
     throw error;
   }
@@ -5076,7 +5135,7 @@ async function handleAlbumPhotoDelete(res, albumId, photoId) {
       cleanupRequired: true,
       orphanFileIds: cleanupFailures.map((failure) => failure.fileId),
       message:
-        "The photo record was deleted, but one or more image files require manual cleanup."
+        "The photo was deleted. Verify the remaining files' CMS references before manual cleanup."
     });
     return;
   }
@@ -5563,11 +5622,11 @@ function filmScanJobDirectory(jobId) {
   return jobDir;
 }
 
-function cleanupFilmScanJobAssets(token, jobId, context) {
-  return enqueueFilmScanPreview(() => cleanupFilmScanJobAssetsNow(token, jobId, context));
+function cleanupFilmScanJobAssets(token, jobId, context, removeFile) {
+  return enqueueFilmScanPreview(() => cleanupFilmScanJobAssetsNow(token, jobId, context, removeFile));
 }
 
-async function cleanupFilmScanJobAssetsNow(token, jobId, context) {
+async function cleanupFilmScanJobAssetsNow(token, jobId, context, removeFile) {
   if (!token) {
     try {
       await fsp.access(path.join(filmScanJobDirectory(jobId), "rollback.json"));
@@ -5575,7 +5634,7 @@ async function cleanupFilmScanJobAssetsNow(token, jobId, context) {
     } catch (error) { if (error.code !== "ENOENT") throw error; }
   }
   if (token) {
-    try { await cleanupFilmScanPartialCommit(token, { id: jobId }); }
+    try { await cleanupFilmScanPartialCommit(token, { id: jobId }, null, removeFile); }
     catch (error) {
       console.error(`[film-scan] Rollback for job ${jobId} retained for retry: ${error.message}`);
       return { filesDeleted: false, metadataDeleted: false };
@@ -6850,7 +6909,11 @@ async function handleFilmScanCommit(req, res, albumId, jobId) {
 
   const createdPhotoIds = [];
   const createdRenditionIds = [];
-  const uploadedFileIds = [];
+  const images = imageLibrary.batch();
+  const batchId = crypto.randomUUID();
+  const saveRollback = () => saveFilmScanRollback(jobId, {
+    photos: createdPhotoIds, renditions: createdRenditionIds, files: [...images.created], cover: null
+  });
   const warnings = jsonArray(job.warnings);
   const analysisBySource = new Map();
   const controller = registerFilmScanController(jobId);
@@ -6987,54 +7050,15 @@ async function handleFilmScanCommit(req, res, albumId, jobId) {
       }
 
       const title = `${job.film_stock} ${prefix}`;
-      const sdrFileId = await directusUploadFile(
-        token,
-        {
-          tempPath: sdrPath,
-          filename: `${prefix}.jpg`,
-          mimeType: "image/jpeg"
-        },
-        title,
-        { storageKind: "album" }
-      );
-      uploadedFileIds.push(sdrFileId);
-      await saveFilmScanRollback(jobId, {
-        photos: createdPhotoIds, renditions: createdRenditionIds, files: uploadedFileIds
-      });
-      let pqFileId = null;
-      let hlgFileId = null;
-      if (pqPath) {
-        pqFileId = await directusUploadFile(
-          token,
-          {
-            tempPath: pqPath,
-            filename: `${prefix}-pq.avif`,
-            mimeType: "image/avif"
-          },
-          `${title} PQ`,
-          { storageKind: "album" }
-        );
-        uploadedFileIds.push(pqFileId);
-        await saveFilmScanRollback(jobId, {
-          photos: createdPhotoIds, renditions: createdRenditionIds, files: uploadedFileIds
-        });
+      async function saveRendition(tempPath, filename, mimeType, label, kind) {
+        const id = await images.upload(token, { tempPath, filename, mimeType, size: (await fsp.stat(tempPath)).size },
+          label, { storageKind: "album", reconciliationTag: albumUploadTag(batchId, index, kind) });
+        await saveRollback();
+        return id;
       }
-      if (hlgPath) {
-        hlgFileId = await directusUploadFile(
-          token,
-          {
-            tempPath: hlgPath,
-            filename: `${prefix}-hlg.avif`,
-            mimeType: "image/avif"
-          },
-          `${title} HLG`,
-          { storageKind: "album" }
-        );
-        uploadedFileIds.push(hlgFileId);
-        await saveFilmScanRollback(jobId, {
-          photos: createdPhotoIds, renditions: createdRenditionIds, files: uploadedFileIds
-        });
-      }
+      const sdrFileId = await saveRendition(sdrPath, `${prefix}.jpg`, "image/jpeg", title, "sdr");
+      const pqFileId = pqPath ? await saveRendition(pqPath, `${prefix}-pq.avif`, "image/avif", `${title} PQ`, "pq") : null;
+      const hlgFileId = hlgPath ? await saveRendition(hlgPath, `${prefix}-hlg.avif`, "image/avif", `${title} HLG`, "hlg") : null;
 
       const now = new Date().toISOString();
       const published = Object.hasOwn(body, "published")
@@ -7047,6 +7071,7 @@ async function handleFilmScanCommit(req, res, albumId, jobId) {
             album_id: Number(albumId),
             sdr_image: sdrFileId,
             hdr_image: pqFileId,
+            upload_key: albumUploadTag(batchId, index, "sdr"),
             caption: `${job.film_stock} · ${job.process.toUpperCase()}`,
             alt_text: `${job.film_stock} 胶片扫描`,
             hdr_transfer: pqFileId ? "pq" : null,
@@ -7065,9 +7090,7 @@ async function handleFilmScanCommit(req, res, albumId, jobId) {
         })
       ).data;
       createdPhotoIds.push(photo.id);
-      await saveFilmScanRollback(jobId, {
-        photos: createdPhotoIds, renditions: createdRenditionIds, files: uploadedFileIds
-      });
+      await saveRollback();
       const renditions = [
         {
           kind: "sdr",
@@ -7116,9 +7139,7 @@ async function handleFilmScanCommit(req, res, albumId, jobId) {
           })
         ).data;
         createdRenditionIds.push(created.id);
-        await saveFilmScanRollback(jobId, {
-          photos: createdPhotoIds, renditions: createdRenditionIds, files: uploadedFileIds
-        });
+        await saveRollback();
       }
       await directusRequest(`/items/film_scan_frames/${frame.id}`, token, {
         method: "PATCH",
@@ -7140,17 +7161,8 @@ async function handleFilmScanCommit(req, res, albumId, jobId) {
     ).data?.status;
     if (stateBeforeCommit === "canceled") throw filmScanCanceledError();
     throwIfFilmScanAborted(signal);
-    const album = await getAlbumById(token, albumId);
-    if (!directusFileId(album.cover_image) && createdPhotoIds[0]) {
-      const first = await getAlbumPhoto(token, albumId, createdPhotoIds[0]);
-      await directusRequest(`/items/albums/${albumId}`, token, {
-        method: "PATCH",
-        body: {
-          cover_image: directusFileId(first.sdr_image),
-          updated_at: new Date().toISOString()
-        }
-      });
-    }
+    // Write ahead of the CMS mutation so restart recovery can also undo it.
+    await assignBatchCover(token, albumId, createdPhotoIds, cover => saveFilmScanRollback(jobId, { cover }));
     throwIfFilmScanAborted(signal);
     job = await updateFilmScanJob(token, jobId, {
       status: "committed",
@@ -7165,9 +7177,8 @@ async function handleFilmScanCommit(req, res, albumId, jobId) {
       createdPhotoIds: createdPhotoIds.map(Number)
     });
   } catch (error) {
-    await saveFilmScanRollback(jobId, {
-      photos: createdPhotoIds, renditions: createdRenditionIds, files: uploadedFileIds
-    });
+    if (error.directusAmbiguous && !error.committedRecord) images.retainUnconfirmed();
+    await saveRollback();
     await updateFilmScanJob(
       token,
       jobId,
@@ -7178,10 +7189,12 @@ async function handleFilmScanCommit(req, res, albumId, jobId) {
     await cleanupFilmScanJobAssets(
       token,
       jobId,
-      error.filmScanCanceled ? "rendering canceled" : "rendering failed"
+      error.filmScanCanceled ? "rendering canceled" : "rendering failed",
+      images.discard
     );
     throw error;
   } finally {
+    await images.release();
     releaseFilmScanController(jobId, controller);
     await fsp.rm(workDir, { recursive: true, force: true }).catch(() => {});
   }
@@ -7203,6 +7216,9 @@ async function saveFilmScanRollback(jobId, resources) {
   try { previous = JSON.parse(await fsp.readFile(filename, "utf8")); }
   catch (error) { if (error.code !== "ENOENT") throw error; }
   const ledger = {};
+  if (Object.hasOwn(previous, "cover") || Object.hasOwn(resources, "cover")) {
+    ledger.cover = resources.cover ?? previous.cover ?? null;
+  }
   for (const kind of ["photos", "renditions", "files"]) {
     ledger[kind] = [...new Set([...(previous[kind] || []), ...(resources[kind] || [])].map(String))];
   }
@@ -7211,17 +7227,24 @@ async function saveFilmScanRollback(jobId, resources) {
   return ledger;
 }
 
-async function cleanupFilmScanPartialCommit(token, job, providedFrames = null) {
+async function cleanupFilmScanPartialCommit(token, job, providedFrames = null, removeFile = imageLibrary.removeIfUnused) {
   const frames = providedFrames || (await listFilmScanFrames(token, job.id));
   const resources = { photos: [], renditions: [], files: [] };
+  let albumId = directusRelationId(job.album_id);
+  const frameOriginals = new Set();
   if (frames.length) {
     const params = new URLSearchParams({
       "filter[film_scan_frame_id][_in]": frames.map(frame => String(frame.id)).join(","),
-      fields: ALBUM_PHOTO_FIELDS, limit: "-1"
+      fields: ALBUM_PHOTO_FIELDS + ",upload_key", limit: "-1"
     });
     const photos = (await directusRequest(`/items/album_photos?${params}`, token)).data;
     for (const photo of Array.isArray(photos) ? photos : []) {
+      albumId ??= directusRelationId(photo.album_id);
+      frameOriginals.add(directusFileId(photo.sdr_image));
       resources.photos.push(photo.id);
+      // New jobs journal each allocation before creating its photo. Only legacy
+      // photos need file discovery; a new photo may have borrowed its originals.
+      if (photo.upload_key) continue;
       resources.files.push(...[
         directusFileId(photo.sdr_image), directusFileId(photo.hdr_image),
         ...(Array.isArray(photo.renditions) ? photo.renditions.map(r => directusFileId(r.file)) : [])
@@ -7231,14 +7254,33 @@ async function cleanupFilmScanPartialCommit(token, job, providedFrames = null) {
   // Persist file IDs before deleting their owning records; retain this ledger on any failure.
   const ledger = await saveFilmScanRollback(job.id, resources);
   const filename = path.join(filmScanJobDirectory(job.id), "rollback.json");
+  // Pre-upgrade journals tracked allocated files but no cover. Only an ID
+  // allocated by this job could not have been the album's pre-job cover.
+  if (!Object.hasOwn(ledger, "cover") && albumId && frameOriginals.size && ledger.files.length) {
+    await withAlbumMutation(String(albumId), async () => {
+      const assigned = directusFileId((await getAlbumById(token, albumId)).cover_image);
+      if (!frameOriginals.has(assigned) || !ledger.files.includes(assigned)) return;
+      ledger.cover = { albumId: String(albumId), previous: null, assigned };
+      await saveFilmScanRollback(job.id, { cover: ledger.cover });
+    });
+  }
   for (const [kind, prefix] of [
     ["renditions", "/items/album_photo_renditions/"],
     ["photos", "/items/album_photos/"],
     ["files", "/files/"]
   ]) {
+    if (kind === "files" && ledger.cover) {
+      const change = ledger.cover;
+      await withAlbumMutation(change.albumId, () => restoreBatchCover(token, change, []));
+      ledger.cover = null;
+      await fsp.writeFile(filename + ".tmp", JSON.stringify(ledger));
+      await fsp.rename(filename + ".tmp", filename);
+    }
     for (const id of [...ledger[kind]].reverse()) {
-      try { await directusRequest(prefix + encodeURIComponent(id), token, { method: "DELETE" }); }
-      catch (error) { if (error.directusHttpStatus !== 404) throw error; }
+      try {
+        if (kind === "files") await removeFile(token, id);
+        else await directusRequest(prefix + encodeURIComponent(id), token, { method: "DELETE" });
+      } catch (error) { if (error.directusHttpStatus !== 404) throw error; }
       ledger[kind] = ledger[kind].filter(value => value !== id);
       await fsp.writeFile(filename + ".tmp", JSON.stringify(ledger));
       await fsp.rename(filename + ".tmp", filename);
@@ -7518,20 +7560,17 @@ async function handleAlbumRouteNow(req, res, url) {
         "photo id"
       );
       if (req.method === "PATCH") {
-        await handleAlbumPhotoPatch(req, res, albumId, photoId);
+        await withAlbumMutation(albumId, () => handleAlbumPhotoPatch(req, res, albumId, photoId));
       } else {
-        await handleAlbumPhotoDelete(res, albumId, photoId);
+        await withAlbumMutation(albumId, () => handleAlbumPhotoDelete(res, albumId, photoId));
       }
       return;
     }
 
     match = pathname.match(/^\/albums\/([^/]+)\/cover$/);
     if (req.method === "PUT" && match) {
-      await handleAlbumCover(
-        req,
-        res,
-        normalizeAlbumId(decodeURIComponent(match[1]))
-      );
+      const albumId = normalizeAlbumId(decodeURIComponent(match[1]));
+      await withAlbumMutation(albumId, () => handleAlbumCover(req, res, albumId));
       return;
     }
 
@@ -8452,6 +8491,11 @@ async function handleRequest(req, res) {
 
   if (req.method === "GET" && url.pathname === "/uploads/video-projects") {
     await handleVideoUploadProjects(req, res, url);
+    return;
+  }
+
+  if (req.method === "POST" && ["/articles/image-check", "/albums/image-check"].includes(url.pathname)) {
+    await handleImageCheck(req, res, url.pathname === "/articles/image-check");
     return;
   }
 

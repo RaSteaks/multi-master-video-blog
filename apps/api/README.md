@@ -122,7 +122,27 @@ Form fields:
 - `inlineImages`: repeated inline image files
 - `inlineImageManifest`: JSON array in the same order as `inlineImages`, with `{ "key", "name", "alt" }` entries
 
-Place `article-image://<key>` in the generated Markdown image form `![alt](article-image://<key>)`. After uploading each image to Directus `/files`, the API replaces only that image target with `/api/assets/<directus-file-id>` before creating or updating the `posts` item. Text inside fenced or inline code is left unchanged. A missing, duplicate, unknown, or unused manifest key rejects the request.
+Place `article-image://<key>` in the generated Markdown image form `![alt](article-image://<key>)`. The API resolves each validated file to a Directus file ID and replaces the image target with `/api/assets/<directus-file-id>` before saving the post. Text inside fenced or inline code is left unchanged. A missing, duplicate, unknown, or unused manifest key rejects the request.
+
+### Reusing existing images
+
+When an author selects an article cover, Markdown attachment or album SDR/HDR file, the editor shows its library status beside the selection. It sends `size`, `mimeType` and a full-file `sha256` to `POST /articles/image-check` or `POST /albums/image-check` using the editor's credentials. The read-only response reports `exists`. For files of 8 MiB or more the browser can first send only size and type. The server returns `{ "exists": false }` when the index rules out a match, or `{ "needsHash": true }` to request the streamed SHA-256 comparison. Only a verified digest produces a positive result. Legacy originals participate in the same lookup.
+
+Saving still sends the original file for validation. The successful response includes `imageUsage` with the number of originals created and the number of supplied files that reused an original. This includes reuse within one submission. Authors can continue saving while a check is pending or unavailable.
+
+Article covers, Markdown images, album photos, manual HDR replacements and published film-scan renditions share the same original when their bytes match. Each photo keeps its own caption, alternative text, order and publication state. An article may use the same file for both its cover and several Markdown images.
+
+The API looks up originals of the same MIME type and byte length, then compares SHA-256 digests. Older uploads acquire a fingerprint on demand. A cached digest match also requires a readable original at the Directus asset endpoint. Missing or inaccessible candidates are skipped, so a new upload can supply a working original. A CMS file replacement changes the original for every use of that ID. Uploading a re-encoded or edited copy through the article or album form gives those different bytes their own identity. Existing duplicate IDs keep their current references and URLs.
+
+On an existing CMS, apply the additional fields and file-size index from the repository root before restarting the updated API.
+
+```sh
+node scripts/setup-directus-schema.cjs --image-reuse-only
+```
+
+Full schema setup and Manager's schema upgrade include the same changes. Run the targeted upgrade again on installations that already have image fingerprints but predate transactional article grants. A restricted publishing account needs access to `directus_files.image_fingerprint`, `directus_files.article_upload`, `directus_files.article_origin`, `posts.verified_uploads` and `album_photos.upload_key`. Directus updates each newly verified file through the nested post write. The article and the permission to read its image commit together.
+
+Before physically deleting an original, the API checks the full Directus relation catalog, including user avatars, project branding, custom file fields and Markdown references. Directus filters schema and row queries for non-admin accounts. When the service cannot prove complete visibility it retains the file and reports pending cleanup. Album cover decisions run sequentially for each album. Film jobs journal automatic cover changes so cancellation or restart can restore the prior cover while respecting subsequent edits.
 
 During an update, slug uniqueness checks exclude `articleId`. Without a new `cover`, the existing cover is retained unless `removeCover=true`. Sending both a new `cover` and `removeCover=true` is rejected.
 
@@ -133,6 +153,7 @@ Successful creates return HTTP 201; successful updates return HTTP 200. Both use
 ```json
 {
   "status": "ok",
+  "imageUsage": { "created": 1, "reused": 0 },
   "article": {
     "id": 42,
     "title": "Example",
@@ -180,11 +201,13 @@ Defaults are 24 photos and 256 MiB per file, including manual HDR uploads.
 Override them with `MAX_ALBUM_PHOTOS` and `MAX_ALBUM_IMAGE_BYTES`.
 There is no aggregate request/batch byte cap; `MAX_ALBUM_UPLOAD_BYTES` is no
 longer used and health diagnostics report `albumLimits.requestBytes: null`.
-Album files receive a unique reconciliation tag.
-If Directus commits a file or photo but loses the response, the API resolves
-the tag and SDR relation before rollback, then removes photo records first and
-files second. Photo deletion returns HTTP 202 with `cleanupRequired` and
-`orphanFileIds` if the record is gone but one or more file deletions fail.
+Each new upload receives a reconciliation tag. Each photo in a multipart batch
+also stores its own unique upload key. If a write loses its response, the API
+can identify that specific photo even when several rows use the same SDR file.
+Rollback removes the batch's photo rows first. Before removing a file, the API
+checks for other uses, including draft Markdown, covers, HDR renditions, site
+backgrounds and pending uploads. Photo deletion returns HTTP 202 with
+`cleanupRequired` and `orphanFileIds` if cleanup needs another attempt.
 
 Original assets are available at `/api/assets/:id` only when referenced by
 published content, site backgrounds, or explicit operator `PUBLIC_ASSET_IDS`

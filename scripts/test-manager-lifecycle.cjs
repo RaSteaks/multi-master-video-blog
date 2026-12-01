@@ -271,6 +271,21 @@ test("HTTP health timeout aborts an unresponsive server", async () => {
   }
 });
 
+test("Web status polling skips the page render while startup checks the homepage", async t => {
+  const requests = [];
+  const server = require("node:http").createServer((req, res) => {
+    requests.push([req.method, req.url]);
+    res.writeHead(200).end();
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); return new Promise(resolve => server.close(resolve)); });
+  const { run } = harness();
+  run(`serviceMap.get("web").healthUrl = "http://127.0.0.1:${server.address().port}/"`);
+  assert.equal((await run('pollServiceHealth(serviceMap.get("web"))')).ok, true);
+  assert.equal((await run('waitForProcessHealth(serviceMap.get("web"))')).ok, true);
+  assert.deepEqual(requests, [["HEAD", "/favicon.ico"], ["GET", "/"]]);
+});
+
 test("rendered browser script parses and uses persistent feedback", () => {
   const { html } = require("./manager-dashboard.cjs");
   const page = html();

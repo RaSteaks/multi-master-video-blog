@@ -150,7 +150,8 @@ services:
       api: { condition: service_healthy }
     volumes: ["about-content:/app/apps/web/content"]
     healthcheck:
-      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      # A static HEAD checks the Web process without rendering the CMS-backed home page.
+      test: [CMD, node, -e, "require('node:http').request('http://127.0.0.1:3000/favicon.ico',{method:'HEAD'},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1)).end()"]
       interval: 30s
       timeout: 10s
       retries: 3

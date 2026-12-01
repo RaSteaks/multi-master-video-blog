@@ -715,6 +715,11 @@ const analyticsEventTypes = [
 ];
 
 const fields = {
+  directus_files: [
+    hiddenStringField("image_fingerprint", { maxLength: 128 }),
+    { ...booleanField("article_upload"), meta: { interface: "boolean", hidden: true } },
+    hiddenJunctionField("article_origin", "integer")
+  ],
   external_projects: [
     stringField("title", true, { maxLength: 120 }),
     stringField("description", false, { maxLength: 300 }),
@@ -743,6 +748,7 @@ const fields = {
     hiddenJunctionField("directus_files_id", "uuid")
   ],
   posts: [
+    { field: "verified_uploads", type: "alias", meta: { special: ["o2m"], hidden: true }, schema: null },
     stringField("title", true),
     stringField("slug", true, { unique: true }),
     textField("content", { markdown: true }),
@@ -843,6 +849,7 @@ const fields = {
     aliasO2mField("film_scan_jobs", ["film_stock", "scanner", "status", "progress"])
   ],
   album_photos: [
+    hiddenStringField("upload_key", { unique: true, maxLength: 96 }),
     integerField("album_id", { required: true }),
     fileField("sdr_image", { required: true }),
     fileField("hdr_image"),
@@ -1018,7 +1025,7 @@ function fileRelation(collection, field, options = {}) {
   };
 }
 
-function itemRelation(collection, field, relatedCollection) {
+function itemRelation(collection, field, relatedCollection, oneField = null) {
   return {
     collection,
     field,
@@ -1027,7 +1034,7 @@ function itemRelation(collection, field, relatedCollection) {
       many_collection: collection,
       many_field: field,
       one_collection: relatedCollection,
-      one_field: null,
+      one_field: oneField,
       one_deselect_action: "nullify"
     },
     schema: {
@@ -1041,7 +1048,11 @@ function itemRelation(collection, field, relatedCollection) {
   };
 }
 
+// A nested file promotion is committed by Directus together with its owning
+// post. Deleting that post nulls the origin without deleting a shared file.
+const articleOriginRelation = itemRelation("directus_files", "article_origin", "posts", "verified_uploads");
 const relations = [
+  articleOriginRelation,
   fileRelation("external_projects", "cover_image"),
   fileRelation("site_settings", "background_image"),
   {
@@ -1617,6 +1628,24 @@ async function verifyVideoSourceFormat(token) {
   console.log("video_masters.source_format is ready for video detail requests.");
 }
 
+async function ensureImageSizeIndex(token) {
+  // Legacy files have no digest. The size index narrows candidate reads before
+  // either storage backend needs to stream an original.
+  const field = "/fields/directus_files/filesize";
+  if ((await request(field, { token })).data.schema.is_indexed) return;
+  const result = await request(field + "?concurrentIndexCreation=true", {
+    token, method: "PATCH", body: { schema: { is_indexed: true } }
+  });
+  if (!result.data.schema.is_indexed) throw new Error("Directus file size index was not created.");
+}
+
+async function verifyArticleGrantRelation(token) {
+  const { data } = await request("/relations/directus_files/article_origin", { token });
+  if (data?.related_collection !== "posts" || data.meta?.one_field !== "verified_uploads" || data.schema?.on_delete !== "SET NULL") {
+    throw new Error("The article file relation must link posts.verified_uploads to directus_files.article_origin with ON DELETE SET NULL.");
+  }
+}
+
 // Older schemas stored a bare operator. Directus expects a field-keyed filter;
 // the bare regex recurses into string characters during every singleton update.
 async function repairSiteColorValidation(token) {
@@ -1635,11 +1664,21 @@ async function repairSiteColorValidation(token) {
 
 async function main() {
   const args = process.argv.slice(2);
-  const narrow = ["--video-source-format-only", "--external-projects-only", "--content-order-only", "--project-layouts-only", "--upgrade-only"];
+  const narrow = ["--video-source-format-only", "--external-projects-only", "--content-order-only", "--project-layouts-only", "--image-reuse-only", "--upgrade-only"];
   if (args.length > 1 || args.some((arg) => !narrow.includes(arg))) {
-    throw new Error("Usage: node scripts/setup-directus-schema.cjs [--video-source-format-only | --external-projects-only | --content-order-only | --project-layouts-only | --upgrade-only]");
+    throw new Error(`Usage: node scripts/setup-directus-schema.cjs [${narrow.join(" | ")}]`);
   }
   const token = await login();
+
+  if (args.includes("--image-reuse-only")) {
+    for (const field of fields.directus_files) await ensureField(token, "directus_files", field);
+    await ensureField(token, "posts", fields.posts.find(field => field.field === "verified_uploads"));
+    await ensureRelation(token, articleOriginRelation);
+    await verifyArticleGrantRelation(token);
+    await ensureField(token, "album_photos", fields.album_photos.find(field => field.field === "upload_key"));
+    await ensureImageSizeIndex(token);
+    return;
+  }
 
   if (args.includes("--project-layouts-only")) {
     for (const name of ["group_name", "card_columns", "card_rows"]) {
@@ -1689,10 +1728,12 @@ async function main() {
 
   await ensureFilmResourceBlockedStatus(token);
   await ensureFilmScanSourceSizeType(token);
+  await ensureImageSizeIndex(token);
 
   for (const relation of relations) {
     await ensureRelation(token, relation);
   }
+  await verifyArticleGrantRelation(token);
 
   await repairSiteColorValidation(token);
   await verifyVideoSourceFormat(token);

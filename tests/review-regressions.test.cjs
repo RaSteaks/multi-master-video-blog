@@ -128,6 +128,7 @@ test("maintenance blocks while an article is uploading or cleaning up, even afte
   const slots = createTaskLimiter(), responses = [];
   const api = vm.createContext({ URL, HOST: "127.0.0.1", PORT: 8060,
     activeWriteRequests: 0, maintenanceMode: false,
+    imageLibrary: require("../apps/api/src/image-library.cjs").createImageLibrary({}),
     requireUploadAuth() {}, requireArticleAuth() {}, readJsonBody: async () => ({ enabled: true }),
     drainFilmScanQueue() {}, sendJson: (res, status, body) => { responses.push({ status, body }); res.emit("close"); },
     parseArticleMultipart: () => new Promise(resolve => { finishUpload = resolve; }),

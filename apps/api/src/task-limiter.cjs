@@ -43,4 +43,16 @@ function createTaskLimiter({ concurrency = 1, maxPending = 4, waitMs = 60000 } =
   };
 }
 
-module.exports = { createTaskLimiter };
+/** Serialize mutations of the same resource while allowing unrelated keys to proceed. */
+function createKeyedQueue() {
+  const tails = new Map();
+  return async function run(key, work) {
+    const next = (tails.get(key) || Promise.resolve()).then(work);
+    const finished = next.catch(() => {});
+    tails.set(key, finished);
+    try { return await next; }
+    finally { if (tails.get(key) === finished) tails.delete(key); }
+  };
+}
+
+module.exports = { createTaskLimiter, createKeyedQueue };

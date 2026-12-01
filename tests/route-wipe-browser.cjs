@@ -17,6 +17,10 @@ async function main() {
     page.on("pageerror", error => report.errors.push(error.message));
     const gate = new Promise(resolve => { release = resolve; });
     let delayedRequests = 0;
+    const prefetchedPaths = new Set();
+    page.on("request", request => {
+      if (request.headers()["next-router-prefetch"]) prefetchedPaths.add(new URL(request.url()).pathname);
+    });
     await page.route("**/*", async route => {
       const request = route.request();
       if (new URL(request.url()).pathname === "/posts" && request.headers().rsc === "1") {
@@ -27,6 +31,14 @@ async function main() {
     });
     await page.goto(`${fixture.url}/videos`, { waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => document.querySelector(".nav-pill")?.getAttribute("data-ready") === "true");
+    await page.waitForLoadState("networkidle");
+    assert.deepEqual([...prefetchedPaths], [], "An idle navigation bar should not request other routes on low-2gb.");
+    await Promise.all([
+      page.waitForRequest(request => new URL(request.url()).pathname === "/about" && Boolean(request.headers()["next-router-prefetch"])),
+      page.getByRole("navigation", { name: "主要导航" }).getByRole("link", { name: "关于", exact: true }).focus(),
+    ]);
+    assert.deepEqual([...prefetchedPaths], ["/about"]);
+    pass("low-2gb sends no idle route prefetches and keyboard focus prepares just the selected route");
     // Distinctive fixture pixels expose a premature reveal: the old video page
     // has no card, while the destination article card is magenta. Remove only
     // decorative backgrounds so a moving liquid simulation cannot skew samples.

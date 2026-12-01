@@ -1,14 +1,11 @@
 "use client";
 
-import type { CSSProperties, ReactNode } from "react";
-import { useEffect, useRef, useState } from "react";
-import Link from "next/link";
+import type { CSSProperties } from "react";
+import { useEffect, useRef } from "react";
 import type { ContactFrame } from "@/lib/contact-sheet";
 import { useWebsitePreviews } from "@/lib/use-website-previews";
 import { ProjectPreview } from "./ProjectPreview";
-
-/** A pointer travelling along the strip should not fetch every frame it crosses. */
-const INTENT_MS = 90;
+import { IntentLink } from "./IntentLink";
 
 function FrameContent({ frame, live }: { frame: ContactFrame; live: boolean }) {
   const title = <span className="contact-frame-title">{frame.title}</span>;
@@ -27,22 +24,6 @@ function FrameContent({ frame, live }: { frame: ContactFrame; live: boolean }) {
         <strong>{frame.title}</strong>
       </span>
     </>
-  );
-}
-
-// A long strip must not fetch every destination from a low-memory host, but a frame
-// someone is reaching for needs its page ready, or there is nothing for it to open into.
-function FrameLink({ href, children }: { href: string; children: ReactNode }) {
-  const [wanted, setWanted] = useState(false);
-  const dwell = useRef<ReturnType<typeof setTimeout>>(undefined);
-  useEffect(() => () => clearTimeout(dwell.current), []);
-  return (
-    <Link className="contact-frame" href={href} prefetch={wanted}
-      onPointerEnter={() => { dwell.current = setTimeout(() => setWanted(true), INTENT_MS); }}
-      onPointerLeave={() => clearTimeout(dwell.current)}
-      onPointerDown={() => setWanted(true)} onFocus={() => setWanted(true)}>
-      {children}
-    </Link>
   );
 }
 
@@ -114,7 +95,7 @@ export function ContactStrip({ frames }: { frames: ContactFrame[] }) {
                   {content}
                 </a>
               ) : (
-                <FrameLink href={frame.href}>{content}</FrameLink>
+                <IntentLink className="contact-frame" href={frame.href}>{content}</IntentLink>
               )}
             </li>
           );

@@ -1,0 +1,23 @@
+.status {
+  display: block;
+  min-inline-size: 0;
+  color: var(--text-secondary);
+  font-size: .75rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.status[data-state="existing"] { color: var(--success); }
+
+.status button {
+  margin-inline-start: .5em;
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: .18em;
+  cursor: pointer;
+}
+.status button:hover, .status button:focus-visible { color: var(--text); }

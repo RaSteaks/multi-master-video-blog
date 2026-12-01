@@ -29,7 +29,13 @@ function createAssetCache({ request, fetchAsset, presets, maxBytes = 16 * 1024 *
     // Share concurrent metadata reads, but never retain a file version across requests.
     // This also detects replacements/deletions performed directly in the CMS.
     if (!metadataReads.has(fileId)) {
-      const work = request(`/files/${encodeURIComponent(fileId)}?fields=${FILE_FIELDS}`, token)
+      const route = `/files/${encodeURIComponent(fileId)}?fields=${FILE_FIELDS}`;
+      const work = request(route + ",image_fingerprint", token)
+        .catch(error => {
+          // Older schemas and restricted readers still have the metadata validator.
+          if ((error.directusHttpStatus || error.statusCode) === 403) return request(route, token);
+          throw error;
+        })
         .finally(() => metadataReads.delete(fileId));
       metadataReads.set(fileId, work);
     }
@@ -44,7 +50,11 @@ function createAssetCache({ request, fetchAsset, presets, maxBytes = 16 * 1024 *
     if (!file || !Object.hasOwn(file, "modified_on") || !(file.modified_on || file.uploaded_on)
       || typeof file.filename_disk !== "string" || typeof file.storage !== "string"
       || !IMAGE_TYPES.has(file.type)) return null;
-    return { hash: createHash("sha256").update(JSON.stringify(FILE_FIELDS.split(",").map(field => file[field] ?? null))).digest("hex"), type: file.type };
+    const values = FILE_FIELDS.split(",").map(field => file[field] ?? null);
+    // Verified reuse can distinguish equal-sized replacements even on databases
+    // that expose timestamps to the second. The last 64 characters are the SHA-256.
+    if (file.image_fingerprint) values.push(file.image_fingerprint.slice(-64));
+    return { hash: createHash("sha256").update(JSON.stringify(values)).digest("hex"), type: file.type };
   }
 
   function cachedResponse(entry, method, status) {

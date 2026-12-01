@@ -165,9 +165,13 @@ blog_all/
 ```
 
 HLG and Dolby Vision retain their existing rendition directory names as applicable.
-Article covers, inline images and external project covers use `oss_article`.
-Album SDR/HDR photos and published film scans use `oss_album`. Video covers use
-`oss_video`. Directus resolves file IDs
+For a new original, article covers and inline images use `oss_article`. Album
+SDR/HDR photos and published film scans use `oss_album`. When the same bytes
+are uploaded again through either publishing form, the new use points to the
+existing Directus file. Its snapshot records that file's actual object key,
+which can be under the other category. Eligible legacy originals in the default
+`oss` location can also be reused. External project covers use `oss_article`
+and video covers use `oss_video`. Directus resolves file IDs
 through these adapters, preserving `/api/assets/<id>` links and transforms.
 The API verifies the returned storage location; its CMS service account must be
 allowed to create/read the `directus_files.storage` field.
@@ -175,6 +179,10 @@ Manual CMS file-library uploads retain the existing first `oss` location and fla
 root. The CMS launcher registers the category adapters and the API selects them for uploads;
 the deployed `oss,local` order and the original `oss`/`local` file records keep
 their meaning. No second `OSS_*` credential set or new enable flag is required.
+
+The same reuse works with local Directus storage. The image-reuse schema upgrade
+adds the file-size index, reconciliation fields and the relation that commits
+article image grants with their post. [API setup and image matching](../apps/api/README.md#reusing-existing-images)
 
 After successful API mutations to articles, albums/photos/renditions and video
 projects/masters, a private outbox queues the owning content snapshot. Photo

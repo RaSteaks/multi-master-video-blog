@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useDroppedFiles } from "@/lib/dropped-files";
 import { canAuthorize, useAuthorSession } from "@/lib/author-session";
 import { AuthorCredential } from "@/components/AuthorCredential";
+import { imageUsageText, type ImageUsage } from "@/lib/image-library";
 import {
   useEffect,
   useId,
@@ -579,7 +580,7 @@ function UploadAlbumPhotosForm({
     setBusy(true);
     setProgress(0);
     try {
-      await uploadAlbumFormData(
+      const response = await uploadAlbumFormData<{ imageUsage?: ImageUsage }>(
         `/api/albums/${albumId}/photos`,
         token,
         formData,
@@ -587,7 +588,7 @@ function UploadAlbumPhotosForm({
       );
       const message = `已上传 ${pairing.pairs.length} 张照片，其中 ${
         pairing.pairs.filter((pair) => pair.hdr).length
-      } 张带 HDR。`;
+      } 张带 HDR。${imageUsageText(response.imageUsage)}`;
       setSuccess(message);
       setSdrFiles([]);
       setHdrFiles([]);
@@ -716,6 +717,7 @@ function UploadAlbumPhotosForm({
               <UploadPairEditor
                 key={pair.key}
                 pair={pair}
+                token={token}
                 value={
                   metadata[pair.key] ?? {
                     caption: "",

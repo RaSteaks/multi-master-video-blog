@@ -120,7 +120,7 @@ function createContentArchive({ config, journalRoot, request, objectStore }) {
     }
     result.files = [];
     for (const id of [...fileIds].map(String).sort()) {
-      const query = new URLSearchParams({ fields: "id,storage,filename_disk,filename_download,type,filesize,width,height,title,description",
+      const query = new URLSearchParams({ fields: "id,storage,filename_disk,filename_download,type,filesize,width,height,title,description,article_upload",
         "filter[id][_eq]": id, limit: "1" });
       const [file] = (await request(`/files?${query}`)).data;
       if (file) {

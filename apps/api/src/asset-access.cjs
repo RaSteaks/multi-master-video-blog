@@ -1,3 +1,9 @@
+function isArticleUpload(file) {
+  // Directus returns SQLite boolean fields as 0/1 and PostgreSQL booleans as true/false.
+  return file?.article_upload === true || file?.article_upload === 1 ||
+    /^article-image:[0-9a-f-]{36}$/i.test(file?.description || "");
+}
+
 // CMS credentials authorize the service, not the anonymous caller. Check the owning
 // content on every request, including conditional requests, so unpublishing revokes access.
 async function canReadAsset(fileId, access, request, publicAssetIds = new Set(), hints = {}) {
@@ -6,12 +12,14 @@ async function canReadAsset(fileId, access, request, publicAssetIds = new Set(),
   if (publicAssetIds.has(fileId)) return true;
   const eq = value => ({ _eq: value });
   const publicOnly = privileged => privileged ? {} : { published: eq(true) };
-  async function read(route) {
+  async function read(route, legacyRoute) {
     try { return await request(route); }
     catch (error) {
       // A narrowly scoped service account may not read every content collection.
       // An inaccessible collection cannot grant access; genuine outages still fail closed.
-      if ([403, 404].includes(error.directusHttpStatus || error.statusCode)) return { data: null };
+      const status = error.directusHttpStatus || error.statusCode;
+      if (status === 403 && legacyRoute) return read(legacyRoute);
+      if ([403, 404].includes(status)) return { data: null };
       throw error;
     }
   }
@@ -35,10 +43,11 @@ async function canReadAsset(fileId, access, request, publicAssetIds = new Set(),
     article: async () => {
   // Match a whole asset ID, not a prefix of another file's URL.
   const reference = new RegExp(`/api/assets/${fileId}(?=$|[\\s)\\]<>\"'?/#])`);
-  const file = (await read(`/files/${encodeURIComponent(fileId)}?fields=description`)).data;
+  const filePath = `/files/${encodeURIComponent(fileId)}?fields=description`;
+  const file = (await read(filePath + ",article_upload", filePath)).data;
   // A writer can type any UUID into Markdown. Only service-tagged article uploads
   // are article-owned; links must not promote private album or unrelated CMS files.
-  if (/^article-image:[0-9a-f-]{36}$/i.test(file?.description || "")) {
+  if (isArticleUpload(file)) {
     if (access.article) return true;
     if (hints.postId != null) {
       const posts = await rows("posts", { ...publicOnly(access.preview), id: eq(hints.postId) }, "id,content");
@@ -108,4 +117,4 @@ function createAssetAuthorizer({ request, publicAssetIds = new Set(), maxEntries
   };
 }
 
-module.exports = { canReadAsset, createAssetAuthorizer };
+module.exports = { canReadAsset, createAssetAuthorizer, isArticleUpload };

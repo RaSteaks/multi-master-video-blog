@@ -15,6 +15,7 @@ const media = require("../apps/api/src/media-security.cjs");
 const { canReadAsset } = require("../apps/api/src/asset-access.cjs");
 const { createCachedProbe } = require("../apps/api/src/cached-probe.cjs");
 const { createDirectusClient } = require("../apps/api/src/directus-client.cjs");
+const { createImageLibrary } = require("../apps/api/src/image-library.cjs");
 
 // Exercise real request handlers with isolated storage and fake CMS/process effects.
 // No server listener, publishing credential, database or production media is used.
@@ -30,6 +31,9 @@ function apiFixture(names, extra = {}) {
     assetAccess: () => ({}), canReadMedia: async () => true, PUBLIC_MEDIA_FILES: new Set(), ...media, ...require("../apps/api/src/http-utils.cjs"), ...extra });
   context.authorizeAsset = async (id, access) => (extra.canReadAsset || canReadAsset)(id, access,
     route => context.directusRequest(route, "service-token"), context.PUBLIC_ASSET_IDS);
+  context.imageLibrary = createImageLibrary({
+    request: async () => ({ data: [] }), uploadFile: extra.directusUploadFile, publicAssetIds: new Set()
+  });
   // These policy fixtures exercise uncached transport; the cache suite covers hits/revalidation.
   context.assetCache = extra.assetCache || require("../apps/api/src/asset-cache.cjs").createAssetCache({ maxBytes: 0,
     fetchAsset: (id, preset, token, headers, method, signal) => context.fetchDirectusAsset(
@@ -232,8 +236,8 @@ test("a forged article reference cannot grant access to unrelated or private alb
   assert.equal(await canReadAsset("unrelated", { preview: true }, cms(data)), false);
 });
 
-test("article creation stamps inline uploads with service-controlled provenance", async () => {
-  let uploadOptions;
+test("only the post mutation contains the grant for a new multipart image", async () => {
+  let uploadOptions, postPayload;
   const api = apiFixture(["handleArticleCreate", "parseBoolean", "httpError", "sendJson"], {
     requireArticleAuth() {}, parseArticleMultipart: async () => ({}),
     normalizeArticleUpload: () => ({ title: "Title", slug: "title", content: "image", published: false,
@@ -242,12 +246,16 @@ test("article creation stamps inline uploads with service-controlled provenance"
     directusFileId: value => value || null,
     directusUploadFile: async (token, file, title, options) => { uploadOptions = options; return "inline"; },
     replaceInlineImagePlaceholders: () => "![x](/api/assets/inline)",
-    directusRequest: async (route, token, options) => ({ data: { id: 1, ...options.body } }),
+    directusRequest: async (route, token, options) => {
+      postPayload = options.body;
+      return { data: { id: 1, ...postPayload } };
+    },
     JSON_COMPRESSION_MIN_BYTES: Infinity,
   });
   const res = new Reply(); await api.handleArticleCreate({}, res);
   assert.equal(res.status, 201, res.text());
-  assert.match(uploadOptions.reconciliationTag, /^article-image:[0-9a-f-]{36}$/);
+  assert.match(uploadOptions.reconciliationTag, /^article-upload:[0-9a-f-]{36}$/);
+  assert.deepEqual(Array.from(postPayload.verified_uploads.update, item => ({ ...item })), [{ id: "inline", article_upload: true }]);
 });
 
 test("replacing or removing a cover preserves its authorized reuse in article Markdown", async () => {
@@ -263,7 +271,10 @@ test("replacing or removing a cover preserves its authorized reuse in article Ma
       data.files[id] = { description: options?.reconciliationTag || null };
       return id;
     },
-    directusRequest: async (route, token, options) => ({ data: data.posts[0] = { id: 1, ...options.body } }),
+    directusRequest: async (route, token, options) => {
+      for (const patch of options.body.verified_uploads?.update || []) Object.assign(data.files[patch.id], patch);
+      return { data: data.posts[0] = { id: 1, ...options.body } };
+    },
     JSON_COMPRESSION_MIN_BYTES: Infinity,
   });
   async function save(overrides) {
@@ -662,6 +673,7 @@ test("explicit site preview preserves draft images without making unrelated CMS 
   const contactHelpers = loadTs(path.join(root, "apps/web/src/lib/contact-sheet.ts"));
   const directus = loadTs(path.join(root, "apps/web/src/lib/directus.ts"), {
     "./asset-url": assetHelpers, "./external-projects": projectHelpers, "./contact-sheet": contactHelpers,
+    "./article-views": loadTs(path.join(root, "apps/web/src/lib/article-views.ts")),
   }, { process: { env } });
   assert.equal(directus.assetUrl("cover"), "/api/assets/cover");
   env.DIRECTUS_SHOW_DRAFTS = "true";

@@ -28,10 +28,13 @@ async function main() {
     return child;
   }
   const origin = "http://127.0.0.1:13005";
-  async function get() {
+  async function postCount() {
     const response = await fetch(origin, { signal: AbortSignal.timeout(15_000) });
     assert.equal(response.status, 200);
-    return response.text();
+    const html = await response.text();
+    const count = html.match(/<span>文章计数<\/span><data value="(\d+)">\1<\/data>/);
+    assert.ok(count, "Expected the labelled article count in the server-rendered collection link.");
+    return Number(count[1]);
   }
   async function invalidate(collection) {
     const response = await fetch(`${origin}/internal/revalidate`, { method: "POST", headers: { "Content-Type": "application/json", "x-revalidate-secret": env.REVALIDATE_SECRET }, body: JSON.stringify({ collection, event: "items.update", key: 1 }) });
@@ -46,6 +49,10 @@ async function main() {
       reads.push(url);
       if (url.pathname === "/items/external_projects") return strip.promise;
     };
+    const probe = await fetch(fixture.url + "/favicon.ico", { method: "HEAD" });
+    assert.equal(probe.status, 200);
+    assert.deepEqual(reads.filter(url => url.pathname.startsWith("/items/")), []);
+    pass("the Web status probe answers without CMS content reads");
     try {
       const response = await fetch(fixture.url, { headers: { "cache-control": "no-cache" }, signal: AbortSignal.timeout(8000) });
       assert.equal(response.status, 200);
@@ -57,6 +64,10 @@ async function main() {
       }
       assert.ok(html.includes('id="home-title"') && html.includes('class="contact-frame"'));
       assert.ok(reads.some(url => url.pathname === "/items/external_projects"));
+      const homeReads = reads.filter(url => url.searchParams.has("aggregate[count]") || url.searchParams.get("limit") === "200");
+      assert.equal(homeReads.filter(url => url.searchParams.has("aggregate[count]")).length, 3);
+      assert.ok(homeReads.slice(0, 3).every(url => url.searchParams.has("aggregate[count]")),
+        "On low-2gb the first three home reads are the counts needed to render the profile.");
       assert.ok(!reads.some(url => url.pathname === "/items/album_photos"), "The strip does not need photo counts.");
       const videos = reads.find(url => url.pathname === "/items/video_projects" && url.searchParams.has("fields"));
       assert.ok(videos && !videos.searchParams.get("fields").includes("masters"), "The strip does not need playback data.");
@@ -85,16 +96,14 @@ async function main() {
       try { if ((await fetch(origin)).ok) break; } catch { /* Production server starting. */ }
       await delay(200);
     }
-    const initial = await get();
-    assert.ok(initial.includes("<span>文章计数</span><strong>1</strong>"));
+    assert.equal(await postCount(), 1);
     pass("production homepage remains statically cached with real counts");
 
     for (const collection of ["posts", "video_projects", "albums"]) fixture.unavailableCollections.add(collection);
     for (const collection of ["posts", "video_projects", "albums"]) await invalidate(collection);
     await delay(1200);
     for (let i = 0; i < 8; i++) {
-      const html = await get();
-      assert.ok(html.includes("<span>文章计数</span><strong>1</strong>"));
+      assert.equal(await postCount(), 1);
       await delay(400);
     }
     assert.ok(fixture.failedReads.get("posts") > 0);
@@ -105,8 +114,7 @@ async function main() {
     await invalidate("posts");
     let recovered = false;
     for (let i = 0; i < 30; i++) {
-      const html = await get();
-      if (html.includes("<span>文章计数</span><strong>2</strong>")) { recovered = true; break; }
+      if (await postCount() === 2) { recovered = true; break; }
       await delay(300);
     }
     assert.ok(recovered);

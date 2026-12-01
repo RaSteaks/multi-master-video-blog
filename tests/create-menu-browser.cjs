@@ -29,11 +29,12 @@ async function checkAlbumFileLimits(scope, files) {
   await scope.getByRole("heading", { name: "3 张 SDR · 0 组 HDR", exact: true }).waitFor();
   assert.equal(await scope.getByText("本批次尚不能上传", { exact: true }).count(), 0);
   assert.equal(await submit.isEnabled(), true, "Three 256 MiB files pass without a 512 MiB batch cap.");
+  await scope.getByText("图库暂无相同原图", { exact: true }).nth(2).waitFor();
 }
 
 async function main() {
   const fixture = await startFixture();
-  const report = { browser: "headless WebKit", checks: [], errors: [], passed: false };
+  const report = { browser: "headless WebKit", checks: [], errors: [], errorDetails: [], passed: false };
   let browser;
   let page;
   const pass = name => { report.checks.push(name); console.log(`PASS ${name}`); };
@@ -41,7 +42,10 @@ async function main() {
     browser = await webkit.launch({ headless: true, executablePath: process.env.WEBKIT_EXECUTABLE || undefined });
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     page = await context.newPage();
-    page.on("pageerror", error => report.errors.push(error.message));
+    page.on("pageerror", error => {
+      report.errors.push(error.message);
+      report.errorDetails.push({ path: new URL(page.url()).pathname, after: report.checks.at(-1), stack: error.stack });
+    });
     const tools = page.getByRole("button", { name: "工具", exact: true });
     const publicTools = page.getByRole("button", { name: "页面工具", exact: true });
     const menu = page.locator(".author-menu");
@@ -246,6 +250,13 @@ async function main() {
       await dropPage.close();
     }
     pass("video/photo/TIFF/Markdown drops retain files across client navigation without uploading");
+    // Switch back to the original tab as an author would before navigating.
+    // Confirm its resumed poll has finished before replacing the document.
+    const [resumed] = await Promise.all([
+      page.waitForResponse(response => response.url() === `${fixture.url}/api/author/tasks` && response.ok()),
+      page.bringToFront(),
+    ]);
+    assert.ok(Array.isArray((await resumed.json()).tasks));
     await page.goto(`${fixture.url}/albums`, { waitUntil: "networkidle" });
     await page.evaluate(() => {
       const dataTransfer = new DataTransfer(); dataTransfer.items.add(new File(["invalid"], "unknown.xyz"));
@@ -326,11 +337,13 @@ async function main() {
     await page.setViewportSize({ width: 1280, height: 900 });
     pass("album upload dialog shares the file cap, has no batch cap, and displays the updated mobile error");
     await photoDialog.locator('.album-drop-zone input[type="file"]').first().setInputFiles({ name: "session-photo.png", mimeType: "image/png", buffer: png });
+    await photoDialog.getByText("图库暂无相同原图", { exact: true }).waitFor();
     const [photoResponse] = await Promise.all([
       page.waitForResponse(response => /\/api\/albums\/\d+\/photos$/.test(response.url()) && response.request().method() === "POST"),
       photoDialog.getByRole("button", { name: "验证并上传整批照片", exact: true }).click(),
     ]);
     assert.equal(photoResponse.status(), 201, await photoResponse.text());
+    assert.deepEqual((await photoResponse.json()).imageUsage, { created: 1, reused: 0 });
     await photoDialog.getByRole("button", { name: "关闭", exact: true }).click();
     await page.waitForURL(`${fixture.url}/albums`); await page.waitForLoadState("networkidle");
     pass("session creates albums/uploads real PNGs; Bearer remains valid, manual errors do not fall back, maintenance stays token-only");
@@ -338,7 +351,13 @@ async function main() {
     const uploadedAlbum = fixture.collections.albums.find(album => album.id === fixture.collections.album_photos[0].album_id);
     await page.goto(`${fixture.url}/albums/${uploadedAlbum.slug}?action=upload`, { waitUntil: "networkidle" });
     await page.getByRole("button", { name: "进入管理模式", exact: true }).click();
-    await page.getByRole("button", { name: "编辑", exact: true }).first().click();
+    await uploader.locator('.album-drop-zone input[type="file"]').first().setInputFiles({ name: "renamed-photo.png", mimeType: "image/png", buffer: png });
+    await uploader.getByRole("status", { name: "renamed-photo.png 的图库核对结果" }).filter({ hasText: "图库已有相同原图" }).waitFor();
+    assert.equal(fixture.collections.album_photos.length, 1);
+    await uploader.locator(".album-pair-list").screenshot({ path: path.join(fixture.output, "album-existing-original.png") });
+    pass("both album upload forms show the CMS match before submission, including a renamed original with session credentials");
+    await page.getByRole("button", { name: "第 1 张照片的操作", exact: true }).click();
+    await page.getByRole("group", { name: "第 1 张照片的操作" }).getByRole("button", { name: "编辑", exact: true }).click();
     const editPhoto = page.getByRole("dialog", { name: "编辑照片信息", exact: true });
     const hdrInput = editPhoto.locator('input[type="file"]');
     await hdrInput.setInputFiles(limitFiles.oversized);
@@ -358,8 +377,23 @@ async function main() {
     assert.equal(hdrRequests, 1);
     await page.screenshot({ path: path.join(fixture.output, "album-limits-hdr.png") });
     await page.unroute(hdrRoute);
+    const hdrPath = path.join(fixture.temp, "portrait-pq.avif");
+    execFileSync(process.env.FFMPEG_PATH || "/opt/homebrew/bin/ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+      "color=size=32x24,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+      "-frames:v", "1", "-c:v", "libaom-av1", "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", hdrPath]);
+    for (const [expectedMatch, button, created, reused] of [
+      ["图库暂无相同原图", "上传并配对", 1, 0], ["图库已有相同原图", "替换 HDR", 0, 1]
+    ]) {
+      await hdrInput.setInputFiles(hdrPath);
+      await editPhoto.getByText(expectedMatch, { exact: true }).waitFor();
+      const [saved] = await Promise.all([page.waitForResponse(response => hdrRoute.test(response.url()) && response.request().method() === "POST"),
+        editPhoto.getByRole("button", { name: button, exact: true }).click()]);
+      assert.equal(saved.status(), 200, await saved.text());
+      assert.deepEqual((await saved.json()).imageUsage, { created, reused });
+      await editPhoto.getByText(new RegExp(`新增 ${created} 份原图，复用 ${reused} 次`)).waitFor();
+    }
     await editPhoto.getByRole("button", { name: "关闭", exact: true }).click();
-    pass("manual HDR upload uses the same 256 MiB boundary and preserves server failure feedback");
+    pass("manual HDR upload reports the size limit and server errors, then distinguishes a new PQ original from verified reuse");
 
     await page.goto(`${fixture.url}/upload`, { waitUntil: "networkidle" });
     await page.getByText("已作为作者登录", { exact: true }).waitFor();

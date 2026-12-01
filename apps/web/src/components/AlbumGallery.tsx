@@ -29,6 +29,8 @@ import { SortableGrid } from "@/components/SortableGrid";
 import { albumLayoutScript, justifyRows, readAlbumGridMetrics, type AlbumGridMetrics } from "@/lib/album-layout";
 import { canAuthorize, requestAuthorSignIn, useAuthorDevice, useAuthorSession } from "@/lib/author-session";
 import { AuthorCredential } from "@/components/AuthorCredential";
+import { ImageLibraryStatus } from "./ImageLibraryStatus";
+import { imageUsageText, type ImageUsage } from "@/lib/image-library";
 import { AlbumPhotoUploader, MAX_FILE_BYTES, UploadIcon } from "@/components/AlbumPhotoUploader";
 import { albumThumbSrcSet, assetUrl } from "@/lib/asset-url";
 import {
@@ -368,7 +370,7 @@ export function AlbumGallery({
   async function deletePhoto(photo: GalleryPhoto) {
     if (!managedAlbum) return;
     const confirmed = window.confirm(
-      `确定删除这张照片吗？其专属 SDR${photo.hdrImage ? " 与 HDR" : ""} 文件也会被删除，此操作无法撤销。`,
+      "确定从相簿删除这张照片吗？照片记录无法恢复，其他位置仍在使用的原图会保留。",
     );
     if (!confirmed) return;
     const result = await mutate(
@@ -378,19 +380,17 @@ export function AlbumGallery({
           deletedPhotoId: number;
           cleanupRequired: boolean;
           orphanFileIds: string[];
-          message?: string;
         }>(
           `/api/albums/${managedAlbum.id}/photos/${photo.id}`,
           token,
           { method: "DELETE" },
       ),
-      "照片及其文件已删除。",
+      "照片已从相簿删除。",
     );
     if (result?.cleanupRequired) {
       setAdminNotice("");
       setAdminError(
-        result.message ||
-          `照片记录已删除，但文件 ${result.orphanFileIds.join("、")} 需要手动清理。`,
+        `照片已从相簿删除。请在 Directus 核对文件 ${result.orphanFileIds.join("、")} 的引用后再决定是否清理。`,
       );
     }
   }
@@ -747,6 +747,7 @@ export function AlbumGallery({
       {editingPhoto && managedAlbum ? (
         <PhotoEditDialog
           photo={editingPhoto}
+          token={token}
           busy={adminBusy}
           onClose={() => setEditingPhoto(null)}
           onSave={async (patch) => {
@@ -773,6 +774,7 @@ export function AlbumGallery({
             try {
               const response = await uploadAlbumFormData<{
                 status: string;
+                imageUsage?: ImageUsage;
                 photo: ManagedPhoto;
                 cleanupRequired?: boolean;
                 orphanFileIds?: string[];
@@ -782,21 +784,20 @@ export function AlbumGallery({
                 formData,
                 onProgress,
               );
-              const refreshedAlbum = await refreshAdminAlbum();
-              const refreshedPhoto = refreshedAlbum.photos.find(
-                (photo) => photo.id === editingPhoto.id,
-              );
-              if (refreshedPhoto) setEditingPhoto(refreshedPhoto);
+              setEditingPhoto(response.photo);
               setFailedHdr((current) => {
                 const next = new Set(current);
                 next.delete(editingPhoto.id);
                 return next;
               });
-              setAdminNotice(
-                response.cleanupRequired
-                  ? "HDR 已替换，但旧文件需要在 Directus 中手动清理。"
-                  : "HDR 版本已上传并完成手动配对。",
-              );
+              const message = response.cleanupRequired
+                ? "HDR 已替换，旧原图的引用需要在 Directus 中核对。"
+                : "HDR 版本已完成手动配对。";
+              let notice = message + imageUsageText(response.imageUsage);
+              try { await refreshAdminAlbum(); }
+              catch { notice += "相簿列表待刷新。"; }
+              setAdminNotice(notice);
+              return notice;
             } catch (cause) {
               const message =
                 cause instanceof Error ? cause.message : "HDR 上传失败。";
@@ -924,12 +925,14 @@ function AlbumAdminForm({
 
 function PhotoEditDialog({
   photo,
+  token,
   busy,
   onClose,
   onSave,
   onUploadHdr,
 }: {
   photo: ManagedPhoto;
+  token: string;
   busy: boolean;
   onClose: () => void;
   onSave: (patch: {
@@ -940,7 +943,7 @@ function PhotoEditDialog({
   onUploadHdr: (
     file: File,
     onProgress: (progress: number) => void,
-  ) => Promise<void>;
+  ) => Promise<string>;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const hdrInputRef = useRef<HTMLInputElement>(null);
@@ -973,9 +976,9 @@ function PhotoEditDialog({
     setHdrProgress(0);
     setHdrUploading(true);
     try {
-      await onUploadHdr(hdrFile, setHdrProgress);
+      const message = await onUploadHdr(hdrFile, setHdrProgress);
       setHdrFile(null);
-      setHdrSuccess(photo.hdrImage ? "HDR 版本已替换。" : "HDR 版本已配对。");
+      setHdrSuccess(message);
     } catch (cause) {
       setHdrError(cause instanceof Error ? cause.message : "HDR 上传失败。");
     } finally {
@@ -1094,6 +1097,7 @@ function PhotoEditDialog({
                   : "上传并配对"}
             </button>
           </div>
+          {hdrFile && <ImageLibraryStatus file={hdrFile} scope="album" token={token} maxBytes={MAX_FILE_BYTES} />}
           {hdrUploading ? (
             <progress max={100} value={hdrProgress} />
           ) : null}

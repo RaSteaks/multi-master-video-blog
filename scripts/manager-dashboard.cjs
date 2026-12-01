@@ -601,14 +601,14 @@ async function getPortProcessTree(port) {
   return Array.isArray(parsed) ? parsed : [parsed];
 }
 
-async function checkHttp(url, timeoutMs = 3000) {
+async function checkHttp(url, timeoutMs = 3000, method = "GET") {
   const started = Date.now();
   try {
     if (url.endsWith("/server/health")) {
       const health = await directusHealth(loadDirectusEnv(process.env.CMS_ENV_FILE), url.replace(/\/server\/health$/, ""), timeoutMs);
       return { ...health, elapsed: Date.now() - started };
     }
-    const response = await fetch(url, { cache: "no-store", signal: AbortSignal.timeout(timeoutMs) });
+    const response = await fetch(url, { method, cache: "no-store", signal: AbortSignal.timeout(timeoutMs) });
     await response.body?.cancel();
     return {
       ok: response.ok,
@@ -622,6 +622,12 @@ async function checkHttp(url, timeoutMs = 3000) {
       elapsed: Date.now() - started
     };
   }
+}
+
+function pollServiceHealth(service) {
+  // Status polling can run every few seconds. Keep the homepage check for startup and updates.
+  if (service.id === "web") return checkHttp(new URL("/favicon.ico", service.healthUrl).href, 3000, "HEAD");
+  return checkHttp(service.healthUrl);
 }
 
 async function waitForProcessHealth(service) {
@@ -840,7 +846,7 @@ async function controlWindowsService(service, command, options = "") {
 async function getProcessServiceStatus(service) {
   const [owners, httpStatus] = await Promise.all([
     getPortOwners(service.port).catch(() => []),
-    checkHttp(service.healthUrl)
+    pollServiceHealth(service)
   ]);
   const running = owners.length > 0 || httpStatus.status != null;
 
@@ -941,7 +947,7 @@ async function getSystemdStatus(service, database) {
     status.running = state.LoadState === "loaded" && state.ActiveState === "active";
     if (status.running) {
       const health = service.id === "postgres" ? { ok: database.healthy, error: database.error }
-        : await checkHttp(service.healthUrl);
+        : await pollServiceHealth(service);
       status.healthy = health.ok;
       status.error = health.error;
       status.status = health.status;

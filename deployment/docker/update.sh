@@ -64,6 +64,8 @@ stopped=true
 dc stop nginx web api cms
 for service in cms api web; do dc build "$service"; done
 dc up -d --no-build --pull never --wait --wait-timeout 300 cms api web nginx
+# Steady-state probes are cheap. Verify the CMS-backed page once before accepting a release.
+dc exec -T web node -e "fetch('http://127.0.0.1:3000/',{signal:AbortSignal.timeout(30000)}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 # Persist the active tag separately from secrets so later compose commands stay on it.
 printf 'RELEASE_TAG=%s\n' "$RELEASE_TAG" > .release.env.next
 mv .release.env.next .release.env

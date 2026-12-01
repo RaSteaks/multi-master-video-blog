@@ -261,8 +261,8 @@ test("reconcileAlbumBatchResources discovers ambiguous files and their photo rec
     reconciliationTags: ["batch:2:sdr", "batch:2:hdr"],
     findFileByTag: async (tag) =>
       tag.endsWith(":sdr") ? "unknown-sdr" : "unknown-hdr",
-    findPhotosBySdrFiles: async (fileIds) => {
-      photoLookups.push(fileIds);
+    findPhotosByUploadKeys: async (keys) => {
+      photoLookups.push(keys);
       return [{ id: 2 }];
     }
   });
@@ -274,7 +274,7 @@ test("reconcileAlbumBatchResources discovers ambiguous files and their photo rec
   );
   assert.deepEqual(
     new Set(photoLookups[0]),
-    new Set(["known-sdr", "unknown-sdr", "unknown-hdr"])
+    new Set(["batch:2:sdr", "batch:2:hdr"])
   );
   assert.deepEqual(reconciled.errors, []);
 });
