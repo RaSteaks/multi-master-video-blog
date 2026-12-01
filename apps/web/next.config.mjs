@@ -67,6 +67,7 @@ const nextConfig = {
   ...(process.env.STANDALONE_BUILD === "true" ? { output: "standalone", outputFileTracingRoot: repoRoot } : {}),
   // Keep production builds reliable on the same low-memory hosts used for deployment.
   experimental: {
+    agentUpgrade: "security",
     cpus: resources.buildWorkers,
     memoryBasedWorkersCount: !resources.enabled,
     // Development/direct-Next uploads must allow a 1 MiB chunk on very slow links.

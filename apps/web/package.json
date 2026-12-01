@@ -15,7 +15,7 @@
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
     "katex": "^0.16.47",
-    "next": "16.4.1",
+    "next": "16.4.6",
     "playcanvas": "^2.21.0",
     "react": "^19.2.6",
     "react-dom": "^19.2.6",
@@ -31,7 +31,7 @@
     "unist-util-visit": "^5.1.0"
   },
   "devDependencies": {
-    "@next/eslint-plugin-next": "16.4.1",
+    "@next/eslint-plugin-next": "16.4.6",
     "@typescript-eslint/parser": "8.72.1",
     "eslint": "10.14.0",
     "eslint-plugin-react-hooks": "7.1.1",
