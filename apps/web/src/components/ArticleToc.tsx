@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
 import { flushSync } from "react-dom";
 import {
   HANDOFF_EASE,
@@ -13,6 +13,7 @@ import {
   tocMotionDuration,
 } from "@/lib/article-reading";
 import { SCROLL_KEYS, cancelReadingScroll, isPlainPrimaryClick, scrollPageToElement } from "@/lib/reading-scroll";
+import { usePageTool, type PageTool } from "@/lib/page-tools-registry";
 import styles from "./ArticleReading.module.css";
 
 type TocItem = { id: string; text: string; level: number };
@@ -61,7 +62,6 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
   const navRef = useRef<HTMLElement>(null);
   const followerRef = useRef<TocFollower | null>(null);
   const indicatorRef = useRef<HTMLSpanElement>(null);
-  const topLevel = Math.min(...items.map((item) => item.level));
 
   /**
    * Scroll-linked indicator and list. Every scroll frame writes the indicator's position
@@ -276,16 +276,16 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
     cancelReadingScroll();
   }, []);
 
-  function select(event: MouseEvent<HTMLAnchorElement>, id: string) {
+  const select = useCallback((event: MouseEvent<HTMLAnchorElement>, id: string, dismissTools?: () => void) => {
     // Modified and non-primary clicks keep the browser's own link behaviour (new tab, etc.).
     if (!isPlainPrimaryClick(event)) return;
     const heading = document.getElementById(id);
     if (!heading) return;
     event.preventDefault();
     const hash = `#${encodeURIComponent(id)}`;
-    if (collapsible && open) {
-      // Collapse first so the scroll target is measured against the final layout.
-      flushSync(() => setOpen(false));
+    if (dismissTools || (collapsible && open)) {
+      // Measure the final layout and give focus to the heading after both disclosures close.
+      flushSync(() => { setOpen(false); dismissTools?.(); });
       // Next stores router data here; replacing it with null breaks history restoration.
       history.replaceState(history.state, "", hash);
     } else if (location.hash !== hash) {
@@ -295,7 +295,29 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
     // Focus follows the jump as with a native anchor; headings stay outside the Tab order.
     heading.focus({ preventScroll: true });
     scrollPageToElement(heading);
-  }
+  }, [collapsible, open]);
+
+  const tool = useMemo<PageTool>(() => ({
+    id: "article-toc",
+    label: "本页目录",
+    icon: <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+      <path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" />
+    </svg>,
+    onSelect: () => {
+      navRef.current?.focus({ preventScroll: true });
+      navRef.current?.scrollIntoView({ block: "nearest", behavior: "instant" });
+    },
+    renderCompact: dismiss => (
+      <nav className="page-tools-toc" aria-label="本页目录">
+        <header><h2>本页目录</h2><span>{items.length} 节</span></header>
+        <div className="page-tools-toc-links">
+          <TocLinks items={items} activeId={activeId} className="action-menu-item"
+            onSelect={(event, id) => select(event, id, dismiss)} />
+        </div>
+      </nav>
+    ),
+  }), [items, activeId, select]);
+  usePageTool(tool);
 
   return (
     <>
@@ -319,26 +341,33 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
         id={listId}
         className={styles.toc}
         aria-label={label}
+        tabIndex={-1}
         data-collapsible={collapsible}
         data-open={open}
       >
         <span ref={indicatorRef} className={styles.indicator} data-visible="false" aria-hidden="true" />
-        {items.map((item) => (
-          <a
-            href={`#${item.id}`}
-            key={item.id}
-            data-toc-id={item.id}
-            // Depth below the article's top heading level: 0 is a chapter, whatever its level.
-            data-depth={Math.min(item.level - topLevel, 3)}
-            aria-current={activeId === item.id ? "location" : undefined}
-            onClick={(event) => select(event, item.id)}
-          >
-            {item.text}
-          </a>
-        ))}
+        <TocLinks items={items} activeId={activeId} onSelect={select} />
       </nav>
     </>
   );
+}
+
+/** Both directories use the same anchors, hierarchy and reading position. */
+function TocLinks({ items, activeId, className, onSelect }: {
+  items: TocItem[];
+  activeId: string | null;
+  className?: string;
+  onSelect: (event: MouseEvent<HTMLAnchorElement>, id: string) => void;
+}) {
+  const topLevel = Math.min(...items.map(item => item.level));
+  return items.map(item => (
+    <a key={item.id} href={`#${item.id}`} className={className}
+      data-toc-id={item.id} data-depth={Math.min(item.level - topLevel, 3)}
+      aria-current={activeId === item.id ? "location" : undefined}
+      onClick={event => onSelect(event, item.id)}>
+      {item.text}
+    </a>
+  ));
 }
 
 /** Nearest ancestor that scrolls on its own; the document itself never qualifies. */

@@ -375,8 +375,7 @@ body:has(.orbital-home) .orbital-home {
   z-index: 50;
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 24px;
+  gap: 10px;
   border-bottom: 1px solid rgb(var(--white-rgb) / 0.07);
   background: rgba(10, 11, 13, 0.68);
   padding: 13px max(20px, calc((100vw - 1120px) / 2));
@@ -433,6 +432,7 @@ body:has(.orbital-home) .orbital-home {
 .site-header nav {
   position: relative;
   display: flex;
+  margin-inline-start: auto;
   gap: 4px;
 }
 
@@ -1207,6 +1207,92 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
 .create-menu--retreated:not(:focus-within) { opacity: 0.55; }
 .create-menu--retreated:not(:focus-within) .action-menu-trigger { scale: 0.7692; }
 .create-menu .action-menu-panel { max-width: calc(100vw - 40px); max-height: calc(100dvh - 100px); overflow-y: auto; }
+
+/* Leave room to read above the popover. The chapter list scrolls while the
+   two actions share one row at ordinary phone text sizes. */
+.create-menu .action-menu-panel:has(> .page-tools-toc) {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: min(14.5rem, 68vw);
+  padding: 4px;
+  background: var(--surface-strong);
+}
+
+.page-tools-toc {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  margin-bottom: 2px;
+  border-bottom: 1px solid var(--line);
+  padding-bottom: 2px;
+}
+
+.page-tools-toc header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 8px;
+}
+
+.page-tools-toc h2 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.page-tools-toc header span {
+  color: var(--text-secondary);
+  font-size: 0.8rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.page-tools-toc-links {
+  min-height: 0;
+  /* About two and a half 44px targets, with less height in landscape. */
+  max-height: min(110px, 23dvh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.page-tools-toc .action-menu-item {
+  min-height: 44px;
+  padding-block: 3px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  outline-offset: -2px;
+}
+
+.page-tools-toc a[data-depth="0"] { color: var(--text); font-weight: 700; }
+.page-tools-toc a[aria-current="location"] {
+  background: var(--accent-2-soft);
+  box-shadow: inset 2px 0 0 var(--accent-2);
+  color: var(--text);
+}
+
+.page-tools-toc + .action-menu-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+}
+
+.page-tools-toc + .action-menu-group .action-menu-item {
+  flex: 1 1 auto;
+  width: auto;
+  min-height: 44px;
+  justify-content: center;
+  gap: 4px;
+  padding: 4px;
+  white-space: normal;
+}
+
+.page-tools-toc + .action-menu-group svg {
+  width: 1em;
+  height: 1em;
+}
+
 .author-tasks { border-bottom: 1px solid var(--line); padding: 8px 12px; display: grid; gap: 8px; max-width: 300px; }
 .author-tasks p { margin: 0; color: var(--text-secondary); font-size: 0.72rem; }
 .author-tasks > div, .author-tasks > a { display: grid; gap: 3px; color: var(--text); font-size: 0.8rem; overflow-wrap: anywhere; }
@@ -3525,9 +3611,9 @@ body:has(main[data-route-status]) .create-menu {
   }
 }
 
-.article-toc a[data-depth="1"] { padding-left: 20px; }
-.article-toc a[data-depth="2"] { padding-left: 32px; }
-.article-toc a[data-depth="3"] { padding-left: 44px; }
+:is(.article-toc, .page-tools-toc) a[data-depth="1"] { padding-left: 20px; }
+:is(.article-toc, .page-tools-toc) a[data-depth="2"] { padding-left: 32px; }
+:is(.article-toc, .page-tools-toc) a[data-depth="3"] { padding-left: 44px; }
 
 .markdown-body {
   color: var(--text-secondary);
@@ -3804,6 +3890,16 @@ body:has(main[data-route-status]) .create-menu {
   .article-neighbours a[rel="next"] {
     grid-column: 1;
     text-align: left;
+  }
+
+  .article-neighbours strong {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .article-neighbours .article-neighbours-index {
+    min-height: 44px;
+    align-items: center;
   }
 }
 
@@ -6660,9 +6756,7 @@ body:has(main[data-route-status]) .create-menu {
   justify-self: center;
 }
 
-/* Wraps the homepage action buttons. Transparent on desktop/tablet so children
-   participate directly in the orbital-stage absolute/grid layout.
-   Activates as a flex row on mobile portrait. */
+/* The dock groups the laboratory and social links into one row on phones. */
 .home-action-row {
   display: contents;
 }
@@ -6966,88 +7060,38 @@ body:has(main[data-route-status]) .create-menu {
   }
 }
 
-/* ---- Mobile (≤640px): stacked cards + compact action grid ---- */
+/* Phones use the same source order in portrait and landscape. */
 @media (max-width: 640px) {
   .orbital-home {
-    min-height: auto;
-    padding: max(18px, env(safe-area-inset-top)) 14px max(34px, env(safe-area-inset-bottom));
-    place-items: start center;
+    --home-column-width: 430px;
+    --home-column-gutter: clamp(12px, 4vw, 18px);
+    padding: 0;
+    place-items: stretch center;
   }
 
   .orbital-stage {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    grid-template-rows: auto;
-    gap: 12px;
-    width: min(430px, 100%);
-    align-items: stretch;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    width: min(var(--home-column-width), 100%);
     margin: 0 auto;
+    padding: clamp(18px, 3.5svh, 32px) var(--home-column-gutter);
+    gap: clamp(12px, 2svh, 18px);
   }
 
-  .profile-hub {
-    grid-column: 1 / -1;
-    grid-row: 5;
+  .home-action-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .home-action-row > .home-free-widget {
+    justify-content: center;
     width: 100%;
-    border-radius: 20px;
-    padding: 22px 16px;
-    --wy: 0px;
-  }
-
-  .orbit-collection {
-    grid-column: 1 / -1;
-    width: 100%;
-    padding: 16px;
-  }
-
-  .orbit-collection p {
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-  }
-
-  .orbit-lab-entry,
-  .github-widget,
-  .bilibili-widget {
-    grid-row: auto;
-    justify-self: stretch;
-    width: 100%;
-    height: 44px;
     min-height: 44px;
-    padding: 0 12px;
-    --motion-x: 0px;
-    --motion-y: 0px;
-    --wy: 0px;
-  }
-
-  .orbit-lab-entry {
-    grid-column: 1 / 3;
-  }
-
-
-
-  .github-widget {
-    grid-column: 3 / 5;
-    justify-content: center;
-  }
-
-  .bilibili-widget {
-    grid-column: 5 / 7;
-    justify-content: center;
-  }
-
-  .profile-avatar {
-    width: 96px;
-    height: 96px;
-    margin-bottom: 18px;
-    font-size: 1.55rem;
-  }
-
-  .profile-hub h1 {
-    font-size: clamp(1.9rem, 8vw, 2.6rem);
-  }
-
-  .profile-hub .summary {
-    max-width: 300px;
-    font-size: 0.92rem;
-    line-height: 1.6;
+    height: auto;
+    gap: 6px;
+    padding: 8px 4px;
   }
 
   .profile-actions {
@@ -7059,167 +7103,87 @@ body:has(main[data-route-status]) .create-menu {
   }
 }
 
-@media (max-width: 380px) {
-  .orbital-home {
-    padding-inline: 10px;
-  }
-
-  .orbital-stage {
-    gap: 10px;
-  }
-
-  .orbit-lab-entry,
-  .github-widget,
-  .bilibili-widget {
-    padding: 0 10px;
-    font-size: 0.78rem;
-  }
-
-  .profile-avatar {
-    width: 88px;
-    height: 88px;
-  }
-}
-
-/* ---- Mobile portrait: single DOM flex flow (replaces dual-DOM system) ---- */
-@media (max-width: 640px) and (orientation: portrait) {
-  .orbital-home {
-    --home-column-width: 430px;
-    --home-column-gutter: clamp(12px, 4vw, 18px);
-    min-height: 100svh;
-    padding: 0;
-    place-items: stretch center;
-  }
-
-  /* Switch orbital-stage from grid/absolute canvas to a flex column */
-  .orbital-stage {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    min-height: 100svh;
-    width: min(var(--home-column-width), 100%);
-    margin: 0 auto;
-    padding:
-      clamp(44px, 7svh, 72px)
-      var(--home-column-gutter)
-      clamp(18px, 4svh, 34px);
-    gap: clamp(12px, 2.4svh, 22px);
-    /* Ensure it's always visible (override the grid-mode visibility state) */
-    visibility: visible;
-    opacity: 1;
-    pointer-events: auto;
-    transform: none;
-    transition: none;
-  }
-
-  /* All free-positioned widgets revert to flow layout */
-  .home-free-widget {
-    position: static;
-    left: auto;
-    top: auto;
-    width: 100%;
-    height: auto;
-    min-width: 0;
-    max-width: 100%;
-    --motion-x: 0px;
-    --motion-y: 0px;
-    --wy: 0px;
-  }
-
-  .floating-widget {
-    --home-hover-lift: -2px;
-  }
-
-  /* Display order: profile → collection → action buttons */
+/* In a short landscape window the same compact cards can sit side by side. */
+@media (max-width: 640px), (max-width: 960px) and (max-height: 500px) and (orientation: landscape) {
   .profile-hub {
-    order: 1;
-    grid-column: auto;
-    grid-row: auto;
-    width: 100%;
+    grid-template-columns: auto minmax(0, 1fr);
+    grid-template-areas: "avatar name" "avatar role" "bio bio";
+    column-gap: 16px;
+    justify-items: start;
+    padding: clamp(18px, 5vw, 24px);
     border-radius: 20px;
-    padding: clamp(20px, 4svh, 28px) 16px;
-    --wy: 0px;
+    text-align: start;
   }
 
   .profile-hub .profile-avatar {
-    width: clamp(88px, 24vw, 104px);
-    height: clamp(88px, 24vw, 104px);
-    margin-bottom: clamp(16px, 2.4svh, 22px);
+    grid-area: avatar;
+    width: clamp(56px, 16vw, 72px);
+    height: auto;
+    aspect-ratio: 1;
+    align-self: center;
+    margin: 0;
+    font-size: 1.25rem;
   }
 
   .profile-hub h1 {
-    font-size: clamp(1.9rem, 8vw, 2.7rem);
+    grid-area: name;
+    align-self: end;
+    margin: 0;
+    font-size: clamp(1.65rem, 7vw, 2.1rem);
+    line-height: 1.2;
+  }
+
+  .profile-role {
+    grid-area: role;
+    align-self: start;
+    margin: 4px 0 0;
+    font-size: 0.875rem;
+    overflow-wrap: anywhere;
   }
 
   .profile-hub .summary {
-    max-width: 310px;
-    font-size: 0.92rem;
-    line-height: 1.6;
+    grid-area: bio;
+    max-width: none;
+    margin-top: 16px;
+    font-size: 1rem;
+    line-height: 1.65;
+    text-wrap: pretty;
   }
 
   .orbit-collection {
-    order: 2;
-    grid-column: auto;
-    grid-row: auto;
-    width: 100%;
-    padding: clamp(14px, 3svh, 18px);
+    gap: 6px;
+    padding: 16px;
+  }
+
+  .orbit-collection h2 {
+    white-space: normal;
   }
 
   .orbit-collection p {
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
+    display: block;
+    margin: 0;
+    font-size: 0.875rem;
+    overflow-wrap: anywhere;
   }
 
-  /* The laboratory and social links share one row. */
-  .home-action-row {
-    display: flex;
-    order: 3;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: clamp(10px, 2.2vw, 14px);
-    width: 100%;
+  .collection-links {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
   }
 
-  .orbit-lab-entry {
-    grid-column: auto;
-    grid-row: auto;
-    justify-self: auto;
-    width: auto;
-    height: 44px;
+  .collection-links a {
     min-height: 44px;
-    padding: 0 16px;
-    flex: 1 1 0;
-    --motion-x: 0px;
-    --motion-y: 0px;
-    --wy: 0px;
+    gap: 8px;
+    overflow-wrap: anywhere;
   }
 
-  .github-widget,
-  .bilibili-widget {
-    grid-column: auto;
-    grid-row: auto;
-    width: auto;
-    height: 44px;
-    min-height: 44px;
-    padding: 0 16px;
-    flex: 1 1 0;
-    justify-content: center;
-    --motion-x: 0px;
-    --motion-y: 0px;
-    --wy: 0px;
-  }
-}
-
-@media (max-width: 380px) and (orientation: portrait) {
-  .orbital-stage {
-    gap: clamp(10px, 2svh, 18px);
+  .collection-links span {
+    font-size: 0.9rem;
   }
 
-  .orbit-lab-entry,
-  .github-widget,
-  .bilibili-widget {
-    padding: 0 10px;
-    font-size: 0.78rem;
+  /* The playback guide follows the two pairs of section links. */
+  .collection-links a:last-child {
+    grid-column: 1 / -1;
   }
 }
 
@@ -7348,51 +7312,83 @@ body:has(main[data-route-status]) .create-menu {
   }
 }
 
+@media (min-width: 641px) and (max-width: 760px) {
+  .site-header nav a {
+    padding-inline: 8px;
+    white-space: nowrap;
+  }
+}
+
 @media (max-width: 640px) {
   .liquid-blobs {
     filter: none;
   }
 
   .site-header {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 10px;
-    padding-top: 12px;
-    padding-bottom: 12px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: "brand tools" "nav nav";
+    gap: 0 8px;
+    padding: 4px 14px 6px;
   }
 
+  .site-header .brand {
+    grid-area: brand;
+    display: flex;
+    width: fit-content;
+    max-width: 100%;
+    min-height: 44px;
+    align-items: center;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+
+  /* Give sections the whole second row, including on devices with author tools.
+     The row can still scroll independently at enlarged text sizes. */
   .site-header nav {
-    width: 100%;
-    justify-content: stretch;
+    grid-area: nav;
+    min-width: 0;
+    margin-inline-start: 0;
+    overflow-x: auto;
+    overscroll-behavior-inline: contain;
+    scrollbar-width: none;
   }
 
   .site-header-actions {
-    width: 100%;
+    grid-area: tools;
+    position: relative;
+    align-self: start;
     gap: 6px;
   }
 
-  .site-header-actions nav {
-    width: auto;
-    flex: 1;
-    min-width: 0;
+  .site-header .bg-control-toggle,
+  .appearance-panel-close {
+    width: 44px;
+    height: 44px;
   }
 
-  /* Anchor the popover to the right screen edge on small screens */
+  /* Both disclosures align with the outer edge of the tools, including when
+     the author's trigger is one button further in. */
+  .site-header-actions .author-menu {
+    position: static;
+  }
+
   .bg-control-panel {
     right: -6px;
     width: min(352px, calc(100vw - 20px));
     max-height: calc(100dvh - 112px);
   }
 
-  .appearance-panel-close {
-    width: 40px;
-    height: 40px;
+  .site-header .bg-control-panel {
+    right: 0;
+    width: min(352px, calc(100vw - 28px));
+    max-height: calc(100dvh - 72px);
   }
 
   .theme-editor-tabs button,
   .bg-control-modes button,
   .appearance-panel-tabs button {
-    min-height: 42px;
+    min-height: 44px;
   }
 
   .hsv-number-grid input,
@@ -7401,11 +7397,21 @@ body:has(main[data-route-status]) .create-menu {
   }
 
   .site-header nav a {
-    flex: 1;
+    flex: 1 0 0;
+    min-width: max-content;
+    min-height: 44px;
     justify-content: center;
-    text-align: center;
-    padding: 8px 8px;
-    font-size: 0.82rem;
+    padding: 6px;
+    font-size: 0.9rem;
+    white-space: nowrap;
+  }
+
+  .site-header nav a:focus-visible {
+    outline-offset: -3px;
+  }
+
+  .site-header nav a svg {
+    display: none;
   }
 
   .shell {
@@ -7414,7 +7420,11 @@ body:has(main[data-route-status]) .create-menu {
   }
 
   .page-stack {
-    gap: 40px;
+    gap: 28px;
+  }
+
+  .list-page-lead {
+    margin-top: 8px;
   }
 
   .content-grid {
@@ -7425,7 +7435,59 @@ body:has(main[data-route-status]) .create-menu {
     grid-column: 1 / -1;
   }
 
+  /* A coverless article or video already has its full title in the link. */
+  .content-card-media:has(> .media-placeholder) {
+    display: none;
+  }
+
+  .content-grid li:has(> .sort-handle) .content-card:has(.media-placeholder) .content-card-copy {
+    padding-inline-end: 64px;
+  }
+
+  .content-card h2:last-child {
+    margin-bottom: 0;
+  }
+
+  .article-content-grid {
+    gap: 12px;
+  }
+
+  .article-header h1 {
+    font-size: clamp(1.55rem, 6.8vw, 2rem);
+    line-height: 1.25;
+  }
+
+  .article-tags li {
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .article-toc {
+    padding: 6px 12px;
+  }
+
+  /* A portrait cover shares the disclosure row instead of pushing the first
+     paragraph down by the full height of the image. */
+  .article-toc:has(> .article-toc-cover) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+    column-gap: 8px;
+  }
+
+  .article-toc-cover {
+    width: auto;
+    max-width: 72px;
+    height: 44px;
+    margin: 0;
+  }
+
+  .article-toc .article-toc-label {
+    margin-block: 6px;
+  }
+
   .article-toc nav {
+    grid-column: 1 / -1;
     columns: auto;
   }
 
@@ -9210,31 +9272,25 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 @media (max-width: 640px) {
-  /* Navigation remains usable without compressing labels into unreadable pills. */
-  .site-header-actions nav {
-    flex: 1 1 auto;
-    justify-content: flex-start;
-    overflow-x: auto;
-    overscroll-behavior-inline: contain;
-    scrollbar-width: none;
-    -webkit-overflow-scrolling: touch;
+  /* Give the lead the full line. The album's live status stays mounted below
+     it and takes up space only when there is a message to read. */
+  .list-page-header {
+    display: block;
   }
 
-  .site-header-actions nav::-webkit-scrollbar {
-    display: none;
+  .list-page-header > button,
+  .list-page-header .album-toolbar-status:not(:empty) {
+    margin-top: 8px;
   }
 
-  .site-header nav a {
-    flex: 0 0 auto;
-    min-width: max-content;
-    padding-inline: 10px;
-    white-space: nowrap;
+  .list-page-header .album-toolbar {
+    max-width: 100%;
+    justify-items: start;
   }
 
-  /* Five sections fit a phone's width once the icons step aside, so nothing hides
-     past the edge; the scroll above stays only as a fallback for the narrowest screens. */
-  .site-header nav a svg {
-    display: none;
+  .list-page-header .album-toolbar-status {
+    min-height: 0;
+    text-align: start;
   }
 
   .album-detail {
@@ -10759,19 +10815,26 @@ object {
   z-index: 1;
 }
 
-/* A phone's stage would otherwise fill the screen and push the strip below it.
-   The grid still holds the strip at the bottom of a short page, and long content
-   scrolls as usual. */
-@media (max-width: 640px) and (orientation: portrait) {
-  .orbital-stage {
-    min-height: 0;
-    padding-top: clamp(24px, 3.5svh, 44px);
-    padding-bottom: 0;
-    gap: clamp(10px, 1.6svh, 16px);
-  }
-
+@media (max-width: 640px) {
   .orbital-home .home-contact-slot {
     margin-top: 12px;
+  }
+}
+
+@media (min-width: 641px) and (max-width: 960px) and (max-height: 500px) and (orientation: landscape) {
+  .orbital-home {
+    padding-top: 16px;
+  }
+
+  .orbital-stage {
+    width: min(800px, 100%);
+    gap: 12px;
+  }
+
+  .orbital-canvas {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
   }
 }
 
@@ -10917,7 +10980,7 @@ object {
   }
 }
 
-@media (max-width: 640px) and (orientation: portrait) {
+@media (max-width: 640px) {
   .home-diagram[data-pinned] {
     width: calc(min(var(--home-column-width), 100%) - 2 * var(--home-column-gutter));
   }
@@ -10954,6 +11017,7 @@ object {
 /* Keep the stage and its controls still while the strip streams, including when it
    resolves empty. The reserved height follows the same dimensions as the film. */
 .home-contact-slot {
+  --strip-frame-width: 93px;
   --strip-frame-height: 62px;
   --strip-rail-height: 15px;
   --strip-bottom-padding: 12px;
@@ -10990,6 +11054,7 @@ object {
 }
 
 .contact-strip-track {
+  --strip-center-gutter: calc((100% - var(--strip-frame-width)) / 2);
   position: relative;
   display: flex;
   flex: none;
@@ -10997,7 +11062,7 @@ object {
   min-width: 100%;
   margin: 0;
   /* The oldest frame can scroll clear of the left fade. */
-  padding: var(--strip-rail-height) calc(50% - 46.5px) var(--strip-rail-height) var(--strip-fade-width);
+  padding: var(--strip-rail-height) var(--strip-center-gutter) var(--strip-rail-height) var(--strip-fade-width);
   justify-content: flex-end;
   gap: 8px;
   --lamp-reach: linear-gradient(to right,
@@ -11052,7 +11117,7 @@ object {
 .contact-frame {
   position: relative;
   display: block;
-  width: 93px;
+  width: var(--strip-frame-width);
   color: var(--text-secondary);
   text-decoration: none;
 }
@@ -11140,6 +11205,25 @@ object {
   overflow: hidden;
   font-weight: 500;
   text-overflow: ellipsis;
+}
+
+@media (hover: none) and (pointer: coarse) {
+  .contact-strip {
+    scroll-snap-type: x proximity;
+  }
+
+  /* Leave room for the oldest frame to reach the same reading position as the newest. */
+  .contact-strip-track {
+    padding-inline-start: var(--strip-center-gutter);
+  }
+
+  .contact-frame {
+    scroll-snap-align: center;
+  }
+
+  .contact-strip-track:not([data-lamp]) > [data-centered] {
+    --print: 1;
+  }
 }
 
 @media (hover: hover) and (pointer: fine) {

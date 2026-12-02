@@ -8,6 +8,93 @@ const { startFixture } = require("./helpers/create-menu-fixture.cjs");
 // Pointer activity anywhere restarts the player's 2.5 s timer, as a real tap would.
 const wake = p => p.evaluate(() => document.dispatchEvent(new PointerEvent("pointermove", { bubbles: true })));
 
+async function checkPhoneContents(page, fixture) {
+  const headings = ["## 拍摄与参考", "### 建立参考白", "### 校验曝光", "## 数字中间片", "### 还原暗部的纹理",
+    "### 比较不同曝光下的高光过渡与暗部纹理", "## 放映与交付", "### 选择输出色域", "### 校验曝光"];
+  const paragraph = "在相同的观察环境下对照参考画面，检查灰阶过渡和暗部层次。".repeat(30);
+  fixture.collections.posts.push(
+    { id: 41, slug: "reading-contents", title: "从底片到放映", published: true, content: headings.map(h => h + "\n\n" + paragraph).join("\n\n") },
+    { id: 42, slug: "reading-note", title: "一页手记", published: true, content: "记录一次放映。" },
+  );
+  await page.goto(`${fixture.url}/posts/reading-contents`, { waitUntil: "networkidle" });
+  await page.locator("article h2").last().evaluate(h => h.scrollIntoView({ block: "start", behavior: "instant" }));
+  await page.waitForFunction(() => document.querySelector('.article-toc a[aria-current="location"]')?.textContent === "放映与交付");
+  const readingY = await page.evaluate(() => scrollY);
+  const tools = page.getByRole("button", { name: "页面工具", exact: true });
+  const toc = page.getByRole("navigation", { name: "本页目录", exact: true });
+  const backToTop = page.getByRole("button", { name: "回到顶部", exact: true });
+  const copy = page.getByRole("button", { name: "复制本页链接", exact: true });
+  async function checkFootprint() {
+    const viewport = page.viewportSize();
+    const [panel, back, share] = await Promise.all([
+      page.getByRole("group", { name: "页面工具", exact: true }).boundingBox(),
+      backToTop.boundingBox(), copy.boundingBox(),
+    ]);
+    assert.ok(panel.width * panel.height <= viewport.width * viewport.height / 4, "At least three quarters of the screen stays clear of the directory.");
+    if (viewport.height > viewport.width) assert.ok(panel.y >= viewport.height / 2, "The upper half of the reading page stays clear in portrait.");
+    assert.ok(Math.abs(back.y - share.y) < 1 && back.x + back.width <= share.x + 1, "Both actions share one row.");
+    assert.ok(back.height >= 44 && share.height >= 44);
+    assert.ok(await toc.getByRole("link").evaluateAll(links => links.every(link =>
+      link.getBoundingClientRect().height >= 44 && link.scrollWidth <= link.clientWidth + 1)));
+    return { viewport, panel };
+  }
+  await tools.tap();
+  await toc.waitFor();
+  assert.deepEqual(await toc.getByRole("link").allTextContents(), headings.map(h => h.slice(h.indexOf(" ") + 1)));
+  await page.waitForFunction(() => document.activeElement?.textContent === "放映与交付" && document.activeElement.matches('.page-tools-toc a[aria-current="location"]'));
+  const current = toc.locator('[aria-current="location"]');
+  assert.ok(await current.evaluate(link => {
+    const list = link.parentElement;
+    const row = link.getBoundingClientRect(), bounds = list.getBoundingClientRect();
+    return list.scrollHeight > list.clientHeight && row.top >= bounds.top - 1 && row.bottom <= bounds.bottom + 1;
+  }));
+  assert.equal(await page.evaluate(() => scrollY), readingY);
+  const layouts = [await checkFootprint()];
+  await page.screenshot({ path: path.join(fixture.output, "mobile-article-contents.png"),
+    animations: "disabled", style: "nextjs-portal { visibility: hidden !important; }" });
+  await toc.getByRole("link").first().evaluate(link => { link.parentElement.scrollTop = 0; });
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => scrollY), readingY);
+  assert.ok(await tools.evaluate(button => button === document.activeElement));
+
+  await tools.tap();
+  const target = page.locator("article h3").last();
+  const id = await target.getAttribute("id");
+  const entries = await page.evaluate(() => history.length);
+  await toc.getByRole("link", { name: "校验曝光", exact: true }).last().tap();
+  await page.waitForFunction(id => document.activeElement?.id === id && decodeURIComponent(location.hash.slice(1)) === id, id);
+  assert.equal(await tools.getAttribute("aria-expanded"), "false");
+  assert.equal(await page.evaluate(() => history.length), entries);
+  assert.ok(await target.evaluate(el => Math.abs(el.getBoundingClientRect().top - parseFloat(getComputedStyle(el).scrollMarginTop)) < 2));
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await tools.tap();
+  await toc.waitFor();
+  layouts.push(await checkFootprint());
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 844, height: 390 });
+  await tools.tap();
+  await toc.waitFor();
+  layouts.push(await checkFootprint());
+  assert.ok(await copy.evaluate(button => button.getBoundingClientRect().bottom <= innerHeight));
+  await backToTop.tap();
+  await page.waitForFunction(() => scrollY === 0);
+  assert.equal(await tools.getAttribute("aria-expanded"), "false");
+  await tools.tap();
+  await toc.waitFor();
+  await page.setViewportSize({ width: 1024, height: 768 });
+  await page.waitForFunction(() => document.activeElement?.matches('.create-menu button[aria-expanded="false"]'));
+  await page.setViewportSize({ width: 320, height: 568 });
+  await page.getByRole("link", { name: "返回文章", exact: true }).tap();
+  await page.waitForURL("**/posts");
+  await page.getByRole("link", { name: "一页手记", exact: true }).tap();
+  await page.waitForURL("**/posts/reading-note");
+  await tools.tap();
+  await copy.waitFor();
+  assert.equal(await toc.count(), 0, "An article without headings has no stale chapter links.");
+  return layouts;
+}
+
 async function main() {
   const engine = process.env.PHASE6_BROWSER === "firefox" ? firefox : webkit;
   const fixture = await startFixture({ name: `phase6-${engine.name()}`, cmsPort: 18058, apiPort: 18063, webPort: 13003 });
@@ -45,7 +132,8 @@ async function main() {
     await page.waitForFunction(() => getComputedStyle(document.querySelectorAll(".page-tools-swatches rect")[1]).fill === "rgb(226, 232, 238)");
     const fill = await page.locator(".page-tools-swatches rect").nth(1).evaluate(element => getComputedStyle(element).fill);
     assert.equal(fill, "rgb(226, 232, 238)");
-    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "本页目录", exact: true }).click();
+    await page.waitForFunction(() => document.activeElement === document.querySelector(".article-toc nav"));
     await page.evaluate(() => scrollTo({ top: innerHeight + 50, behavior: "instant" }));
     await tools.click();
     await page.getByRole("button", { name: "回到顶部", exact: true }).waitFor();
@@ -191,6 +279,12 @@ async function main() {
       await route.fulfill({ path: path.join(media, file), contentType: file.endsWith("m3u8") ? "application/vnd.apple.mpegurl" : "video/mp2t" });
     });
     const phone = await mobile.newPage();
+    await phone.emulateMedia({ reducedMotion: "reduce" });
+    await phone.setViewportSize({ width: 320, height: 568 });
+    report.phoneContents = await checkPhoneContents(phone, fixture);
+    pass("phone article tools show the current chapter in place, navigate duplicate titles, and clear on the next article");
+    await phone.emulateMedia({ reducedMotion: "no-preference" });
+    await phone.setViewportSize({ width: 390, height: 844 });
     await phone.goto(`${fixture.url}/videos/phase6-video`, { waitUntil: "networkidle" });
     await phone.waitForFunction(() => document.querySelector("video")?.readyState >= 2);
     await phone.evaluate(async () => { const video = document.querySelector("video"); video.muted = true; video.loop = true; await video.play(); });

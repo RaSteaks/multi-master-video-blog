@@ -57,7 +57,7 @@ export default async function VideosPage({
                       decoding="async"
                     />
                   ) : (
-                    // No cover: the frame carries the title, as the home film strip does.
+                    // Wider grids print the title in the empty frame. Phones use the caption alone.
                     <div className="media-placeholder" aria-hidden="true">
                       <span>{video.title}</span>
                     </div>

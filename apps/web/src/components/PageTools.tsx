@@ -1,7 +1,7 @@
 "use client";
 
 import { usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { ActionMenu, type ActionMenuItem } from "@/components/ActionMenu";
 import { useCreateMenuBehavior } from "@/lib/create-menu-behavior";
 import { PAGE_TOOLS_OPEN_EVENT, usePageTools } from "@/lib/page-tools-registry";
@@ -19,10 +19,26 @@ export function PageTools() {
   const [notice, setNotice] = useState("");
   const behavior = useCreateMenuBehavior(open);
   const article = /^\/posts\/[^/]+$/.test(pathname);
+  const [singleColumn, setSingleColumn] = useState(false);
   const video = /^\/videos\/[^/]+$/.test(pathname);
   const album = /^\/albums\/[^/]+$/.test(pathname);
   const list = ["/posts", "/videos", "/albums", "/project", "/about"].includes(pathname);
   const available = article || video || album || (list && (pastScreen || pageTools.length > 0));
+  useEffect(() => {
+    if (!article) return;
+    // Matches the width where the article sidebar moves above the text.
+    const layout = matchMedia("(max-width: 960px)");
+    setSingleColumn(layout.matches);
+    const update = () => {
+      // Crossing into the sidebar layout removes the focused chapter link.
+      // Return focus before switching layouts, as when dismissing with Escape.
+      document.activeElement?.closest(".create-menu")?.querySelector<HTMLButtonElement>(".action-menu-trigger")?.focus({ preventScroll: true });
+      setOpen(false);
+      setSingleColumn(layout.matches);
+    };
+    layout.addEventListener("change", update);
+    return () => layout.removeEventListener("change", update);
+  }, [article]);
   useEffect(() => {
     const update = () => setPastScreen(scrollY > innerHeight);
     update(); setNotice("");
@@ -55,27 +71,24 @@ export function PageTools() {
     void navigator.clipboard.writeText(url.href).then(() => setNotice("已复制"))
       .catch(() => setNotice("复制失败，请从地址栏复制链接。"));
   }
-  const items: ActionMenuItem[] = pageTools.map(tool => ({ label: tool.label, icon: tool.icon, value: tool.value, onSelect: tool.onSelect }));
+  const items: ActionMenuItem[] = [];
+  const sections: ReactNode[] = [];
+  for (const tool of pageTools) {
+    if (article && singleColumn && tool.renderCompact) {
+      sections.push(<Fragment key={tool.id}>{tool.renderCompact(() => setOpen(false))}</Fragment>);
+    } else {
+      items.push(tool);
+    }
+  }
   if (pastScreen && !video) items.push({ label: "回到顶部", icon: <ToolIcon path="m6 10 6-6 6 6M12 4v16" />,
     onSelect: () => window.scrollTo({ top: 0, behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" }) });
-  if (article) items.push({ label: "本页目录", icon: <ToolIcon path="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01" />,
-    onSelect: () => {
-      const toc = document.querySelector<HTMLElement>(".article-toc nav, .article-toc");
-      if (!toc) { setNotice("本文暂无目录。"); return; }
-      const toggle = toc.closest(".article-toc")?.querySelector<HTMLButtonElement>('.article-toc-toggle[aria-expanded="false"]');
-      toggle?.click();
-      // Wait for ArticleToc's mobile disclosure to commit before focusing its nav.
-      requestAnimationFrame(() => {
-        toc.tabIndex = -1; toc.focus({ preventScroll: true }); toc.scrollIntoView({ block: "nearest", behavior: "instant" });
-      });
-    } });
   if (video && behavior.videoAvailable) items.push(
     { label: "全屏", icon: <ToolIcon path="M8 3H3v5M16 3h5v5M3 16v5h5M21 16v5h-5" />, onSelect: () => window.dispatchEvent(new Event("player-fullscreen")) },
     { label: "复制当前时间点链接", icon: <ToolIcon path="M12 6v6l4 2M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18" />, keepOpen: true, onSelect: () => copy(true) },
   );
   if (article || video || album) items.push({ label: "复制本页链接", icon: <ToolIcon path="M8 8h12v12H8ZM16 8V4H4v12h4" />, keepOpen: true, onSelect: () => copy() });
   return <ActionMenu className={`create-menu${behavior.hidden ? " create-menu--hidden" : ""}${behavior.retreated ? " create-menu--retreated" : ""}`}
-    open={open} onOpenChange={setOpen} hidden={behavior.hidden} label="页面工具" placement="up" groups={[{ items }]}
+    open={open} onOpenChange={setOpen} hidden={behavior.hidden} label="页面工具" placement="up" header={sections} groups={[{ items }]}
     trigger={<svg className="page-tools-swatches" width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
       <rect x="3.6" y="3.6" width="8.5" height="8.5" rx="1.1" />
       <rect x="13.9" y="3.6" width="8.5" height="8.5" rx="1.1" />

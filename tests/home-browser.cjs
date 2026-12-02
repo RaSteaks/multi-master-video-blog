@@ -107,6 +107,33 @@ async function main() {
     cover.append("title", "cover");
     cover.append("file", new Blob([await sharp({ create: { width: 1280, height: 720, channels: 3, background: "#c0392b" } }).png().toBuffer()], { type: "image/png" }), "cover.png");
     fixture.collections.posts[0].cover_image = (await (await fetch(`${fixture.cmsUrl}/files`, { method: "POST", body: cover })).json()).data.id;
+    const phone = await browser.newContext({ viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true, reducedMotion: "reduce" });
+    const mobile = await phone.newPage();
+    await mobile.goto(fixture.url, { waitUntil: "networkidle" });
+    const caption = title => mobile.waitForFunction(expected => {
+      const shown = [...document.querySelectorAll(".contact-frame-label")].filter(label => getComputedStyle(label).opacity === "1");
+      return shown.length === 1 && shown[0].querySelector("strong").textContent === expected;
+    }, title);
+    const mobileStrip = mobile.locator(".contact-strip");
+    await caption("最新的文章");
+    await mobileStrip.evaluate(element => element.scrollTo({ left: -element.scrollWidth, behavior: "instant" }));
+    await caption("最早的视频");
+    await mobileStrip.evaluate(element => element.scrollTo({ left: 0, behavior: "instant" }));
+    await caption("最新的文章");
+    await mobile.locator('.contact-frame[href="/posts/fixture-post"]').tap();
+    await mobile.waitForURL("**/posts/fixture-post");
+    const toggle = mobile.getByRole("button", { name: "目录 · 2 节" });
+    const thumb = await mobile.locator(".article-toc-cover").boundingBox();
+    const disclosure = await toggle.boundingBox();
+    assert.ok(thumb.x + thumb.width <= disclosure.x && thumb.y < disclosure.y + disclosure.height
+      && thumb.y + thumb.height > disclosure.y, "The cover and the disclosure share a row.");
+    await toggle.tap();
+    await mobile.getByRole("link", { name: "第二节", exact: true }).tap();
+    assert.ok(await mobile.locator("article h2").last().evaluate(element => element === document.activeElement));
+    assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+    await phone.close();
+    pass("scrolling the film on a phone reveals its caption, one tap opens the work and the compact contents jumps to a chapter");
+
     await page.goto(fixture.url, { waitUntil: "networkidle" });
     const coverFrame = '.contact-frame[href="/posts/fixture-post"] img';
     assert.equal(await page.locator(coverFrame).evaluate(image => new URL(image.currentSrc).searchParams.get("key")), "contact-frame");
@@ -225,7 +252,8 @@ async function main() {
     });
     assert.equal(await longStrip.evaluate(element => Math.abs(element.scrollLeft)), 0, "A long strip opens on its newest frame.");
     assert.ok(await pageCentre() < 1, "The newest frame stays centred on a long strip.");
-    await page.setViewportSize({ width: 390, height: 560 });
+    // On a short phone even the compact profile and index put the pinned plot offscreen.
+    await page.setViewportSize({ width: 320, height: 420 });
     await page.evaluate(() => scrollTo({ top: 0, behavior: "instant" }));
     await page.waitForFunction(() => document.querySelector(".home-diagram canvas").getBoundingClientRect().top > innerHeight);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));

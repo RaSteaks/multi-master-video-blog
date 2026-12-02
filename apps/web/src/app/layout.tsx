@@ -83,8 +83,8 @@ export default async function RootLayout({
           <IntentLink className="brand" href="/" eager={eagerPrefetch} aria-label={`${siteConfig.title} - 首页`}>
             {siteConfig.title}
           </IntentLink>
+          <NavBar eagerPrefetch={eagerPrefetch} />
           <div className="site-header-actions">
-            <NavBar eagerPrefetch={eagerPrefetch} />
             <AuthorControl />
             <BackgroundControl
               images={bgImages}

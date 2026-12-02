@@ -589,6 +589,25 @@ let base;
   }
 
   {
+    const context = await browser.newContext({ viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true });
+    const p = await context.newPage();
+    // Reproduce a missed native jump: the fragment is in the URL, the page is
+    // still at the top, and the article's client code has yet to mount.
+    await p.route("**/client.js", route => route.fulfill({ contentType: "text/javascript", body: "" }));
+    await p.goto(base);
+    await p.evaluate(() => history.replaceState(history.state, "", "#section-24"));
+    assert.equal(await p.evaluate(() => scrollY), 0);
+    await p.unroute("**/client.js");
+    await p.addScriptTag({ url: `${base}/client.js` });
+    await p.waitForFunction(() => {
+      const rect = document.getElementById("section-24").getBoundingClientRect();
+      return rect.height > 0 && rect.top >= 0 && rect.bottom <= innerHeight;
+    });
+    pass("A phone recovers a missed fragment jump when the article mounts");
+    await context.close();
+  }
+
+  {
     const { context, page: p } = await newPage({ width: 1280, height: 900 }, { reduced: true });
     const behaviors = [];
     await p.exposeFunction("__record", (value) => behaviors.push(value));

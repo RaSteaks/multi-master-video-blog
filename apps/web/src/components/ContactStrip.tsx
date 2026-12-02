@@ -8,7 +8,7 @@ import { ProjectPreview } from "./ProjectPreview";
 import { IntentLink } from "./IntentLink";
 
 function FrameContent({ frame, live }: { frame: ContactFrame; live: boolean }) {
-  const title = <span className="contact-frame-title">{frame.title}</span>;
+  const title = <span className="contact-frame-title" aria-hidden="true">{frame.title}</span>;
   return (
     <>
       <div className="contact-frame-picture" data-vt={frame.morphsCover ? "cover" : "frame"}>
@@ -27,9 +27,8 @@ function FrameContent({ frame, live }: { frame: ContactFrame; live: boolean }) {
   );
 }
 
-// The lamp is the strip's one selection: the frame's rise and its label are read from
-// how near the lamp is (--lamp-i, in frames), so a look moving along the strip hands
-// over in the lamp's own glide instead of one frame dropping as the next one pops.
+// Hover and keyboard focus move one lamp. Its distance from a frame controls
+// the lift and caption, so both follow the same glide along the strip.
 function aimLamp(track: HTMLElement, target: EventTarget) {
   const frame = (target as Element).closest("li");
   // Bare film past either end: nothing there to look at.
@@ -54,6 +53,28 @@ function douseLamp(track: HTMLElement) {
 export function ContactStrip({ frames }: { frames: ContactFrame[] }) {
   const trackRef = useRef<HTMLOListElement>(null);
   const [live, observeBudget] = useWebsitePreviews<string>();
+
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track) return;
+    const touch = matchMedia("(hover: none) and (pointer: coarse)");
+    // Observe a thin band at the middle of the strip. A swipe can reveal a
+    // caption without taking focus or consuming the tap that opens the work.
+    const centerObserver = new IntersectionObserver(entries => {
+      for (const entry of entries) entry.target.toggleAttribute("data-centered", entry.isIntersecting);
+    }, { root: track.parentElement, rootMargin: "0px -49.9%" });
+    const observe = () => {
+      centerObserver.disconnect();
+      if (!touch.matches) return;
+      for (const frame of track.children) centerObserver.observe(frame);
+    };
+    observe();
+    touch.addEventListener("change", observe);
+    return () => {
+      touch.removeEventListener("change", observe);
+      centerObserver.disconnect();
+    };
+  }, [frames]);
 
   useEffect(() => {
     const visible = new Set<string>();

@@ -419,6 +419,11 @@ readout controls and the em-relative station signs use the `support*` radii.
   runs the shared `ProjectPreview` instead: on-screen frames only, the newest three
   at most (one up to 700px), never under reduced motion, with its title beneath until
   the frame fires its unverified load event.
+  On touch screens the frame centred by a horizontal scroll shows its date and
+  title. A single tap opens it. The phone profile places the avatar beside the
+  name, with the bio underneath. The four section links form two pairs above
+  the full-width playback guide. Short landscape windows from 641–960px put
+  the profile beside the index.
   The strip presents the creator's development history. The profile and its
   category links keep their positions and remain available while the timeline
   loads, when the CMS returns no entries, and when the CMS is unavailable.
@@ -477,8 +482,16 @@ readout controls and the em-relative station signs use the `support*` radii.
   router history state. Entries carry `data-depth` below the article's top heading
   level: chapters (depth 0) are bolder, rest brighter (`--toc-rest`) and open a small
   gap; sections step in, quieter and tighter. Beside the article the cover is a 72px
-  high thumbnail at its own ratio with the label at its lower edge; in one column it
-  spans the card, and from 641 to 960px the list reads down two columns.
+  high thumbnail at its own ratio with the label at its lower edge. From 641 to
+  960px the cover spans the card and the list reads down two columns. On phones a
+  44px-high thumbnail shares a row with the disclosure or label above the links.
+  In the single-column layout (up to 960px), 页面工具 opens a compact directory
+  in the lower-right corner. About two to three chapters fit above a single row
+  of actions. Each entry has a 44px tap target and the list scrolls independently.
+  The current section is in view. Selecting a chapter closes the panel and
+  moves focus to its heading in the article.
+  On a fresh fragment navigation, the article recovers a missed native jump if
+  its target was streamed after the browser first looked for it.
   `ArticleReading.module.css` owns an optional article-only progress line; it is
   omitted without scroll-timeline support and under reduced motion. The footer
   and cover are not reading progress. `MarkdownAssetImage` adds a neutral, sized
@@ -615,7 +628,8 @@ readout controls and the em-relative station signs use the `support*` radii.
   that can play (`isPlayableMaster`: verified, with a stream); while every master is
   still processing the meta reads "母版处理中". Covers are never zoomed on hover: the card lifts and the
   picture holds. A coverless laboratory card names its host until its frame paints. A coverless article
-  or video card shows its title in the frame, as the home film strip does.
+  or video card shows its title in the frame on wide screens. On phones its
+  caption becomes the entire link, with space for the author's sort handle.
 - The video page leads with the stage: title and a meta line (category, master count,
   date), then the frame. The description and tags follow the player like a wall label
   and fade with the other chrome while watching. On desktop the player is sized by the
@@ -695,8 +709,9 @@ readout controls and the em-relative station signs use the `support*` radii.
 - `/write` keeps its own editorial desk on purpose: a serif display face (Iowan Old
   Style, Noto Serif SC, Songti SC), numbered panels and a decorative ring. This is an
   author-only exception to the single type system; public pages never borrow it.
-- Phones (640px and below) hide the header nav icons so the five sections fit without
-  scrolling; coarse pointers get 44px targets on the header, home index and contents.
+- On phones (640px and below), the site name and utility buttons share the first
+  header row. The five text links share the full second row, with 44px touch
+  targets and horizontal scrolling available when enlarged text needs more room.
 - `AppearanceControl` owns the non-modal appearance panel and tab keyboard behavior.
 - `HsvPicker` owns the shared saturation/value plane, hue slider and numeric fields.
 - `LiquidSettings` owns disclosure and slot feedback, including a one-step undo.

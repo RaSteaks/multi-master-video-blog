@@ -29,7 +29,7 @@ export type ActionMenuGroup = {
  * It opens and closes like the appearance panel (AppearanceControl): a circle
  * grows from the trigger's centre to reveal the panel and shrinks back into
  * it on close, the panel staying mounted until that collapse ends; opening
- * moves focus to the first item.
+ * moves focus to the current location or the first item.
  *
  * Disclosure, not an ARIA menu: Tab moves through the items as ordinary links
  * and buttons, and the arrow keys move between them as a shortcut. Escape,
@@ -94,7 +94,11 @@ export function ActionMenu({
   }, [open, setOpen]);
 
   useEffect(() => {
-    if (open) panelRef.current?.querySelector<HTMLElement>(".action-menu-item")?.focus();
+    const panel = panelRef.current;
+    if (!open || !panel) return;
+    const item = panel.querySelector<HTMLElement>('.action-menu-item[aria-current="location"]')
+      ?? panel.querySelector<HTMLElement>(".action-menu-item");
+    item?.focus();
   }, [open]);
 
   // Reveal circle: centred on the trigger, its radius reaching the panel's

@@ -12,6 +12,50 @@ async function main() {
   const pass = message => { report.checks.push(message); console.log(`PASS ${message}`); };
   try {
     browser = await webkit.launch({ headless: true });
+    const phone = await browser.newContext({ viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true, reducedMotion: "reduce" });
+    await phone.addCookies([{ name: "author_device", value: "1", url: fixture.url }]);
+    page = await phone.newPage();
+    page.on("pageerror", error => report.errors.push(error.message));
+    await page.goto(`${fixture.url}/posts`, { waitUntil: "networkidle" });
+    await page.getByRole("button", { name: "工具", exact: true }).waitFor();
+    const sections = page.getByRole("navigation", { name: "主要导航" });
+    const links = await sections.getByRole("link").evaluateAll(elements => elements.map(link => {
+      const rect = link.getBoundingClientRect();
+      return rect.left >= 0 && rect.right <= innerWidth && rect.width >= 44 && rect.height >= 44
+        && link.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    }));
+    assert.deepEqual(links, Array(5).fill(true), "Every section is directly tappable with both tools present.");
+    const firstCardTop = section => page.locator(`${section} .content-grid .content-card`).first()
+      .evaluate(card => card.getBoundingClientRect().top + scrollY);
+    const postsTop = await firstCardTop(".glass-cards");
+    await sections.getByRole("link", { name: "相簿" }).tap();
+    await page.waitForURL("**/albums");
+    assert.equal(await firstCardTop(".album-index"), postsTop, "The empty album status leaves the shared list header at its normal height.");
+    await sections.getByRole("link", { name: "文章" }).tap();
+    await page.waitForURL("**/posts");
+    const post = page.getByRole("link", { name: "验收文章", exact: true });
+    assert.equal(await post.locator(".media-placeholder").isVisible(), false);
+    await post.tap();
+    await page.waitForURL("**/posts/fixture-post");
+    await sections.getByRole("link", { name: "关于" }).tap();
+    await page.waitForURL("**/about");
+    assert.equal(await sections.getByRole("link", { name: "关于" }).getAttribute("aria-current"), "page");
+    for (const [label, selector] of [["工具", ".author-menu .action-menu-panel"], ["外观设置", ".bg-control-panel"]]) {
+      const trigger = page.getByRole("button", { name: label, exact: true });
+      await trigger.tap();
+      const panel = page.locator(selector);
+      await panel.waitFor();
+      assert.ok(await panel.evaluate(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.left >= 0 && rect.right <= innerWidth && rect.top >= 0 && rect.bottom <= innerHeight;
+      }), `${label} stays inside the phone viewport`);
+      await page.keyboard.press("Escape");
+      await panel.waitFor({ state: "detached" });
+      assert.ok(await trigger.evaluate(element => element === document.activeElement));
+    }
+    await phone.close();
+    pass("a 320px touch screen fits all five sections, opens a text-only card and returns focus from both tools");
+
     const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     page = await context.newPage();
     page.on("pageerror", error => report.errors.push(error.message));
@@ -154,8 +198,13 @@ async function main() {
 
     await page.goto(`${fixture.url}/posts/fixture-post#${encodeURIComponent("第二节")}`, { waitUntil: "networkidle" });
     await page.waitForFunction(() => document.querySelector(".nav-pill")?.dataset.ready === "true");
-    const headingTop = await page.locator("article h2").last().evaluate(heading => heading.getBoundingClientRect().top);
-    assert.ok(headingTop >= 0 && headingTop < 844, `Deep link scrolled away from its heading at ${headingTop}`);
+    // Hydration places the nav pill before WebKit finishes its native fragment scroll.
+    await page.waitForFunction(() => {
+      const heading = document.getElementById("第二节");
+      if (!heading) return false;
+      const rect = heading.getBoundingClientRect();
+      return rect.height > 0 && rect.top >= 0 && rect.top < innerHeight;
+    }, null, { timeout: 5000 });
     const beforeResize = await page.evaluate(() => {
       scrollTo({ top: 1300, behavior: "instant" });
       return scrollY;

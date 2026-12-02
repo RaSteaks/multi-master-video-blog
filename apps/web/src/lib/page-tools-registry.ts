@@ -7,7 +7,15 @@ import { useEffect, useSyncExternalStore, type ReactNode } from "react";
  * author identity: a page adds an entry only while it is relevant (the laboratory's
  * 展示布局 while its author manages it) and removes it on unmount.
  */
-export type PageTool = { id: string; label: string; icon: ReactNode; value?: string; onSelect: () => void };
+export type PageTool = {
+  id: string;
+  label: string;
+  icon: ReactNode;
+  value?: string;
+  onSelect: () => void;
+  /** A single-column article can show its chapters directly above the shared actions. */
+  renderCompact?: (dismiss: () => void) => ReactNode;
+};
 
 /** Fired when the 页面工具 menu opens, so a page's own panel can step aside. */
 export const PAGE_TOOLS_OPEN_EVENT = "page-tools-open";
