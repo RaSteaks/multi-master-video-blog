@@ -3,7 +3,11 @@ import { fileURLToPath } from "node:url";
 import profiles from "../../config/resource-profile.cjs";
 
 const resources = profiles.resolveResourceProfile();
-const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const webRoot = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(webRoot, "../..");
+// The Markdown decoder's browser entry creates a DOM element at import time.
+// The editor and its worker share a browser chunk, so use the package's DOM-free entry.
+const entityDecoder = fileURLToPath(import.meta.resolve("decode-named-character-reference"));
 const apiUrl = (process.env.API_INTERNAL_URL || "http://127.0.0.1:8060").replace(/\/$/, "");
 
 const allowedDevOrigins = (process.env.NEXT_ALLOWED_DEV_ORIGINS || "")
@@ -55,6 +59,15 @@ const directusAdminRoutes = [
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
+  turbopack: {
+    resolveAlias: {
+      "decode-named-character-reference": { browser: "./" + path.relative(webRoot, entityDecoder).split(path.sep).join("/") },
+    },
+  },
+  webpack(config, { isServer }) {
+    if (!isServer) config.resolve.alias["decode-named-character-reference$"] = entityDecoder;
+    return config;
+  },
   // Isolated browser fixtures must not share the running author's dev cache/lock.
   ...(process.env.NEXT_DIST_DIR ? { distDir: process.env.NEXT_DIST_DIR } : {}),
   // Old dev-route validators can still reference layouts removed before deployment.

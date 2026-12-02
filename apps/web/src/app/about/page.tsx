@@ -5,6 +5,7 @@ import { MarkdownContent } from "@/components/MarkdownContent";
 import { ArticleViews } from "@/components/AnalyticsTracker";
 import { assetIdsFromMarkdown, assetUrl, getAssetDimensions, getPost, shouldTrackPost } from "@/lib/directus";
 import { markdownImageComponent } from "@/components/MarkdownImage";
+import { MarkdownTable } from "@/components/MarkdownTable";
 import { siteConfig } from "@/lib/site-config";
 
 export const dynamic = "force-dynamic";
@@ -50,7 +51,7 @@ export default async function AboutPage() {
       decoding: "async",
       fetchPriority: "high",
     } as const;
-    const components = { img: markdownImageComponent(dimensions) };
+    const components = { img: markdownImageComponent(dimensions), table: MarkdownTable };
 
     return (
       <>
@@ -62,7 +63,7 @@ export default async function AboutPage() {
             aria-hidden="true"
           />
         ) : null}
-        <main className="shell article-shell">
+        <main className="shell article-shell about-shell">
           <div className="content-glass">
             <header className="page-header about-header">
               <h1>{cmsPost.title}</h1>
@@ -86,10 +87,10 @@ export default async function AboutPage() {
   // 2. Fall back to local file
   const about = await readAboutMarkdown();
   const dimensions = await getAssetDimensions(assetIdsFromMarkdown(about.content));
-  const components = { img: markdownImageComponent(dimensions) };
+  const components = { img: markdownImageComponent(dimensions), table: MarkdownTable };
 
   return (
-    <main className="shell article-shell">
+    <main className="shell article-shell about-shell">
       <div className="content-glass">
         <header className="page-header about-header">
           <h1>{about.title}</h1>

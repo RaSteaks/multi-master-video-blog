@@ -364,8 +364,26 @@ async function main() {
     // The entry sits beside the title, bottoms aligned, not between title and cover.
     const title = await page.locator(".about-header h1").boundingBox();
     const entry = await page.locator(".about-support-link").boundingBox();
+    const biography = page.locator("main .markdown-body");
+    const visibleMarginStrips = () => biography.evaluate(article =>
+      ["::before", "::after"].map(side => {
+        const style = getComputedStyle(article.closest(".content-glass"), side);
+        return style.content === '""' && parseFloat(style.height) > 0;
+      }));
+    assert.deepEqual(await visibleMarginStrips(), [true, true], "Both margins carry decoration on desktop");
+    const desktopCopy = await biography.boundingBox();
+    assert.ok(desktopCopy.width >= 800, "The desktop About biography has room for a wider line");
+    if (!cms) {
+      const summary = await page.locator(".about-header .summary").boundingBox();
+      assert.ok(Math.abs(summary.width - desktopCopy.width) <= 1, "The introduction uses the same width as the biography");
+    }
     assert.ok(entry.x >= title.x + title.width, "Support entry sits right of the title");
     assert.ok(Math.abs(entry.y + entry.height - (title.y + title.height)) < 2, "Support entry bottom meets the title's");
+    await page.setViewportSize({ width: 390, height: 844 });
+    const mobileCopy = await biography.boundingBox();
+    assert.ok(mobileCopy.x > 0 && mobileCopy.x + mobileCopy.width < 390, "The biography fits between the phone gutters");
+    assert.deepEqual(await visibleMarginStrips(), [false, false], "Phone gutters stay clear");
+    await page.setViewportSize({ width: 1440, height: 1000 });
     await page.locator('a[href="/support"]').click();
     await page.waitForURL(`${url}/support`);
     assert.equal(await page.locator(".identity").textContent(), "播放与色彩支持");
@@ -377,7 +395,7 @@ async function main() {
     await page.waitForURL(`${url}/about`, { waitUntil: "commit" });
     assert.equal(await page.evaluate(() => history.length), fromAbout, "Returning steps back instead of stacking entries");
   }
-  pass("local and CMS About entries and return navigation");
+  pass("local and CMS About biography widths, support entries and return navigation");
   assert.deepEqual(report.pageErrors, []);
   report.passed = true;
 }

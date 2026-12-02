@@ -63,6 +63,15 @@
     "format": "webp"
   },
   {
+    "key": "post-card",
+    "fit": "inside",
+    "width": 960,
+    "height": 540,
+    "quality": 82,
+    "withoutEnlargement": true,
+    "format": "webp"
+  },
+  {
     "key": "content-hero",
     "fit": "cover",
     "width": 1600,

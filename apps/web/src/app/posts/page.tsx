@@ -24,12 +24,13 @@ export default async function PostsPage({
       {posts.length > 0 ? (
         <SortableGrid section="posts" label="文章" className="content-grid"
           items={posts.map((post, index) => {
-            const cover = assetUrl(post.cover_image, "content-card");
+            // Covers often carry lettering, so the uncropped picture fits inside the frame.
+            const cover = assetUrl(post.cover_image, "post-card");
             const date = calendarDate(post.created_at);
 
             return { id: post.id, title: post.title, content: (
               <Link
-                className="content-card"
+                className="content-card content-card--whole-cover"
                 href={`/posts/${post.slug}`}
                 aria-label={[post.title, post.category, date].filter(Boolean).join("，")}
               >

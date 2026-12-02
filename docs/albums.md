@@ -56,9 +56,10 @@ API 白名单及 schema setup/检查共同使用这份配置。照片按行排�
 菜单文字可换行。
 旧记录缺少尺寸时先保留占位，再从已加载的缩略图补齐比例，不额外请求原图。
 
-同一组受管资源预设还包含 `content-card`、`content-hero`、
+同一组受管资源预设还包含 `content-card`、`post-card`、`content-hero`、
 `site-background` 与 `site-background-thumb`，分别避免列表、详情页和站点
-背景下载超出其显示尺寸的原图。
+背景下载超出其显示尺寸的原图。`post-card` 按 inside 缩放不裁切，文章列表
+封面连同其中的文字完整显示在 16:9 画框内。
 首页胶片条使用 `contact-frame`、`contact-frame-2x`、`contact-frame-3x`，
 为 93×62 像素的画面提供与屏幕像素密度相应的 WebP 封面。
 

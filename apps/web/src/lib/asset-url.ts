@@ -14,6 +14,7 @@ export type AssetPreset =
   | "contact-frame-3x"
   | "content-card"
   | "content-hero"
+  | "post-card"
   | "site-background"
   | "site-background-thumb";
 

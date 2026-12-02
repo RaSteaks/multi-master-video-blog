@@ -61,6 +61,7 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
   const navRef = useRef<HTMLElement>(null);
   const followerRef = useRef<TocFollower | null>(null);
   const indicatorRef = useRef<HTMLSpanElement>(null);
+  const topLevel = Math.min(...items.map((item) => item.level));
 
   /**
    * Scroll-linked indicator and list. Every scroll frame writes the indicator's position
@@ -324,10 +325,11 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
         <span ref={indicatorRef} className={styles.indicator} data-visible="false" aria-hidden="true" />
         {items.map((item) => (
           <a
-            className={`article-toc-level-${item.level}`}
             href={`#${item.id}`}
             key={item.id}
             data-toc-id={item.id}
+            // Depth below the article's top heading level: 0 is a chapter, whatever its level.
+            data-depth={Math.min(item.level - topLevel, 3)}
             aria-current={activeId === item.id ? "location" : undefined}
             onClick={(event) => select(event, item.id)}
           >

@@ -1,24 +1,58 @@
-import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
-import remarkParse from "remark-parse";
-import { unified } from "unified";
-import { visit } from "unist-util-visit";
+import { applyMarkdownEdits, parseMarkdownImages, type MarkdownEdit } from "../../../../shared/markdown-images.mjs";
+import { imageLabel } from "./markdown-import";
 
-// Use preview syntax and source positions so examples in code/math and ordinary links stay literal.
-export function markdownImageReferences(content: string) {
-  const tree = unified().use(remarkParse).use(remarkGfm).use(remarkMath).parse(content);
-  const definitions = new Map<string, { url: string; title?: string | null }>();
-  visit(tree, "definition", node => {
-    if (!definitions.has(node.identifier)) definitions.set(node.identifier, node);
-  });
-  const references: { url: string; title?: string | null; alt: string; start: number; end: number }[] = [];
-  visit(tree, node => {
-    if (node.type !== "image" && node.type !== "imageReference") return;
-    const target = node.type === "image" ? node : definitions.get(node.identifier);
-    const start = node.position?.start.offset;
-    const end = node.position?.end.offset;
-    if (target && start !== undefined && end !== undefined)
-      references.push({ url: target.url, title: target.title, alt: node.alt ?? "", start, end });
-  });
-  return references;
+/** Keep one parse in flight and only the latest waiting draft, even if the user
+ * types faster than a long document can be parsed. */
+export function createSourceImageIndexer(onFailure: () => void) {
+  type Job = { content: string; receive: (keys: string[]) => void };
+  // The bundler's classic worker bootstrap loads its compiled chunks with importScripts.
+  const worker = new Worker(new URL("./article-image-index.worker.ts", import.meta.url));
+  let active: Job | null = null;
+  let next: Job | null = null;
+  function send(job: Job) {
+    active = job;
+    worker.postMessage(job.content);
+  }
+  worker.onmessage = (event: MessageEvent<string[]>) => {
+    const finished = active;
+    active = null;
+    if (next) {
+      const latest = next;
+      next = null;
+      send(latest);
+    } else {
+      finished?.receive(event.data);
+    }
+  };
+  worker.onerror = onFailure;
+  return {
+    request(content: string, receive: Job["receive"]) {
+      const job = { content, receive };
+      if (active) next = job;
+      else send(job);
+    },
+    close() { worker.terminate(); },
+  };
+}
+
+/** Rename or remove actual image nodes; preserve the source spelling of their destinations. */
+export function editArticleImage(content: string, key: string, alt?: string) {
+  const images = parseMarkdownImages(content).byKey.get(key);
+  if (!images) return content;
+  const edits = new Map<number, MarkdownEdit>();
+  for (const image of images) {
+    if (alt === undefined) {
+      edits.set(image.start, { start: image.start, end: image.end, text: "" });
+      if (image.imageOnlyDefinition) {
+        edits.set(image.imageOnlyDefinition.start, { ...image.imageOnlyDefinition, text: "" });
+      }
+    } else if (image.referenceType === "collapsed" || image.referenceType === "shortcut") {
+      // Changing the alt on ![label][] would otherwise select a different definition.
+      const label = content.slice(image.start + 2, image.altEnd);
+      edits.set(image.start, { start: image.start, end: image.end, text: `![${imageLabel(alt)}][${label}]` });
+    } else {
+      edits.set(image.start + 2, { start: image.start + 2, end: image.altEnd, text: imageLabel(alt) });
+    }
+  }
+  return applyMarkdownEdits(content, edits.values());
 }

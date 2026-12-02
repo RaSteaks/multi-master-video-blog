@@ -212,7 +212,6 @@ const ARTICLE_IMAGE_MIME_EXTENSIONS = new Map([
   ["image/gif", new Set([".gif"])],
   ["image/avif", new Set([".avif"])]
 ]);
-const { ARTICLE_IMAGE_PREFIX, ARTICLE_IMAGE_TARGET_PATTERN } = require("../../../shared/article-image-target.cjs");
 // Accept exactly the named presets installed by the schema setup script.
 const ASSET_PRESETS = new Set(
   require("../../../config/directus-asset-presets.json").map((preset) => preset.key)
@@ -1560,7 +1559,8 @@ function normalizeArticleUpload(fields, files) {
     articleId,
     removeCover,
     cover: files.cover,
-    inlineImages
+    inlineImages: inlineImages.files,
+    imageTargets: inlineImages.targets
   };
 }
 
@@ -1696,155 +1696,30 @@ function normalizeInlineImageManifest(rawManifest, inlineFiles, content) {
     normalized.push({ key, name, alt, file: inlineFiles[index] });
   }
 
-  const targets = markdownArticleImageTargets(content);
-  const referencedKeys = new Set();
-  for (const target of targets) {
-    referencedKeys.add(target.key);
-    if (!manifestKeys.has(target.key)) {
-      throw httpError(400, `Markdown references unknown inline image key ${target.key}.`);
-    }
+  // Keep the spans parsed from the multipart body: its CRLF offsets also apply
+  // after the uploads complete. The editor uses the same Markdown grammar.
+  const { parseMarkdownImages, hasMisplacedImageTarget } = require("../../../shared/markdown-images.mjs");
+  const index = parseMarkdownImages(content);
+  for (const key of index.byKey.keys()) {
+    if (!manifestKeys.has(key)) throw httpError(400, `Markdown references unknown inline image key ${key}.`);
   }
-
-  const codeRanges = markdownCodeRanges(content);
-  let placeholderIndex = content.indexOf(ARTICLE_IMAGE_PREFIX);
-  const validTargetStarts = new Set(targets.map((target) => target.targetStart));
-  while (placeholderIndex !== -1) {
-    if (
-      !indexIsInRanges(placeholderIndex, codeRanges) &&
-      !validTargetStarts.has(placeholderIndex)
-    ) {
-      throw httpError(
-        400,
-        "article-image placeholders are only allowed as generated Markdown image targets."
-      );
-    }
-    placeholderIndex = content.indexOf(
-      ARTICLE_IMAGE_PREFIX,
-      placeholderIndex + ARTICLE_IMAGE_PREFIX.length
-    );
+  if (hasMisplacedImageTarget(content, index)) {
+    throw httpError(400, "article-image placeholders must be image destinations or definitions used by an image.");
   }
-
   for (const key of manifestKeys) {
-    if (!referencedKeys.has(key)) {
-      throw httpError(400, `Inline image ${key} is not referenced by the Markdown content.`);
-    }
+    if (!index.byKey.has(key)) throw httpError(400, `Inline image ${key} is not referenced by the Markdown content.`);
   }
-
-  return normalized;
+  return { files: normalized, targets: index.targets };
 }
 
-function replaceInlineImagePlaceholders(content, uploadedImages) {
-  const imageUrls = new Map(uploadedImages.map((image) => [image.key, image.url]));
-  const targets = markdownArticleImageTargets(content);
-  let replaced = content;
-
-  for (const target of [...targets].reverse()) {
-    const imageUrl = imageUrls.get(target.key);
-    if (!imageUrl) {
-      throw httpError(400, `Inline image ${target.key} could not be resolved.`);
-    }
-    replaced =
-      replaced.slice(0, target.targetStart) + imageUrl + replaced.slice(target.targetEnd);
+function replaceInlineImagePlaceholders(content, uploadedImages, targets) {
+  if (!targets.length) return content;
+  const { replaceArticleImageUrls } = require("../../../shared/markdown-images.mjs");
+  const urls = new Map(uploadedImages.map(image => [image.key, image.url]));
+  for (const target of targets) {
+    if (!urls.get(target.key)) throw httpError(400, `Inline image ${target.key} could not be resolved.`);
   }
-
-  return replaced;
-}
-
-function markdownArticleImageTargets(markdown) {
-  const codeRanges = markdownCodeRanges(markdown);
-  const targets = [];
-  const pattern = new RegExp(ARTICLE_IMAGE_TARGET_PATTERN.source, "g");
-  let match;
-
-  while ((match = pattern.exec(markdown))) {
-    if (indexIsInRanges(match.index, codeRanges)) {
-      continue;
-    }
-
-    const relativeTargetStart = match[0].indexOf(ARTICLE_IMAGE_PREFIX);
-    const targetStart = match.index + relativeTargetStart;
-    targets.push({
-      key: match[2],
-      targetStart,
-      targetEnd: targetStart + ARTICLE_IMAGE_PREFIX.length + match[2].length
-    });
-  }
-
-  return targets;
-}
-
-function markdownCodeRanges(markdown) {
-  const ranges = [];
-  const linePattern = /.*(?:\r\n|\n|\r|$)/g;
-  let fence = null;
-  let fenceStart = 0;
-  let lineMatch;
-
-  while ((lineMatch = linePattern.exec(markdown))) {
-    const rawLine = lineMatch[0];
-    if (!rawLine) {
-      break;
-    }
-
-    const lineStart = lineMatch.index;
-    const lineEnd = lineStart + rawLine.length;
-    const line = rawLine.replace(/[\r\n]+$/, "");
-
-    if (fence) {
-      const closePattern = new RegExp(
-        `^ {0,3}${fence.character}{${fence.length},}[\\t ]*$`
-      );
-      if (closePattern.test(line)) {
-        ranges.push([fenceStart, lineEnd]);
-        fence = null;
-      }
-      continue;
-    }
-
-    const openingFence = line.match(/^ {0,3}(`{3,}|~{3,})/);
-    if (openingFence) {
-      fence = {
-        character: openingFence[1][0],
-        length: openingFence[1].length
-      };
-      fenceStart = lineStart;
-      continue;
-    }
-
-    const backtickRuns = Array.from(line.matchAll(/`+/g));
-    let runIndex = 0;
-    while (runIndex < backtickRuns.length) {
-      const openingRun = backtickRuns[runIndex];
-      let closingIndex = runIndex + 1;
-      while (
-        closingIndex < backtickRuns.length &&
-        backtickRuns[closingIndex][0].length !== openingRun[0].length
-      ) {
-        closingIndex += 1;
-      }
-
-      if (closingIndex < backtickRuns.length) {
-        const closingRun = backtickRuns[closingIndex];
-        ranges.push([
-          lineStart + openingRun.index,
-          lineStart + closingRun.index + closingRun[0].length
-        ]);
-        runIndex = closingIndex + 1;
-      } else {
-        runIndex += 1;
-      }
-    }
-  }
-
-  if (fence) {
-    ranges.push([fenceStart, markdown.length]);
-  }
-
-  return ranges;
-}
-
-function indexIsInRanges(index, ranges) {
-  return ranges.some(([start, end]) => index >= start && index < end);
+  return replaceArticleImageUrls(content, targets, urls);
 }
 
 function normalizeUpload(fields) {
@@ -3838,7 +3713,7 @@ async function handleArticleCreate(req, res) {
     }
 
     const now = new Date().toISOString();
-    const storedContent = replaceInlineImagePlaceholders(article.content, uploadedImages);
+    const storedContent = replaceInlineImagePlaceholders(article.content, uploadedImages, article.imageTargets);
     const postPayload = {
       title: article.title,
       slug: article.slug,

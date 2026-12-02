@@ -13,8 +13,13 @@
     "busboy": "^1.6.0",
     "ffmpeg-static": "^5.3.0",
     "ffprobe-static": "^3.1.0",
+    "remark-gfm": "^4.0.1",
+    "remark-math": "^6.0.0",
+    "remark-parse": "^11.0.0",
     "saxes": "^6.0.0",
     "sharp": "0.35.5",
-    "proper-lockfile": "4.1.2"
+    "proper-lockfile": "4.1.2",
+    "unified": "^11.0.5",
+    "unist-util-visit": "^5.1.0"
   }
 }

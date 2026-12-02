@@ -6,6 +6,7 @@ import {
   memo,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -17,13 +18,17 @@ import {
 } from "react";
 import { flushSync } from "react-dom";
 import { defaultUrlTransform, type Components } from "react-markdown";
+import type { Root } from "mdast";
 import { MarkdownContent } from "./MarkdownContent";
 import { SiteDialog } from "./SiteDialog";
 import styles from "./ArticleEditor.module.css";
 import { AuthenticatedAssetImage } from "./AuthenticatedAssetImage";
 import { MARKDOWN_EXTENSION, useDroppedFiles } from "@/lib/dropped-files";
-import { createImageKey, imageLabel, MAX_IMAGE_BYTES, MAX_INLINE_IMAGES, MAX_MARKDOWN_BYTES, readMarkdown, type MarkdownImport } from "@/lib/markdown-import";
-import { ARTICLE_IMAGE_PREFIX, ARTICLE_IMAGE_TARGET_PATTERN } from "../../../../shared/article-image-target.cjs";
+import { createImageKey, inlineImageMarkdown, MAX_IMAGE_BYTES, MAX_INLINE_IMAGES, MAX_MARKDOWN_BYTES, readMarkdown, type MarkdownImport } from "@/lib/markdown-import";
+import { createSourceImageIndexer, editArticleImage } from "@/lib/markdown-image-references";
+import { ARTICLE_IMAGE_PREFIX } from "../../../../shared/article-image-target.cjs";
+import { collectMarkdownImages, hasMisplacedImageTarget, parseMarkdownImages, remarkImagePositions,
+  replaceArticleImageUrls, type MarkdownImageIndex } from "../../../../shared/markdown-images.mjs";
 import { markdownHeadings } from "@/lib/markdown-headings";
 import { authorHeaders, canAuthorize, observeAuthorResponse, useAuthorSession } from "@/lib/author-session";
 import { AuthorCredential } from "@/components/AuthorCredential";
@@ -66,6 +71,8 @@ type ArticleResponse = {
 };
 
 type SelectionRange = { start: number; end: number };
+type ImageSnapshot = { content: string; keys: Set<string>; index?: MarkdownImageIndex };
+const NO_IMAGE_KEYS = new Set<string>();
 
 type EditorFingerprint = {
   title: string;
@@ -113,12 +120,26 @@ function normalizeTags(values: string[]) {
   return result.slice(0, 12);
 }
 
-function imageKeysIn(markdown: string) {
-  const keys = new Set<string>();
-  const pattern = new RegExp(ARTICLE_IMAGE_TARGET_PATTERN.source, "g");
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(markdown))) keys.add(match[2]);
-  return keys;
+function revealSourceRange(editor: HTMLTextAreaElement, range: SelectionRange) {
+  // Selecting text doesn't reliably scroll a textarea. Measure the wrapped prefix at the
+  // editor's actual width, without touching its value or undo history.
+  const measure = document.createElement("textarea");
+  measure.className = styles.sourceMeasure;
+  measure.style.width = getComputedStyle(editor).width;
+  // Count the target line even when the prefix ends in a newline.
+  measure.value = editor.value.slice(0, range.start) + "\u200b";
+  editor.after(measure);
+  const lineBottom = measure.scrollHeight;
+  measure.remove();
+
+  editor.focus({ preventScroll: true });
+  editor.setSelectionRange(range.start, range.end);
+  editor.scrollTop = lineBottom - editor.clientHeight / 2;
+  // Window and textarea scroll independently. Use the line's actual position after clamping
+  // and center it in the space below the site header (which scrolls away on phones).
+  const lineInViewport = editor.getBoundingClientRect().top + lineBottom - editor.scrollTop;
+  const headerBottom = Math.max(0, document.querySelector(".site-header")?.getBoundingClientRect().bottom ?? 0);
+  window.scrollBy({ top: lineInViewport - (headerBottom + window.innerHeight) / 2, behavior: "instant" });
 }
 
 function countWords(value: string) {
@@ -213,43 +234,41 @@ function previewUrlTransform(url: string) {
   return defaultUrlTransform(url);
 }
 
-function persistUploadedImageUrls(
-  markdown: string,
-  uploadedImages: NonNullable<ArticleResponse["uploadedImages"]>,
-) {
-  const urls = new Map(
-    uploadedImages.flatMap((image) =>
-      image.key && image.url ? [[image.key, image.url] as const] : [],
-    ),
-  );
-
-  return markdown.replace(
-    new RegExp(ARTICLE_IMAGE_TARGET_PATTERN.source, "g"),
-    (imageMarkdown, _alt: string, key: string) => {
-      const url = urls.get(key);
-      return url
-        ? imageMarkdown.replace(`${ARTICLE_IMAGE_PREFIX}${key}`, url)
-        : imageMarkdown;
-    },
-  );
+function sourceImageIndex(content: string, snapshot: ImageSnapshot | null) {
+  return snapshot?.content === content && snapshot.index ? snapshot.index : parseMarkdownImages(content);
 }
 
 const ArticlePreview = memo(function ArticlePreview({
   content,
   images,
   token,
+  indexImages,
+  onImageIndex,
 }: {
   content: string;
   images: PendingImage[];
   token: string;
+  indexImages: boolean;
+  onImageIndex: (snapshot: ImageSnapshot) => void;
 }) {
+  const capture = useMemo(() => {
+    if (!indexImages) return null;
+    let index: MarkdownImageIndex | undefined;
+    // Inspect the tree already parsed by ReactMarkdown. Publish it after this
+    // render commits, so a discarded deferred render cannot replace the index.
+    return {
+      plugins: [remarkImagePositions, () => (tree: Root) => { index = collectMarkdownImages(tree); }],
+      publish() { if (index) onImageIndex({ content, index, keys: new Set(index.byKey.keys()) }); },
+    };
+  }, [content, indexImages, onImageIndex]);
+  useLayoutEffect(() => { capture?.publish(); }, [capture]);
   const imageMap = useMemo(
     () => new Map(images.map((image) => [image.key, image])),
     [images],
   );
   const components = useMemo<Components>(
     () => ({
-      img: ({ src, alt, node: _node, ...props }) => {
+      img: ({ src, alt, node, ...props }) => {
         const source = typeof src === "string" ? src : undefined;
         const key = source?.startsWith(ARTICLE_IMAGE_PREFIX)
           ? source.slice(ARTICLE_IMAGE_PREFIX.length)
@@ -267,17 +286,26 @@ const ArticlePreview = memo(function ArticlePreview({
         return (
           <span className={styles.previewImage}>
             {/* Local previews stay blobs; persisted draft images use the editor's in-memory token. */}
-            <AuthenticatedAssetImage {...props} token={token} src={localImage?.previewUrl ?? source} alt={alt ?? ""} />
+            <AuthenticatedAssetImage
+              {...props}
+              token={token}
+              src={localImage?.previewUrl ?? source}
+              alt={alt ?? ""}
+              data-image-key={localImage?.key}
+              data-source-start={localImage ? node?.position?.start.offset : undefined}
+              tabIndex={localImage ? -1 : undefined}
+            />
             {alt ? <span>{alt}</span> : null}
           </span>
         );
       },
       a: ({ href, children, node: _node, ...props }) => {
-        const external = Boolean(href?.startsWith("http"));
+        const local = href?.startsWith(ARTICLE_IMAGE_PREFIX) ? imageMap.get(href.slice(ARTICLE_IMAGE_PREFIX.length)) : undefined;
+        const external = Boolean(local || href?.startsWith("http"));
         return (
           <a
             {...props}
-            href={href}
+            href={local?.previewUrl ?? href}
             target={external ? "_blank" : undefined}
             rel={external ? "noreferrer" : undefined}
           >
@@ -301,7 +329,7 @@ const ArticlePreview = memo(function ArticlePreview({
 
   return (
     <article className={styles.previewBody}>
-      <MarkdownContent components={components} urlTransform={previewUrlTransform}>
+      <MarkdownContent components={components} remarkPlugins={capture?.plugins} urlTransform={previewUrlTransform}>
         {content}
       </MarkdownContent>
     </article>
@@ -363,6 +391,7 @@ export function ArticleEditor() {
   const [images, setImages] = useState<PendingImage[]>([]);
   const [coverDragging, setCoverDragging] = useState(false);
   const [viewMode, setViewMode] = useState<ViewMode>("split");
+  const [imageToLocate, setImageToLocate] = useState<string | null>(null);
   const [linkOpen, setLinkOpen] = useState(false);
   const [linkText, setLinkText] = useState("");
   const [linkUrl, setLinkUrl] = useState("");
@@ -396,6 +425,7 @@ export function ArticleEditor() {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
   const previewContentRef = useRef<HTMLDivElement>(null);
+  const alignedScroll = useRef<{ editor: number; preview: number } | null>(null);
   const importSequence = useRef(0);
   const coverInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -410,7 +440,6 @@ export function ArticleEditor() {
     if (viewMode !== "split" || !editor || !preview) return;
 
     let source: HTMLElement = editor;
-    let mirrored: { pane: HTMLElement; top: number } | undefined;
     const alignPanes = () => {
       const target = source === editor ? preview : editor;
       const range = source.scrollHeight - source.clientHeight;
@@ -419,13 +448,14 @@ export function ArticleEditor() {
       const top = fraction * (target.scrollHeight - target.clientHeight);
       if (Math.abs(target.scrollTop - top) < 0.5) return;
       target.scrollTop = top;
-      // Browsers round fractional offsets. Ignore the echo at the actual applied position.
-      mirrored = { pane: target, top: target.scrollTop };
+      // Record applied offsets after browser rounding, just as for an explicit image jump.
+      alignedScroll.current = { editor: editor.scrollTop, preview: preview.scrollTop };
     };
     function followPane(event: Event) {
       const pane = event.currentTarget as HTMLElement;
-      if (event.type === "scroll" && mirrored?.pane === pane && mirrored.top === pane.scrollTop) return;
-      mirrored = undefined;
+      const alignedTop = alignedScroll.current?.[pane === editor ? "editor" : "preview"];
+      if (event.type === "scroll" && pane.scrollTop === alignedTop) return;
+      alignedScroll.current = null;
       source = pane;
       alignPanes();
     }
@@ -440,6 +470,7 @@ export function ArticleEditor() {
     editor.addEventListener("scroll", followPane);
     preview.addEventListener("scroll", followPane);
     return () => {
+      alignedScroll.current = null;
       observer.disconnect();
       editor.removeEventListener("input", followPane);
       editor.removeEventListener("scroll", followPane);
@@ -451,33 +482,79 @@ export function ArticleEditor() {
     () => normalizeTags([...tags, tagInput]),
     [tagInput, tags],
   );
-  const referencedKeys = useMemo(() => imageKeysIn(content), [content]);
-  const missingImageKeys = useMemo(() => {
-    const available = new Set(images.map((image) => image.key));
-    return [...referencedKeys].filter((key) => !available.has(key));
-  }, [images, referencedKeys]);
   const deferredContent = useDeferredValue(content);
+  const indexImages = deferredContent.includes("![") && (images.length > 0 || deferredContent.includes("article-image"));
+  const [imageSnapshot, setImageSnapshot] = useState<ImageSnapshot | null>(null);
+  const imageIndexer = useRef<ReturnType<typeof createSourceImageIndexer> | null>(null);
+  const [workerAvailable, setWorkerAvailable] = useState(true);
+  const referencedKeys = indexImages && imageSnapshot ? imageSnapshot.keys : NO_IMAGE_KEYS;
+  const referencedImageCount = images.filter(image => referencedKeys.has(image.key)).length;
+  const needsSourceIndex = viewMode === "write" && indexImages && imageSnapshot?.content !== deferredContent;
+
+  useEffect(() => {
+    if (!needsSourceIndex || !workerAvailable) return;
+    let current = true;
+    // Coalesce typing bursts. Only attachment keys cross back from the worker;
+    // source positions are read on demand when the author chooses a location.
+    const timer = window.setTimeout(() => {
+      try {
+        const indexer = imageIndexer.current ??= createSourceImageIndexer(() => setWorkerAvailable(false));
+        indexer.request(deferredContent, keys => {
+          if (current) setImageSnapshot({ content: deferredContent, keys: new Set(keys) });
+        });
+      } catch {
+        // A blocked worker still leaves on-demand indexing at the tray and on submit.
+        setWorkerAvailable(false);
+      }
+    }, 150);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [needsSourceIndex, workerAvailable, deferredContent]);
+  useEffect(() => () => { imageIndexer.current?.close(); imageIndexer.current = null; }, [viewMode, workerAvailable]);
+
+  function refreshSourceTray() {
+    // The author may reach the tray before a worker reply or after a chunk load fails.
+    if (viewMode !== "write" || imageSnapshot?.content === content) return;
+    const index = parseMarkdownImages(content);
+    setImageSnapshot({ content, index, keys: new Set(index.byKey.keys()) });
+  }
+
+  useLayoutEffect(() => {
+    if (!imageToLocate || (viewMode !== "write" && deferredContent !== content)) return;
+    const editor = textareaRef.current;
+    const preview = previewRef.current;
+    if (editor && preview) {
+      const image = preview.querySelector<HTMLImageElement>(`img[data-image-key="${imageToLocate}"]`);
+      // An unreferenced footnote still belongs to the draft but has no preview DOM.
+      if (viewMode === "preview" && !image && sourceImageIndex(content, imageSnapshot).byKey.has(imageToLocate)) {
+        setViewMode("write");
+        return;
+      }
+      image?.scrollIntoView({ block: "center", behavior: "instant" });
+      if (viewMode === "preview") {
+        image?.focus({ preventScroll: true });
+      } else {
+        // Footnotes can render after their source position. Match the actual preview
+        // occurrence when it exists, even when the same attachment appears twice.
+        const occurrences = sourceImageIndex(content, imageSnapshot).byKey.get(imageToLocate);
+        const range = image ? occurrences?.find(ref => ref.start === Number(image.dataset.sourceStart)) : occurrences?.[0];
+        if (range) revealSourceRange(editor, range);
+        if (viewMode === "split") {
+          alignedScroll.current = { editor: editor.scrollTop, preview: preview.scrollTop };
+        }
+      }
+    }
+    setImageToLocate(null);
+  }, [imageToLocate, imageSnapshot, content, deferredContent, viewMode]);
+
   const wordCount = useMemo(() => countWords(content), [content]);
   const readingMinutes =
     wordCount === 0 ? 0 : Math.max(1, Math.ceil(wordCount / 400));
   const documentName = useMemo(
     () => `${slug.trim() || slugify(title) || "untitled"}.md`,
     [slug, title],
-  );
-  const contentBytes = useMemo(
-    () => new TextEncoder().encode(content).byteLength,
-    [content],
-  );
-  const referencedImages = useMemo(
-    () => images.filter((image) => referencedKeys.has(image.key)),
-    [images, referencedKeys],
-  );
-  const uploadBytes = useMemo(
-    () =>
-      contentBytes +
-      (cover && !cover.persistedId ? cover.file.size : 0) +
-      referencedImages.reduce((total, image) => total + image.file.size, 0),
-    [contentBytes, cover, referencedImages],
   );
 
   const currentFingerprint = useMemo(
@@ -508,30 +585,6 @@ export function ArticleEditor() {
     }),
   );
   const isDirty = !editorFingerprintsEqual(currentFingerprint, savedFingerprint);
-
-  const authorized = canAuthorize(token, "article");
-  const commonValidationErrors = useMemo(() => {
-    const errors: string[] = [];
-    if (!authorized) errors.push("请输入文章访问令牌");
-    if (!title.trim()) errors.push("请输入文章标题");
-    if (!slug.trim()) errors.push("请输入 URL 标识");
-    else if (!SLUG_PATTERN.test(slug.trim()))
-      errors.push("URL 标识只能包含小写字母、数字与单个连字符");
-    if (contentBytes > MAX_MARKDOWN_BYTES) errors.push("Markdown 正文超过 2 MB 限制");
-    if (uploadBytes > MAX_ARTICLE_UPLOAD_BYTES)
-      errors.push("文章、封面与正文图片合计超过 64 MB 限制");
-    if (missingImageKeys.length > 0)
-      errors.push(`正文中有 ${missingImageKeys.length} 张图片缺少本地附件`);
-    return errors;
-  }, [authorized, contentBytes, missingImageKeys.length, slug, title, uploadBytes]);
-
-  const publishValidationErrors = useMemo(
-    () =>
-      content.trim()
-        ? commonValidationErrors
-        : [...commonValidationErrors, "发布前请填写 Markdown 正文"],
-    [commonValidationErrors, content],
-  );
 
   useEffect(() => {
     const objectUrls = objectUrlsRef.current;
@@ -641,7 +694,7 @@ export function ArticleEditor() {
   }
 
   function applyMarkdown(imported: MarkdownImport) {
-    const referenced = imageKeysIn(imported.content);
+    const referenced = parseMarkdownImages(imported.content).byKey;
     const retained = images.filter(image => referenced.has(image.key));
     const contentBytes = new TextEncoder().encode(imported.content).byteLength;
     const imageBytes = [...retained, ...imported.images].reduce((sum, image) => sum + image.file.size, 0);
@@ -887,7 +940,7 @@ export function ArticleEditor() {
     }
 
     const markdown = accepted
-      .map((image) => `![${imageLabel(image.alt)}](${ARTICLE_IMAGE_PREFIX}${image.key})`)
+      .map((image) => inlineImageMarkdown(image.alt, ARTICLE_IMAGE_PREFIX + image.key))
       .join("\n\n");
     const leading = at.start > 0 && source[at.start - 1] !== "\n" ? "\n\n" : "";
     const trailing = at.end < source.length && source[at.end] !== "\n" ? "\n\n" : "";
@@ -944,21 +997,19 @@ export function ArticleEditor() {
     setImages((current) =>
       current.map((image) => (image.key === key ? { ...image, alt } : image)),
     );
-    setContent(current => current.replace(ARTICLE_IMAGE_TARGET_PATTERN, (match, _alt, target, title = "") =>
-      target === key ? `![${imageLabel(alt)}](${ARTICLE_IMAGE_PREFIX}${key}${title})` : match));
+    setContent(current => editArticleImage(current, key, alt));
   }
 
   function removeInlineImage(key: string) {
     const image = images.find((item) => item.key === key);
     if (image) releasePreviewUrl(image.previewUrl);
     setImages((current) => current.filter((item) => item.key !== key));
-    setContent(current => current.replace(ARTICLE_IMAGE_TARGET_PATTERN,
-      (match, _alt, target) => target === key ? "" : match).replace(/\n{3,}/g, "\n\n"));
+    setContent(current => editArticleImage(current, key));
   }
 
   function reinsertInlineImage(image: PendingImage) {
     const range = selection();
-    const markdown = `![${imageLabel(image.alt)}](${ARTICLE_IMAGE_PREFIX}${image.key})`;
+    const markdown = inlineImageMarkdown(image.alt, ARTICLE_IMAGE_PREFIX + image.key);
     replaceRange(range, markdown, range.start + markdown.length);
   }
 
@@ -973,30 +1024,44 @@ export function ArticleEditor() {
     } else if (modifier && event.key.toLowerCase() === "k") {
       event.preventDefault();
       openLinkEditor();
-    } else if (event.key === "Tab") {
+    } else if (event.key === "Tab" && !event.shiftKey && !modifier && !event.altKey) {
       event.preventDefault();
       const range = selection();
       replaceRange(range, "  ", range.start + 2);
     }
   }
 
-  function focusFirstError(published: boolean) {
-    if (!canAuthorize(token, "article")) tokenRef.current?.focus();
-    else if (!title.trim()) titleRef.current?.focus();
-    else if (!slug.trim() || !SLUG_PATTERN.test(slug.trim())) slugRef.current?.focus();
-    else if (published || missingImageKeys.length > 0) textareaRef.current?.focus();
+  function validateSubmission(published: boolean, index: MarkdownImageIndex, attachments: PendingImage[]) {
+    if (!canAuthorize(token, "article")) return { field: tokenRef, message: "请输入文章访问令牌" };
+    if (!title.trim()) return { field: titleRef, message: "请输入文章标题" };
+    if (!slug.trim()) return { field: slugRef, message: "请输入 URL 标识" };
+    if (!SLUG_PATTERN.test(slug.trim())) return { field: slugRef, message: "URL 标识只能包含小写字母、数字与单个连字符" };
+
+    const contentBytes = new TextEncoder().encode(content).byteLength;
+    if (contentBytes > MAX_MARKDOWN_BYTES)
+      return { field: textareaRef, message: "Markdown 正文超过 2 MB 限制" };
+    const uploadBytes = contentBytes + (cover && !cover.persistedId ? cover.file.size : 0) +
+      attachments.reduce((total, image) => total + image.file.size, 0);
+    if (uploadBytes > MAX_ARTICLE_UPLOAD_BYTES) return { field: textareaRef, message: "文章、封面与正文图片合计超过 64 MB 限制" };
+    const missing = index.byKey.size - attachments.length;
+    if (missing > 0) return { field: textareaRef, message: `正文中有 ${missing} 张图片缺少本地附件` };
+    if (hasMisplacedImageTarget(content, index)) return { field: textareaRef, message: "本地附件地址必须用于图片，或用于图片和链接共用的引用定义" };
+    if (published && !content.trim()) return { field: textareaRef, message: "发布前请填写 Markdown 正文" };
+    return null;
   }
 
   function submitArticle(published: boolean) {
     if (phase === "uploading") return;
-    const validationErrors = published
-      ? publishValidationErrors
-      : commonValidationErrors;
+    // Submission can precede a deferred preview or a worker reply. Use this exact
+    // source snapshot for the manifest and again when its upload completes.
+    const index = sourceImageIndex(content, imageSnapshot);
+    const referencedImages = images.filter(image => index.byKey.has(image.key));
+    const error = validateSubmission(published, index, referencedImages);
     setAttemptedAction(published ? "publish" : "draft");
-    if (validationErrors.length > 0) {
+    if (error) {
       setPhase("error");
-      setMessage(validationErrors[0]);
-      focusFirstError(published);
+      setMessage(error.message);
+      error.field.current?.focus();
       return;
     }
 
@@ -1087,10 +1152,7 @@ export function ArticleEditor() {
           return;
         }
 
-        const persistedContent = persistUploadedImageUrls(
-          submitted.content,
-          uploadedImages,
-        );
+        const persistedContent = replaceArticleImageUrls(submitted.content, index.targets, uploadedUrls);
         const uploadedKeys = new Set(submitted.images.map((image) => image.key));
         const responseCover = responseArticle.coverImage;
         const persistedCover =
@@ -1113,7 +1175,11 @@ export function ArticleEditor() {
         });
 
         for (const image of submitted.images) releasePreviewUrl(image.previewUrl);
-        setContent((current) => persistUploadedImageUrls(current, uploadedImages));
+        setContent(current => {
+          if (current === submitted.content) return persistedContent;
+          if (!uploadedUrls.size) return current;
+          return replaceArticleImageUrls(current, parseMarkdownImages(current).targets, uploadedUrls);
+        });
         setImages((current) => current.filter((image) => !uploadedKeys.has(image.key)));
         setCover((current) =>
           current === submitted.cover ? persistedCover : current,
@@ -1538,13 +1604,13 @@ export function ArticleEditor() {
                 aria-invalid={
                   attempted &&
                   ((attemptedAction === "publish" && !content.trim()) ||
-                    missingImageKeys.length > 0)
+                    referencedKeys.size > referencedImageCount)
                 }
                 aria-describedby="article-content-hint"
               />
               <div className={styles.editorFoot} id="article-content-hint">
                 <span>{content.length.toLocaleString()} 字符</span>
-                <span>Tab 缩进 · Ctrl/⌘ S 保存草稿</span>
+                <span>Tab 缩进 · Shift+Tab 离开正文 · Ctrl/⌘ S 保存草稿</span>
               </div>
             </div>
 
@@ -1566,7 +1632,8 @@ export function ArticleEditor() {
                 {/* CSS hiding alone still parses Markdown and creates image elements while typing. */}
                 {viewMode !== "write" ? (
                   <div ref={previewContentRef}>
-                    <ArticlePreview content={deferredContent} images={images} token={token} />
+                    <ArticlePreview content={deferredContent} images={images} token={token}
+                      indexImages={indexImages} onImageIndex={setImageSnapshot} />
                   </div>
                 ) : null}
               </div>
@@ -1574,20 +1641,30 @@ export function ArticleEditor() {
           </div>
 
           {images.length > 0 ? (
-            <div className={styles.attachmentTray} role="region" aria-label="正文图片">
+            <div className={styles.attachmentTray} role="region" aria-label="正文图片"
+              onPointerEnter={refreshSourceTray} onFocusCapture={refreshSourceTray}>
               <div className={styles.trayHeading}>
                 <div>
                   <strong>正文图片</strong>
                   <span>仅上传正文仍在引用的附件</span>
                 </div>
-                <span>{referencedImages.length} / {images.length} 已引用</span>
+                <span>{referencedImageCount} / {images.length} 已引用</span>
               </div>
               <div className={styles.attachmentList}>
                 {images.map((image) => {
                   const used = referencedKeys.has(image.key);
                   return (
                     <article className={styles.attachment} key={image.key} data-used={used}>
-                      <Image src={image.previewUrl} alt="" width={76} height={68} unoptimized loading="eager" />
+                      <button
+                        type="button"
+                        className={styles.attachmentJump}
+                        disabled={!used}
+                        aria-label={`定位正文中的图片「${image.alt || image.file.name}」`}
+                        onClick={() => setImageToLocate(image.key)}
+                      >
+                        <Image src={image.previewUrl} alt="" width={76} height={68} unoptimized loading="eager" />
+                        {used && <span aria-hidden="true">定位正文</span>}
+                      </button>
                       <div>
                         <strong title={image.file.name}>{image.file.name}</strong>
                         <ImageLibraryStatus file={image.file} scope="article" token={token} maxBytes={MAX_IMAGE_BYTES} />

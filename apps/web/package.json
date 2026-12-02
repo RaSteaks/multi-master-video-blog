@@ -15,6 +15,7 @@
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "decode-named-character-reference": "^1.3.0",
     "katex": "^0.16.47",
     "next": "16.4.6",
     "playcanvas": "^2.21.0",

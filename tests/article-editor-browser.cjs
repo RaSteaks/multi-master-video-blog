@@ -231,7 +231,7 @@ async function main(fixture) {
     assert.ok(await preview.getByText("后续段落。").isVisible());
     report.checks.push({ name: "inline-and-display-math", status: "passed" });
     if (fixture) {
-      await verifyFolderImport(page, fixture);
+      await verifyFolderImport(page, fixture, report);
       report.checks.push({ name: "folder-import-recovery-preview-and-draft-save-with-library-checks", status: "passed" });
       // Reverse direction in the same production fixture: the other original
       // now exists only through the draft article, under its original filename.
@@ -347,9 +347,122 @@ async function verifyWritingTools(page, editor, preview) {
   assert.equal(await editor.evaluate(el => el.value.slice(el.selectionStart, el.selectionEnd)), "old text");
   await format("删除线", "keep  next", 4, 6);
   assert.equal(await editor.inputValue(), "keep  next");
+
+  await editor.fill("ab");
+  await editor.evaluate(el => el.setSelectionRange(1, 1));
+  await editor.press("Tab");
+  assert.equal(await editor.inputValue(), "a  b");
 }
 
-async function verifyFolderImport(page, fixture) {
+async function verifyAttachmentNavigation(page, editor, preview, report) {
+  const original = await editor.inputValue();
+  const [day, dusk, repeat] = original.split("\n\n").filter(block => block.startsWith("!["));
+  const duskAngled = dusk.replace(/article-image:\/\/[\w.-]+/, "<$&>");
+  const example = ["> ```md", "> " + day.replace("日光", "示例日光"), "> " + dusk.replace("暮色", "示例暮色"), "> ```"].join("\n");
+  // The two originals share a filename. The first also has a second reference with different alt text.
+  const notes = "在不同光线下记录阴影和高光，比较曝光与色温。".repeat(180);
+  const manuscript = ["# 拍摄记录", example, notes, "## 日光", day, notes, "## 暮色", duskAngled, notes, repeat, notes].join("\n\n");
+  const tray = page.getByRole("region", { name: "正文图片", exact: true });
+  await editor.fill(manuscript);
+  await preview.getByRole("heading", { name: "暮色" }).waitFor();
+
+  for (const sample of [
+    { mode: "分栏", width: 1280, height: 800, reference: day, alt: "日光" },
+    { mode: "编辑", width: 375, height: 760, reference: duskAngled, alt: "暮色" },
+    { mode: "预览", width: 375, height: 760, reference: day, alt: "日光" },
+  ]) {
+    await page.setViewportSize({ width: sample.width, height: sample.height });
+    const mode = page.getByRole("button", { name: sample.mode, exact: true });
+    await mode.click();
+    // Leave the first row near the viewport bottom, where the floating save bar used to cover it.
+    await tray.evaluate(el => window.scrollBy({ top: el.getBoundingClientRect().top - innerHeight + 110, behavior: "instant" }));
+    assert.ok(await tray.evaluate(el => document.querySelector("form footer").getBoundingClientRect().top >= el.getBoundingClientRect().bottom),
+      "Save and publish sit below the attachments");
+    if (sample.mode === "分栏") {
+      assert.ok(await editor.evaluate(el => document.querySelector('[aria-label="Markdown 格式工具"]').getBoundingClientRect().bottom <= el.getBoundingClientRect().top),
+        "Formatting controls scroll above the manuscript");
+      await tray.evaluate(el => el.scrollIntoView({ block: "end", behavior: "instant" }));
+      await page.screenshot({ path: path.join(output, "attachment-tray-desktop.png") });
+    }
+    const jump = tray.getByRole("button", { name: `定位正文中的图片「${sample.alt}」`, exact: true });
+    if (sample.mode === "分栏") await jump.click();
+    else await jump.press("Enter");
+    await settleScroll(sample.mode === "预览" ? preview : editor);
+    assert.equal(await mode.getAttribute("aria-pressed"), "true");
+    assert.equal(await editor.inputValue(), manuscript);
+    if (sample.mode !== "编辑") {
+      const target = preview.getByRole("img", { name: sample.alt, exact: true });
+      assert.ok(await target.evaluate(img => {
+        const box = img.getBoundingClientRect();
+        return document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2) === img;
+      }), "The intended occurrence is onscreen and unobstructed");
+      if (sample.mode === "预览") assert.ok(await target.evaluate(img => img === document.activeElement));
+    }
+    if (sample.mode !== "预览") {
+      assert.deepEqual(await editor.evaluate(el => [el === document.activeElement, el.selectionStart, el.value.slice(el.selectionStart, el.selectionEnd)]),
+        [true, manuscript.indexOf(sample.reference), sample.reference]);
+      const top = await editor.evaluate(el => el.scrollTop);
+      assert.ok(top > 0, "The editor scrolled beyond the wrapped lead paragraph");
+      await page.screenshot({ path: path.join(output, sample.mode === "分栏" ? "image-jump-split.png" : "image-jump-mobile.png") });
+      await page.keyboard.press("Shift+Tab");
+      assert.equal(await editor.inputValue(), manuscript, "Leaving the selected reference keeps its source intact");
+      assert.ok(await editor.evaluate(el => document.activeElement !== el), "Shift+Tab moves focus out of the source");
+      // Moving the caret to the selected start should not need to scroll the line into view.
+      await editor.press("ArrowLeft");
+      await settleScroll(editor);
+      assert.ok(Math.abs(await editor.evaluate(el => el.scrollTop) - top) < 2);
+    }
+    if (sample.mode === "分栏") {
+      await preview.evaluate(el => { el.scrollTop += 120; });
+      await settleScroll(preview);
+      await assertScrollFollows(preview, editor);
+    }
+    report.checks.push({ name: `attachment-jump-${sample.mode}`, status: "passed" });
+  }
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.getByRole("button", { name: "分栏", exact: true }).click();
+  await editor.fill(manuscript.replace(duskAngled, ""));
+  await tray.getByRole("button", { name: "插入", exact: true }).waitFor();
+  assert.ok(await tray.getByRole("button", { name: "定位正文中的图片「暮色」" }).isDisabled());
+  assert.ok(await tray.getByRole("button", { name: "插入", exact: true }).isEnabled());
+  const footnote = "脚注草稿。\n\n[^aside]: " + duskAngled;
+  await editor.fill(footnote);
+  await preview.getByText("脚注草稿。", { exact: true }).waitFor();
+  await page.getByRole("button", { name: "预览", exact: true }).click();
+  assert.equal(await preview.getByRole("img").count(), 0);
+  await tray.getByRole("button", { name: "定位正文中的图片「暮色」" }).press("Enter");
+  await editor.waitFor({ state: "visible" });
+  assert.equal(await page.getByRole("button", { name: "编辑", exact: true }).getAttribute("aria-pressed"), "true");
+  assert.deepEqual(await editor.evaluate(el => [document.activeElement === el, el.value.slice(el.selectionStart, el.selectionEnd)]), [true, duskAngled]);
+  report.checks.push({ name: "unreferenced-footnote-jump-selects-source", status: "passed" });
+
+  // The source-only view updates attachment membership in a worker while the preview is unmounted.
+  const longDraft = (notes + "\n\n").repeat(32) + example;
+  await editor.fill(longDraft + "\n\n" + day);
+  const dayRow = tray.locator("article").filter({ has: page.getByRole("button", { name: "定位正文中的图片「日光」" }) });
+  const duskRow = tray.locator("article").filter({ has: page.getByRole("button", { name: "定位正文中的图片「暮色」" }) });
+  await dayRow.getByText("正文已引用", { exact: true }).waitFor();
+  await duskRow.getByText("未引用", { exact: true }).waitFor();
+  assert.ok(page.workers().length > 0, "The source view created its attachment index worker");
+  assert.equal(await preview.locator("article").count(), 0);
+  await editor.fill(longDraft + "\n\n" + duskAngled);
+  await duskRow.getByText("正文已引用", { exact: true }).waitFor();
+  await dayRow.getByText("未引用", { exact: true }).waitFor();
+  report.checks.push({ name: "long-source-worker-refresh", bytes: Buffer.byteLength(longDraft), status: "passed" });
+
+  await page.getByRole("button", { name: "分栏", exact: true }).click();
+  // The thumbnail and its link use one definition. Upload should replace only its URL.
+  const dayUrl = day.match(/article-image:\/\/[\w.-]+/)[0];
+  await editor.fill([original.replace(dusk, duskAngled).replace(repeat, "[![对照][day-photo]][day-photo]"),
+    `[day-photo]: <${dayUrl}>`, example].join("\n\n"));
+  const originalLink = preview.locator('a:has(img[alt="对照"])');
+  await originalLink.waitFor();
+  assert.equal(await originalLink.getAttribute("href"), await originalLink.locator("img").getAttribute("src"));
+  return example;
+}
+
+async function verifyFolderImport(page, fixture, report) {
   const sharp = require("sharp");
   const root = path.join(fixture.temp, "图文稿");
   for (const dir of ["notes", "sdr", "hdr"]) await fs.mkdir(path.join(root, dir), { recursive: true });
@@ -392,6 +505,7 @@ async function verifyFolderImport(page, fixture) {
   assert.equal(await images.first().getAttribute("title"), "原图");
   assert.equal(fixture.collections.files.length, 0);
   await page.getByRole("region", { name: "Markdown 正文", exact: true }).screenshot({ path: path.join(output, "local-image-preview.png") });
+  const literalExample = await verifyAttachmentNavigation(page, editor, preview, report);
 
   await page.locator("#article-slug").fill("folder-photo-test");
   // One of the two selected originals already belongs to an album under a different name.
@@ -450,6 +564,10 @@ async function verifyFolderImport(page, fixture) {
   assert.equal(persisted[0], persisted[2]);
   assert.notEqual(persisted[0], persisted[1]);
   assert.ok(post.content.includes("原图") && post.content.includes("`![示例](example.png)`"));
+  assert.ok(post.content.replace(/\r\n/g, "\n").includes(literalExample), "Saving keeps attachment examples literal");
+  assert.ok(post.content.includes("[![对照][day-photo]][day-photo]"));
+  assert.ok(post.content.includes(`[day-photo]: </api/assets/${persisted[0]}>`));
+  assert.equal(await preview.locator('a:has(img[alt="对照"])').getAttribute("href"), "/api/assets/" + persisted[0]);
   await page.getByText("内容已保存", { exact: true }).waitFor();
   // Multipart text fields travel with CRLF; textarea.value exposes LF.
   assert.equal(await editor.inputValue(), post.content.replace(/\r\n/g, "\n"));
@@ -457,6 +575,27 @@ async function verifyFolderImport(page, fixture) {
     const imgs = document.querySelectorAll('[aria-label="文章预览"] img');
     return imgs.length === 3 && [...imgs].every(img => img.complete && img.naturalWidth > 0);
   });
+  const exampleDraft = new FormData();
+  exampleDraft.set("title", "附件代码示例");
+  exampleDraft.set("slug", "quoted-sample");
+  exampleDraft.set("published", "false");
+  exampleDraft.set("content", literalExample);
+  const save = () => fetch(fixture.apiUrl + "/articles", {
+    method: "POST", headers: { Authorization: `Bearer ${fixture.token}` }, body: exampleDraft,
+  });
+  const saved = await save();
+  assert.equal(saved.status, 201, await saved.text());
+  assert.equal(fixture.collections.posts.find(item => item.slug === "quoted-sample").content.replace(/\r\n/g, "\n"), literalExample);
+  exampleDraft.set("slug", "standalone-image-link");
+  exampleDraft.set("content", "[原图][only]\n\n[only]: article-image://one");
+  assert.equal((await save()).status, 400, "A standalone link cannot claim an attachment");
+  exampleDraft.set("content", "![missing](article-image://unknown)");
+  assert.equal((await save()).status, 400, "An actual image still needs a manifest entry");
+  exampleDraft.set("content", literalExample);
+  exampleDraft.append("inlineImages", new Blob([firstBytes], { type: "image/png" }), "unused.png");
+  exampleDraft.set("inlineImageManifest", JSON.stringify([{ key: "unused", name: "unused.png" }]));
+  assert.equal((await save()).status, 400, "A code example cannot authorize an unused attachment");
+  report.checks.push({ name: "shared-original-and-quoted-only-draft-round-trip", status: "passed" });
 }
 
 async function assertScrollFollows(source, target) {

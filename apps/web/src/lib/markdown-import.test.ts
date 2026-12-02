@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { readMarkdown } from "./markdown-import";
+import { editArticleImage } from "./markdown-image-references";
+import { hasMisplacedImageTarget, parseMarkdownImages, replaceArticleImageUrls } from "../../../../shared/markdown-images.mjs";
 
 function file(path: string, content = "", type = "") {
   const file = new File([content], path.split("/").pop()!, { type });
@@ -35,6 +37,13 @@ describe("illustrated Markdown import", () => {
     expect(result.missing).toEqual([]);
   });
 
+  it("imports the original behind a clickable thumbnail through its shared definition", async () => {
+    const source = '[original]: <coast.png> "Full size"\n\n[![coast][original]][original]';
+    const result = await readMarkdown([file("post.md", source), file("coast.png")]);
+    expect(result.images).toHaveLength(1);
+    expect(result.content).toBe(source.replace("coast.png", "article-image://" + result.images[0].key));
+  });
+
   it("reports missing and ambiguous paths without guessing or escaping the selected directory", async () => {
     const content = "![a](../x.png) ![b](sub/x.png) ![c](x.png) ![b](sub/x.png)";
     const result = await readMarkdown([file("post.md", content), file("x.png"), file("x.png")]);
@@ -50,5 +59,55 @@ describe("illustrated Markdown import", () => {
     const document = file("post.md", "正文");
     await expect(readMarkdown([file("other.md")], document)).rejects.toThrow("post.md");
     await expect(readMarkdown([file("root/a/post.md"), file("root/b/post.md")], document)).rejects.toThrow("同名");
+  });
+});
+
+describe("editing local attachment references", () => {
+  it("removes the selected image and its image-only definition without editing examples or other attachments", () => {
+    const example = "```md\n![example](article-image://one)\n\n\nend\n```";
+    const other = '![other](<article-image://two> "keep")';
+    const source = [example, "![a][one] ![b][one]", "[one]: <article-image://one>", other].join("\n\n");
+    const refs = parseMarkdownImages(source).byKey;
+    expect(refs.get("one")?.map(ref => source.slice(ref.start, ref.end))).toEqual(["![a][one]", "![b][one]"]);
+    const result = editArticleImage(source, "one");
+    expect(result).toBe([example, " ", "", other].join("\n\n"));
+  });
+
+  it("keeps definitions that ordinary links still use", () => {
+    const source = "![photo][asset]\n\n[link][asset]\n\n[asset]: article-image://one";
+    expect(editArticleImage(source, "one"))
+      .toBe("\n\n[link][asset]\n\n[asset]: article-image://one");
+  });
+
+  it("renames descriptions without breaking full, collapsed or shortcut references", () => {
+    const source = "![asset] ![asset][] ![old][asset] ![](<article-image://one> 'direct')\n\n[asset]: <article-image://one> 'full'";
+    expect(editArticleImage(source, "one", "new")).toBe(
+      "![new][asset] ![new][asset] ![new][asset] ![new](<article-image://one> 'direct')\n\n[asset]: <article-image://one> 'full'",
+    );
+  });
+
+  it("replaces shared destinations once and preserves code and math with multipart line endings", () => {
+    const literal = ["> ```md", "> ![sample](article-image://one)", "> ```", "", "    ![code](article-image://one)", "",
+      "`![inline](article-image://one)` and $![math](article-image://one)$"].join("\r\n");
+    const source = literal + '\r\n\r\n[ref]: <article-image://one> "keep"\r\n\r\n[![a][ref]][ref] ![b][ref]';
+    const index = parseMarkdownImages(source);
+    expect(hasMisplacedImageTarget(source, index)).toBe(false);
+    expect(index.targets).toHaveLength(1);
+    expect(replaceArticleImageUrls(source, index.targets, new Map([["one", "/api/assets/file"]])))
+      .toBe(source.replace("[ref]: <article-image://one>", "[ref]: </api/assets/file>"));
+  });
+
+  it("accepts a shared original only at a definition used by an image", () => {
+    for (const source of ["[original](article-image://one)", "[original](article-image&#58;//one)",
+      "[original][ref]\n\n[ref]: article-image://one", "[original][ref]\n\n[ref]: article-image&#58;//one",
+      "![file](article-image://one) and article-image://one"]) {
+      expect(hasMisplacedImageTarget(source, parseMarkdownImages(source))).toBe(true);
+    }
+  });
+
+  it("keeps newer edits and attachments when applying a completed upload", () => {
+    const current = "刚刚添加的文字\n\n[![first][a]][a] ![second](article-image://two)\n\n[a]: <article-image://one>";
+    expect(replaceArticleImageUrls(current, parseMarkdownImages(current).targets, new Map([["one", "/api/assets/first"]])))
+      .toBe("刚刚添加的文字\n\n[![first][a]][a] ![second](article-image://two)\n\n[a]: </api/assets/first>");
   });
 });

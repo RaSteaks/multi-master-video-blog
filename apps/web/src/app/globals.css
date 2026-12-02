@@ -1333,7 +1333,7 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
 }
 
 .about-header > h1 { grid-area: title; margin-bottom: 0; }
-.about-header > .summary { grid-area: summary; max-width: 800px; margin-top: 20px; }
+.about-header > .summary { grid-area: summary; margin-top: 20px; }
 
 .about-support-link {
   grid-area: entry;
@@ -1391,6 +1391,63 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
 /* ---- Article shell ---- */
 .article-shell {
   max-width: 780px;
+}
+
+.about-shell {
+  max-width: 920px;
+}
+
+/* The film edge and control strip live in the page margins. At 1200px each
+   side of the 920px panel has room for a strip, its tilt and a clear gutter. */
+@media screen and (min-width: 1200px) and (forced-colors: none) {
+  .about-shell > .content-glass {
+    position: relative;
+    /* Half a gutter minus half the film width centres the film. Match that gap on the right. */
+    --about-strip-gap: min(126px, calc((100vw - 100%) / 4 - 30px));
+  }
+
+  .about-shell > .content-glass::before,
+  .about-shell > .content-glass::after {
+    content: "";
+    position: absolute;
+    pointer-events: none;
+  }
+
+  .about-shell > .content-glass::before {
+    --perforation: linear-gradient(to bottom, #101010 0 5px, transparent 5px);
+    inset-block-start: clamp(24px, 7%, 60px);
+    inset-inline-end: calc(100% + var(--about-strip-gap));
+    width: 60px;
+    height: min(308px, 68%);
+    border: 1px solid rgb(var(--darkroom-amber-rgb) / .48);
+    background:
+      var(--perforation) left 3px top / 6px 11px repeat-y,
+      var(--perforation) right 3px top / 6px 11px repeat-y,
+      repeating-linear-gradient(to bottom, transparent 0 40px, #30251e 40px 44px) center / 36px 100% no-repeat,
+      linear-gradient(165deg, #49392e, #a07752 44%, #594339 78%, #352d27) center / 36px 100% no-repeat,
+      #503b2c;
+    mask-image: linear-gradient(to bottom, transparent, black 13%, black 86%, transparent);
+    opacity: .64;
+    transform: rotate(-3deg);
+  }
+
+  .about-shell > .content-glass::after {
+    inset-block-start: clamp(32px, 19%, 144px);
+    inset-inline-start: calc(100% + var(--about-strip-gap));
+    width: 48px;
+    height: min(162px, 52%);
+    padding: 4px;
+    border: 1px solid rgb(var(--white-rgb) / .3);
+    /* Six colour patches paired with a neutral wedge, with one seam per row. */
+    background:
+      repeating-linear-gradient(to bottom, transparent 0 calc(100% / 6 - 2px),
+        var(--background) calc(100% / 6 - 2px) calc(100% / 6)) content-box,
+      linear-gradient(to bottom, #b1a078 16.67%, #80a6ae 16.67% 33.33%, #819986 33.33% 50%,
+        #a38b9d 50% 66.67%, #ae837b 66.67% 83.33%, #818da8 83.33%) left top / 65% 100% no-repeat content-box,
+      linear-gradient(to bottom, #c6c8c6 16.67%, #a6a8a6 16.67% 33.33%, #848787 33.33% 50%,
+        #686b6c 50% 66.67%, #4c5051 66.67% 83.33%, #323638 83.33%) right top / 29% 100% no-repeat content-box;
+    opacity: .62;
+  }
 }
 
 .article-shell-with-toc {
@@ -1625,6 +1682,12 @@ h3 {
   width: 100%;
   height: 100%;
   object-fit: cover;
+}
+
+/* Article covers often carry lettering: the whole picture is scaled into the
+   frame and centred, and any margin shows the card's own surface. */
+.content-card--whole-cover .content-card-media img {
+  object-fit: contain;
 }
 
 .content-card:active {
@@ -3368,14 +3431,18 @@ body:has(main[data-route-status]) .create-menu {
     0 16px 44px -20px rgba(0, 0, 0, 0.6);
 }
 
+/* Beside the article the cover is a thumbnail: a fixed height at the cover's own
+   ratio, so the space goes to the chapter list. In one column it spans the card. */
 .article-toc-cover {
-  width: 100%;
-  height: auto;
+  display: block;
+  width: auto;
+  max-width: 100%;
+  height: 72px;
   object-fit: contain;
   border: 1px solid var(--line);
-  border-radius: var(--radius);
+  border-radius: var(--radius-sm);
   background: var(--surface);
-  margin-bottom: 16px;
+  margin-bottom: 12px;
 }
 
 .article-toc p {
@@ -3401,6 +3468,7 @@ body:has(main[data-route-status]) .create-menu {
   font-weight: 600;
   line-height: 1.35;
   overflow-wrap: anywhere;
+  text-wrap: balance;
   transition:
     background var(--transition-fast),
     color var(--transition-fast);
@@ -3418,12 +3486,48 @@ body:has(main[data-route-status]) .create-menu {
   color: var(--text);
 }
 
-.article-toc-level-1 { padding-left: 8px !important; }
-.article-toc-level-2 { padding-left: 18px !important; }
-.article-toc-level-3 { padding-left: 28px !important; }
-.article-toc-level-4 { padding-left: 38px !important; }
-.article-toc-level-5 { padding-left: 48px !important; }
-.article-toc-level-6 { padding-left: 58px !important; }
+/* Chapters lead: brighter, heavier, flush with the label and set apart from the
+   previous chapter's sections. Sections step in and stay quieter and tighter. Rest
+   colours feed the reading highlight (ArticleReading.module.css). */
+.article-toc a[data-depth="0"] {
+  --toc-rest: color-mix(in srgb, var(--text) 55%, var(--text-secondary));
+  padding-left: 8px;
+  font-size: 0.84rem;
+  font-weight: 700;
+}
+
+.article-toc a[data-depth="0"]:not(:first-of-type) {
+  margin-top: 6px;
+}
+
+.article-toc a:not([data-depth="0"]) {
+  padding-block: 3px;
+  font-size: 0.8rem;
+  font-weight: 500;
+}
+
+/* Beside the article the label sits next to the cover thumbnail, on its lower edge,
+   so the list starts one row higher. */
+@media (min-width: 961px) {
+  .article-toc:has(> .article-toc-cover) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: 12px;
+    align-items: end;
+  }
+
+  .article-toc:has(> .article-toc-cover) > :not(.article-toc-cover, .article-toc-label) {
+    grid-column: 1 / -1;
+  }
+
+  .article-toc nav {
+    gap: 2px;
+  }
+}
+
+.article-toc a[data-depth="1"] { padding-left: 20px; }
+.article-toc a[data-depth="2"] { padding-left: 32px; }
+.article-toc a[data-depth="3"] { padding-left: 44px; }
 
 .markdown-body {
   color: var(--text-secondary);
@@ -3435,24 +3539,53 @@ body:has(main[data-route-status]) .create-menu {
   margin-top: 1.12rem;
 }
 
-.markdown-body > :first-child {
-  margin-top: 0;
-}
-
-.markdown-body > :last-child {
-  margin-bottom: 0;
-}
-
 .markdown-body h1,
 .markdown-body h2,
 .markdown-body h3,
 .markdown-body h4,
 .markdown-body h5,
 .markdown-body h6 {
-  margin-top: 2.2rem;
+  margin-bottom: 0;
   scroll-margin-top: 92px;
   color: var(--text);
   line-height: 1.3;
+  /* A wrapped heading splits evenly instead of leaving one character on its last line. */
+  text-wrap: balance;
+}
+
+/* Heading rhythm: the space above a heading marks how much begins there (a chapter
+   more than a subsection), and a heading sits close to whatever it introduces, be
+   that its opening paragraph or the subheading directly under a chapter title. */
+.markdown-body > h1 {
+  margin-top: 3.6rem;
+}
+
+.markdown-body > h2 {
+  margin-top: 3.2rem;
+}
+
+.markdown-body > h3 {
+  margin-top: 2.2rem;
+}
+
+.markdown-body > :is(h4, h5, h6) {
+  margin-top: 1.8rem;
+}
+
+.markdown-body > :is(h1, h2, h3, h4, h5, h6) + :is(h1, h2, h3, h4, h5, h6) {
+  margin-top: 0.8rem;
+}
+
+.markdown-body > :is(h1, h2, h3, h4, h5, h6) + :not(h1, h2, h3, h4, h5, h6) {
+  margin-top: 0.55rem;
+}
+
+.markdown-body > :first-child {
+  margin-top: 0;
+}
+
+.markdown-body > :last-child {
+  margin-bottom: 0;
 }
 
 .markdown-body h1 {
@@ -4188,10 +4321,30 @@ body:has(main[data-route-status]) .create-menu {
   font-size: 0.94rem;
 }
 
+/* MarkdownTable: the box scrolls, so the table stays a real table and may lay out at
+   up to 40em (or the column, if wider). On a phone a wide table then keeps workable
+   columns and scrolls sideways instead of turning every row into a tall stack. */
+.markdown-table {
+  max-width: 100%;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+}
+
+.markdown-table > table {
+  display: table;
+  max-width: max(100%, 40em);
+  overflow: visible;
+}
+
+/* A cell keeps a readable width and whole words (IDs, times): a table too wide for
+   the column scrolls in its own box rather than squeezing to a character per line.
+   overflow-wrap: break-word, unlike the body's `anywhere`, leaves the minimum width alone. */
 .markdown-body th,
 .markdown-body td {
+  min-width: 5em;
   border: 1px solid var(--line);
   padding: 10px 12px;
+  overflow-wrap: break-word;
   text-align: left;
   vertical-align: top;
 }
@@ -7163,8 +7316,23 @@ body:has(main[data-route-status]) .create-menu {
     max-height: none;
   }
 
+  .article-toc-cover {
+    width: 100%;
+    height: auto;
+    border-radius: var(--radius);
+    margin-bottom: 16px;
+  }
+
+  /* Two columns read down, then across, so each chapter keeps its sections under it. */
   .article-toc nav {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    display: block;
+    columns: 2;
+    column-gap: 24px;
+  }
+
+  .article-toc nav a {
+    margin-bottom: 4px;
+    break-inside: avoid;
   }
 
   .tech-grid {
@@ -7258,16 +7426,7 @@ body:has(main[data-route-status]) .create-menu {
   }
 
   .article-toc nav {
-    grid-template-columns: 1fr;
-  }
-
-  .article-toc-level-1,
-  .article-toc-level-2,
-  .article-toc-level-3,
-  .article-toc-level-4,
-  .article-toc-level-5,
-  .article-toc-level-6 {
-    padding-left: 8px !important;
+    columns: auto;
   }
 
   .upload-grid {
@@ -7366,6 +7525,13 @@ body:has(main[data-route-status]) .create-menu {
 
   .markdown-body {
     font-size: 1rem;
+  }
+
+  /* Phones: text keeps about 32px from the screen edge (page margin, border and this
+     padding) instead of 40px, so the narrow column gives its width to the text. */
+  .article-shell > .content-glass,
+  .article-content-grid > .content-glass > * {
+    padding-inline: 18px;
   }
 }
 

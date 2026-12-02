@@ -7,8 +7,9 @@
   position: relative;
   z-index: 1;
   /* Emphasis follows the sliding indicator: ArticleToc sets --toc-on (0..1) on the entries
-     it covers, so the text brightens and dims with the block instead of switching. */
-  color: color-mix(in srgb, var(--text) calc(var(--toc-on, 0) * 100%), var(--text-secondary));
+     it covers, so the text brightens and dims with the block instead of switching. A chapter
+     rests brighter than a section (--toc-rest, globals.css); both reach full text colour. */
+  color: color-mix(in srgb, var(--text) calc(var(--toc-on, 0) * 100%), var(--toc-rest, var(--text-secondary)));
   transition: background var(--motion-control-duration) var(--motion-ease);
 }
 

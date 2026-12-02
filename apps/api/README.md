@@ -122,7 +122,7 @@ Form fields:
 - `inlineImages`: repeated inline image files
 - `inlineImageManifest`: JSON array in the same order as `inlineImages`, with `{ "key", "name", "alt" }` entries
 
-Place `article-image://<key>` in the generated Markdown image form `![alt](article-image://<key>)`. The API resolves each validated file to a Directus file ID and replaces the image target with `/api/assets/<directus-file-id>` before saving the post. Text inside fenced or inline code is left unchanged. A missing, duplicate, unknown, or unused manifest key rejects the request.
+Use `article-image://<key>` as an inline image destination or in a reference definition used by an image. A thumbnail and its link can share that definition, for example `[![photo][original]][original]`. The API replaces only the destination with `/api/assets/<directus-file-id>` and preserves the surrounding Markdown, including quoted code examples. A standalone link cannot authorize an upload. Missing, duplicate, unknown and unused manifest keys reject the request.
 
 ### Reusing existing images
 
@@ -268,7 +268,7 @@ does not grant access to it.
 The proxy accepts only
 the named presets in `config/directus-asset-presets.json`: `album-cover`,
 `album-thumb`, `album-thumb-sm`, `contact-frame`, `contact-frame-2x`,
-`contact-frame-3x`, `content-card`, `content-hero`,
+`contact-frame-3x`, `content-card`, `post-card`, `content-hero`,
 `site-background`, and `site-background-thumb`, requested with `?key=...`.
 Arbitrary width, height, quality, or Sharp transforms are rejected.
 

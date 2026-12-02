@@ -474,7 +474,11 @@ readout controls and the em-relative station signs use the `support*` radii.
   On phones (640px and below) any list of two or more sections folds behind
   "目录 · N 节", and the title card drops its own bottom margin, so the first screen
   reaches the article text. It changes colour without moving a marker and preserves
-  router history state.
+  router history state. Entries carry `data-depth` below the article's top heading
+  level: chapters (depth 0) are bolder, rest brighter (`--toc-rest`) and open a small
+  gap; sections step in, quieter and tighter. Beside the article the cover is a 72px
+  high thumbnail at its own ratio with the label at its lower edge; in one column it
+  spans the card, and from 641 to 960px the list reads down two columns.
   `ArticleReading.module.css` owns an optional article-only progress line; it is
   omitted without scroll-timeline support and under reduced motion. The footer
   and cover are not reading progress. `MarkdownAssetImage` adds a neutral, sized
@@ -668,6 +672,17 @@ readout controls and the em-relative station signs use the `support*` radii.
   image title becomes its caption. In one column (960px and below) the glass panel
   dissolves into its parts (`display: contents`) so the order is title, contents
   card, body, each part keeping the glass.
+- Article text (`.markdown-body`, shared with About) flows across the space between
+  the panel's left and right padding. Body line height is 1.78.
+  On screens at least 1200px wide, About pairs a perforated film strip in its left
+  margin with six colour patches and a grey scale on the right. Both scroll with the panel.
+  Heading spacing follows what begins there: 3.2rem above a chapter (h2), 2.2rem
+  above a subsection, 0.8rem between consecutive headings and 0.55rem from a heading
+  to what it introduces; wrapped headings balance their lines. A Markdown table sits
+  in its own keyboard-focusable scroll box (`MarkdownTable`) and lays out at up to 40em with cells at
+  least 5em wide, keeping IDs and times whole, so on a phone it scrolls sideways
+  rather than collapsing to a character per line. On phones the article cards pad
+  18px at the sides, leaving about 32px from the screen edge to the text.
 - Album detail uses `BackLink` ("返回相簿") like the other detail pages, and a meta line
   of photo count, HDR pairs and film stocks under its title. Visitors see only the
   frame number for an untitled photo; the author still sees "未命名照片".

@@ -6,13 +6,13 @@ import remarkMath from "remark-math";
 import "katex/dist/katex.min.css";
 import "./markdown-math.css";
 
-type MarkdownContentProps = Pick<Options, "components" | "urlTransform"> & { children: string };
+type MarkdownContentProps = Pick<Options, "components" | "urlTransform" | "remarkPlugins"> & { children: string };
 
-export function MarkdownContent({ children, ...props }: MarkdownContentProps) {
+export function MarkdownContent({ children, remarkPlugins, ...props }: MarkdownContentProps) {
   return (
     <ReactMarkdown
       {...props}
-      remarkPlugins={[remarkGfm, remarkMath]}
+      remarkPlugins={[remarkGfm, remarkMath, ...(remarkPlugins ?? [])]}
       rehypePlugins={[rehypeKatex]}
       remarkRehypeOptions={{
         handlers: {

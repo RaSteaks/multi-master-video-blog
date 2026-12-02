@@ -243,6 +243,24 @@ let base;
 
   {
     const { context, page: p } = await newPage({ width: 1280, height: 900 });
+    const proseSizes = [];
+    for (const width of [1024, 1280]) {
+      await p.setViewportSize({ width, height: 900 });
+      const size = await p.locator(".content-glass").evaluate(panel => {
+        const style = getComputedStyle(panel);
+        const paragraph = panel.querySelector("#section-19 + p").getBoundingClientRect();
+        return {
+          available: panel.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+          width: paragraph.width,
+          height: paragraph.height,
+        };
+      });
+      assert.ok(Math.abs(size.width - size.available) <= 1, `paragraph uses the panel's inner width at ${width}px: ${JSON.stringify(size)}`);
+      proseSizes.push(size);
+    }
+    assert.ok(proseSizes[1].width > proseSizes[0].width && proseSizes[1].height < proseSizes[0].height);
+    pass("A long paragraph fills the panel and wraps onto fewer lines as it widens", proseSizes);
+
     const start = await tocState(p);
     assert.equal(start.scrollable, true, "desktop TOC is its own scroll area");
     assert.equal(start.active, "section-1");
@@ -297,7 +315,7 @@ let base;
       })));
     }, { id, offsetFromLine });
     const zone = await p.evaluate(() => Math.max(120, Math.min(320, innerHeight * 0.3)));
-    // Section 19 is long (22 lines); section 20 follows. Offsets are px before heading 20 reaches the line.
+    // Measure section 19 after wrapping. Offsets are pixels before heading 20 reaches the reading line.
     const sectionLength = await p.evaluate(() => document.getElementById("section-20").offsetTop - document.getElementById("section-19").offsetTop);
     assert.ok(sectionLength > zone + 80, `fixture section is longer than the zone (${sectionLength} vs ${zone})`);
     const sized = await p.evaluate(() => {
@@ -368,13 +386,21 @@ let base;
           const [r, g, b] = value.replace(/^color\(srgb/, "").match(/[\d.]+/g).map((channel) => Number(channel) * scale);
           return Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b);
         };
-        resolve({ e18: brightness(18), e19: brightness(19), e20: brightness(20) });
+        // Section 16 is a chapter far from the handoff: the chapters' resting brightness.
+        resolve({ e16: brightness(16), e18: brightness(18), e19: brightness(19), e20: brightness(20) });
       })));
     }, { fraction, zone });
     const atRest = await lit(-0.2);
     const midway = await lit(0.5);
     assert.ok(atRest.e19 > atRest.e20 + 20 && atRest.e18 === atRest.e20, `only the current entry is lit at rest: ${JSON.stringify(atRest)}`);
-    assert.ok(midway.e19 < atRest.e19 && midway.e20 > atRest.e20 && Math.abs(midway.e19 - midway.e20) <= 4, `both half lit midway: ${JSON.stringify(midway)}`);
+    // Section 19 is a chapter and rests brighter than section 20, so "half lit" means each
+    // entry sits halfway between its own resting brightness and the full text colour.
+    const full = atRest.e19;
+    const halfway = (rest) => (rest + full) / 2;
+    assert.ok(atRest.e16 > atRest.e18, `a chapter rests brighter than a section: ${JSON.stringify(atRest)}`);
+    assert.ok(midway.e19 < atRest.e19 && midway.e20 > atRest.e20
+      && Math.abs(midway.e19 - halfway(atRest.e16)) <= 4 && Math.abs(midway.e20 - halfway(atRest.e20)) <= 4,
+      `both half lit midway: ${JSON.stringify({ atRest, midway })}`);
     pass("Text emphasis brightens and dims with the sliding block (no switch)", { atRest, midway });
 
     // Scroll frames should use cached coordinates for the article and the TOC.

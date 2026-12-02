@@ -11,6 +11,7 @@ import {
 import type { Components, ExtraProps } from "react-markdown";
 import { MarkdownContent } from "@/components/MarkdownContent";
 import { markdownImageComponent } from "@/components/MarkdownImage";
+import { MarkdownTable } from "@/components/MarkdownTable";
 import { ArticleAnchors } from "@/components/ArticleAnchors";
 import { ArticleToc } from "@/components/ArticleToc";
 import readingStyles from "@/components/ArticleReading.module.css";
@@ -188,6 +189,7 @@ function createMarkdownComponents(
     h6: headingComponent("h6", 6, slugHeading, content),
     pre: markdownPreComponent,
     img: markdownImageComponent(assetDimensions),
+    table: MarkdownTable,
   };
 }
 

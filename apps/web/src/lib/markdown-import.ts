@@ -1,5 +1,6 @@
 import { MARKDOWN_EXTENSION } from "./dropped-files";
 import { ARTICLE_IMAGE_PREFIX } from "../../../../shared/article-image-target.cjs";
+import type { MarkdownEdit } from "../../../../shared/markdown-images.mjs";
 
 export const MAX_MARKDOWN_BYTES = 2 * 1024 * 1024;
 export const MAX_IMAGE_BYTES = 12 * 1024 * 1024;
@@ -25,6 +26,11 @@ export function createImageKey() {
 // Character references preserve literal alt text and titles inside generated Markdown.
 export function imageLabel(value: string) {
   return value.replace(/[&\\[\]<>"*_`|~$\r\n]/g, char => `&#${char.charCodeAt(0)};`);
+}
+
+export function inlineImageMarkdown(alt: string, url: string, title?: string | null) {
+  const suffix = title ? ` "${imageLabel(title)}"` : "";
+  return `![${imageLabel(alt)}](${url}${suffix})`;
 }
 
 function selectedPath(file: File) {
@@ -76,8 +82,8 @@ export async function readMarkdown(files: File[], original?: File): Promise<Mark
   if (!content.trim()) throw new Error("Markdown 文件没有正文，请选择其他文件。");
   if (!content.includes("![")) return { document, content, images: [], missing: [] };
 
-  const { markdownImageReferences } = await import("./markdown-image-references");
-  const references = markdownImageReferences(content);
+  const { parseMarkdownImages, applyMarkdownEdits } = await import("../../../../shared/markdown-images.mjs");
+  const references = parseMarkdownImages(content).images;
   const directory = selectedPath(documents[0]).split("/").slice(0, -1);
   const selected = new Map<string, File | null>();
   for (const file of files) {
@@ -87,8 +93,7 @@ export async function readMarkdown(files: File[], original?: File): Promise<Mark
   }
   const images = new Map<File, ImportedImage>();
   const missing = new Set<string>();
-  const parts: string[] = [];
-  let offset = 0;
+  const edits = new Map<number, MarkdownEdit>();
   for (const ref of references) {
     const relative = relativeImagePath(ref.url);
     if (!relative) continue;
@@ -110,10 +115,13 @@ export async function readMarkdown(files: File[], original?: File): Promise<Mark
       };
       images.set(file, image);
     }
-    const title = ref.title ? ` "${imageLabel(ref.title)}"` : "";
-    parts.push(content.slice(offset, ref.start), `![${imageLabel(ref.alt)}](${ARTICLE_IMAGE_PREFIX}${image.key}${title})`);
-    offset = ref.end;
+    const url = ARTICLE_IMAGE_PREFIX + image.key;
+    if (ref.sharedDestination) {
+      // The surrounding link and image must continue to share the same original.
+      edits.set(ref.sharedDestination.start, { ...ref.sharedDestination, text: url });
+    } else {
+      edits.set(ref.start, { start: ref.start, end: ref.end, text: inlineImageMarkdown(ref.alt, url, ref.title) });
+    }
   }
-  parts.push(content.slice(offset));
-  return { document, content: parts.join(""), images: [...images.values()], missing: [...missing] };
+  return { document, content: applyMarkdownEdits(content, edits.values()), images: [...images.values()], missing: [...missing] };
 }

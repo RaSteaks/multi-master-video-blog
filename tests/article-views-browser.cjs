@@ -16,7 +16,12 @@ async function main() {
       content: "字".repeat(2400), category: "摄影", tags: ["光线"],
       created_at: "2026-11-30T22:05:00", updated_at: "2026-12-02T12:00:00",
     });
-    fixture.collections.posts.push({ id: 2, title: "第二篇", slug: "second", published: !showDrafts, content: "短文" });
+    fixture.collections.posts.push({ id: 2, title: "第二篇", slug: "second", published: !showDrafts, content: [
+      "[数据说明](#说明)", "",
+      "| 场景编号 | 时段 | 场景名称 | 示例片段数 | 整理状态 | 观察备注 |",
+      "| --- | --- | --- | --- | --- | --- |",
+      "| A01 | 清晨 | 海岸 | 12 | 完成 | 连续记录 |", "", "## 说明",
+    ].join("\n") });
     if (!showDrafts) {
       fixture.collections.analytics_items.push({ id: 1, item_key: "post:2", view_count: 1247, last_event_id: 0 });
     }
@@ -57,6 +62,21 @@ async function main() {
     await open("/posts/second");
     await meta.getByText(showDrafts ? "0 次阅读" : "1,248 次阅读", { exact: true }).waitFor();
     await page.setViewportSize({ width: 375, height: 812 });
+    const table = page.getByRole("region", { name: "表格内容" });
+    assert.ok(await table.evaluate(el => el.scrollWidth > el.clientWidth));
+    await page.getByRole("link", { name: "数据说明" }).focus();
+    await page.keyboard.press("Tab");
+    assert.ok(await table.evaluate(el => el === document.activeElement && el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none"));
+    // Hold the native key through the scroll animation so the last column is reachable.
+    await page.keyboard.down("ArrowRight");
+    await page.waitForFunction(() => {
+      const container = document.activeElement;
+      return container.scrollLeft + container.clientWidth >= container.scrollWidth - 1;
+    });
+    await page.keyboard.up("ArrowRight");
+    const tableScroll = await table.evaluate(el => ({ width: el.clientWidth, scrollWidth: el.scrollWidth, scrollLeft: el.scrollLeft }));
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth));
+    await page.screenshot({ path: path.join(fixture.output, "table-keyboard.png") });
     await open("/posts/fixture-post");
     await page.reload({ waitUntil: "networkidle" });
     assert.equal((await meta.textContent()).trim(), row);
@@ -64,7 +84,7 @@ async function main() {
     await page.locator(".article-header").screenshot({ path: path.join(fixture.output, "mobile.png") });
     assert.deepEqual(requests.map(event => event.itemId), showDrafts ? [] : [1, 2, 2]);
     assert.deepEqual(fixture.collections.analytics_items.map(row => row.view_count), showDrafts ? [] : [1248, 1]);
-    await fs.writeFile(path.join(fixture.output, "report.json"), JSON.stringify({ browser: "headless WebKit", row, requests: requests.length, passed: true }, null, 2));
+    await fs.writeFile(path.join(fixture.output, "report.json"), JSON.stringify({ browser: "headless WebKit", row, requests: requests.length, tableScroll, passed: true }, null, 2));
     console.log(`${name}: passed`);
   } catch (error) {
     await page?.screenshot({ path: path.join(fixture.output, "failure.png") }).catch(() => {});
