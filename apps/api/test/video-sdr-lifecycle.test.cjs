@@ -119,15 +119,15 @@ async function fixture(t) {
   t.after(() => fsp.rm(root, { recursive: true, force: true }));
   const source = await fsp.readFile(path.join(__dirname, "../src/server.cjs"), "utf8");
   const names = [
-    "httpError", "runProcess", "withLocalHlsInput", "probeMediaStreams", "probeVideo", "prepareOutputDir", "assertInside", "safePathSegment",
+    "httpError", "runProcess", "withLocalHlsInput", "probeMediaStreams", "probeVideo", "probeContainerColor", "prepareOutputDir", "assertInside", "safePathSegment",
     "availableVideoSdrFilters", "quarantineStaleSdrMasters", "createDolbySdrMaster", "generateHls", "isHevcCodec",
     "buildColorContract", "normalizePrimaries", "normalizeTransfer", "normalizeMatrix", "normalizeRange",
     "normalizeColorToken", "extractHdrStaticMetadata", "extractDolbyVisionMetadata", "firstDefined",
-    "stringOrNull", "booleanOrFalse", "inferBitDepth", "defaultBitDepth", "expectedVideoRange",
+    "stringOrNull", "booleanOrFalse", "expectedVideoRange",
     "normalizeHlsVideoRange", "normalizeDolbyProfileVersion", "normalizeNumberLabel", "parseInteger", "validateColorContract", "validateHdrGamut",
     "compareColorContracts", "validateDolbyContract", "validateDolbyVisionUpload", "throwColorContractError", "finalizeHlsOutput", "writeMultivariantPlaylist",
     "serializeHlsAttributeList", "stampHlsPlaylist", "writeVerificationReport", "inspectHlsMediaFiles",
-    "localHlsPath", "stripUriQuery", "parseHlsAttributeList", "prepareHlsPackageOutput", "copiedHlsVariants",
+    "localHlsPath", "stripUriQuery", "parseHlsAttributeList", "inspectHlsPackage", "compareHlsVariantContracts", "prepareHlsPackageOutput", "copiedHlsVariants",
     "copiedHlsMasterTags", "rebaseHlsUri", "primaryMediaPlaylistPath", "parseVariantUris", "parseStreamInfoVariants",
     "summarizeProbe", "createOrUpdateDirectusRecords", "findMastersByIdentity", "clearDefaultMasters",
     "sha256File", "mediaUrlFromPath", "prettyCodec", "prettyColorSpace", "prettyTransferFunction",
@@ -144,6 +144,7 @@ async function fixture(t) {
   let nextId = 11;
   const context = vm.createContext({
     ...require("../../../shared/video-source-format.cjs"),
+    ...require("../src/video-color-evidence.cjs"),
     ...sdr, ...hls, ...integrity, moveUploadFile: require("../src/resource-io.cjs").moveUploadFile, fs, fsp, path, spawn, setTimeout, clearTimeout, crypto, URLSearchParams,
     ROOT: root, REPO_ROOT: root, MEDIA_ROOT: root, FFMPEG_PATH: ffmpeg, FFPROBE_PATH: ffprobe,
     VIDEO_SDR_PROCESS_TIMEOUT_MS: 30000,
@@ -366,7 +367,7 @@ test("copied HLS retains external audio groups, fixes variant declarations and r
   assert.equal(sdrProbe.audio_streams[0]?.codec_name, "aac");
   assert.ok(!(await fsp.readdir(path.dirname(sourceMaster))).some(name => name.startsWith(".hls-read-")));
   await assert.rejects(api.writeMultivariantPlaylist(
-    output.masterPlaylistPath, output.mediaPlaylistPath, input.contract, input.probe,
+    output.masterPlaylistPath, output.mediaPlaylistPath, input.contract, outputProbe,
     output.variants, ["#EXTM3U"]
   ), /AUDIO group is missing/);
   const mediaText = await fsp.readFile(video.mediaPlaylistPath, "utf8");
@@ -719,6 +720,132 @@ test("Dolby publication rejects sidecar-only claims and preserves actual RPU thr
   assert.deepEqual(sdr.validateSdrDerivative(sdrContract, contract), []);
 });
 
+async function videoPackets(file) {
+  const { stdout } = await execFile(ffprobe, ["-v", "error", "-select_streams", "v:0", "-show_packets", "-show_entries",
+    "packet=pts_time,data_hash", "-show_data_hash", "sha256", "-of", "json", file]);
+  return JSON.parse(stdout).packets;
+}
+
+test("HDR copy preserves open-GOP packet presentation times across HLS segment boundaries", async t => {
+  const { api, root } = await fixture(t);
+  const source = path.join(root, "open-gop.mp4");
+  await execFile(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=24", "-t", "9",
+    "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-x265-params",
+    "log-level=error:pools=1:keyint=24:min-keyint=24:scenecut=0:open-gop=1:bframes=3:b-adapt=0:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc", source]);
+  const probe = await api.probeVideo(source);
+  const packaged = await api.generateHls(source, root, { mode: "copy", masterType: "hlg" }, probe);
+  assert.ok((await fsp.readdir(root)).filter(file => file.endsWith(".m4s")).length > 1);
+  assert.deepEqual(await videoPackets(packaged.mediaPlaylistPath), await videoPackets(source));
+});
+
+test("P8.4 preserves sample-entry color, ambient viewing environment, RPUs, frame samples and timing through HLS", async t => {
+  const { api, root } = await fixture(t);
+  const source = path.join(__dirname, "fixtures/dolby-p84-amve.mp4");
+  const metadata = { masterType: "dolby_vision", mode: "copy" };
+  const probe = await api.probeVideo(source, metadata.masterType);
+  const input = api.buildColorContract(probe, metadata);
+  assert.equal(input.dolbyMetadata.profile, "8.4");
+  assert.equal(input.dolbyMetadata.rpuCount, 12);
+  const ambient = { illuminanceLux: 314, x: 0.3127, y: 0.329 };
+  assert.deepEqual(input.colorEvidence.container[0].amve, ambient);
+  assert.deepEqual(input.colorEvidence.demuxedStream.ambient, ambient);
+  assert.deepEqual(input.colorEvidence.decodedFrames[0].ambient, ambient);
+  assert.equal(input.colorEvidence.elementary.transfer, "arib-std-b67");
+  assert.equal(input.colorEvidence.container[0].colr.transfer, 18);
+  const packaged = await api.generateHls(source, root, metadata, probe);
+  const final = await api.finalizeHlsOutput(packaged, metadata, input, {}, probe);
+  assert.equal(final.outputContract.dolbyMetadata.rpuSha256, input.dolbyMetadata.rpuSha256);
+  const variant = final.verification.hlsVariants[0];
+  assert.equal(variant.attributes["VIDEO-RANGE"], "HLG");
+  assert.equal(variant.attributes["SUPPLEMENTAL-CODECS"], "dvh1.08.01/db4h");
+  assert.equal(variant.colorEvidence.container[0].initialization, "init.mp4");
+  assert.deepEqual(variant.colorEvidence.container[0].amve, ambient);
+
+  async function frameHashes(file) {
+    const { stdout } = await execFile(ffmpeg, ["-v", "error", "-i", file, "-map", "0:v:0", "-fps_mode", "passthrough",
+      "-pix_fmt", "yuv420p10le", "-f", "framemd5", "-"]);
+    return stdout.split("\n").filter(line => line.startsWith("0,") || line.startsWith("#tb"));
+  }
+  const referenceFrames = await frameHashes(source);
+  assert.equal(referenceFrames.length, 13);
+  // Local media reads resolve the cache-stamped init/segment URIs exactly as in production.
+  assert.deepEqual(await api.withLocalHlsInput(packaged.mediaPlaylistPath, frameHashes), referenceFrames);
+
+  const initPath = path.join(root, "init.mp4");
+  const init = await fsp.readFile(initPath);
+  const amve = init.indexOf("amve");
+  assert.ok(amve > 4);
+  init.write("free", amve);
+  await fsp.writeFile(initPath, init);
+  await assert.rejects(api.finalizeHlsOutput(packaged, metadata, input, {}, probe), /amve.*lost/);
+
+  const wrongFile = path.join(root, "conflicting.mp4");
+  const wrong = await fsp.readFile(source);
+  const nclx = wrong.indexOf("nclx");
+  assert.ok(nclx > 4);
+  wrong.writeUInt16BE(16, nclx + 6);
+  await fsp.writeFile(wrongFile, wrong);
+  const conflict = api.buildColorContract(await api.probeVideo(wrongFile, metadata.masterType), metadata);
+  assert.ok(api.validateColorContract(metadata, conflict).some(message => /colr transfer=16.*arib-std-b67/.test(message)));
+});
+
+test("an intervening HLS init map preserves the previous media byte range", async t => {
+  const { api, root } = await fixture(t);
+  const source = path.join(__dirname, "fixtures/dolby-p84-amve.mp4");
+  const playlist = path.join(root, "single.m3u8");
+  await execFile(ffmpeg, ["-v", "error", "-stream_loop", "5", "-i", source, "-c:v", "copy", "-tag:v", "hvc1", "-strict", "unofficial",
+    "-hls_segment_type", "fmp4", "-hls_flags", "single_file", "-hls_time", "1", "-hls_playlist_type", "vod", playlist]);
+  const single = await api.probeVideo(playlist, "dolby_vision");
+  const entry = single.color_evidence.container[0];
+  assert.equal(single.dovi_rpu_integrity.count, 72);
+  assert.ok(entry.byteRange.length > 0);
+  assert.equal(entry.amve.illuminanceLux, 314);
+  const bytes = await fsp.readFile(path.join(root, entry.initialization));
+  await fsp.writeFile(path.join(root, "init.mp4"), bytes.subarray(entry.byteRange.start, entry.byteRange.start + entry.byteRange.length));
+
+  // The media stays in its original file. Re-declare the separate map between
+  // two adjacent media ranges and let the second segment inherit its offset.
+  const lines = (await fsp.readFile(playlist, "utf8")).split("\n");
+  const mediaRanges = lines.flatMap((line, index) => line.startsWith("#EXT-X-BYTERANGE:") ? [index] : []);
+  assert.ok(mediaRanges.length >= 2);
+  const map = '#EXT-X-MAP:URI="init.mp4"';
+  lines[lines.findIndex(line => line.startsWith("#EXT-X-MAP:"))] = map;
+  const second = mediaRanges[1];
+  lines.splice(second, 1, map, lines[second].split("@")[0]);
+  const repeated = path.join(root, "repeated.m3u8");
+  await fsp.writeFile(repeated, lines.join("\n"));
+  const probe = await api.probeVideo(repeated, "dolby_vision");
+  assert.deepEqual(probe.dovi_rpu_integrity, single.dovi_rpu_integrity);
+  assert.deepEqual(probe.color_evidence.container[0].amve, entry.amve);
+});
+
+test("HLG transport-stream initialization maps are accepted without MP4 sample entries", async t => {
+  const { api, root } = await fixture(t);
+  const input = await makeHlgFixture(api, root, false);
+  const segment = path.join(root, "segment.ts");
+  await execFile(ffmpeg, ["-v", "error", "-i", input.sourcePath, "-map", "0:v:0", "-c:v", "copy",
+    "-mpegts_pmt_start_pid", "4096", "-f", "mpegts", segment]);
+  const ts = await fsp.readFile(segment);
+  const packets = Array.from({ length: ts.length / 188 }, (_, i) => ts.subarray(i * 188, (i + 1) * 188));
+  const packetPid = packet => packet.readUInt16BE(1) & 0x1fff;
+  const tablePids = [0, 4096];
+  const tables = tablePids.map(pid => packets.find(packet => packetPid(packet) === pid));
+  assert.ok(tables.every(Boolean), "The init section contains a PAT followed by its PMT.");
+  await fsp.writeFile(segment, Buffer.concat(packets.filter(packet => !tablePids.includes(packetPid(packet)))));
+  // The map occupies a subrange of a resource. Its suffix does not identify its format.
+  await fsp.writeFile(path.join(root, "tables.mp4"), Buffer.concat([Buffer.alloc(16), ...tables]));
+  await fsp.writeFile(path.join(root, "media.m3u8"), [
+    "#EXTM3U", "#EXT-X-VERSION:6", "#EXT-X-TARGETDURATION:1", '#EXT-X-MAP:URI="tables.mp4",BYTERANGE="376@16"',
+    "#EXTINF:0.5,", "segment.ts", "#EXT-X-ENDLIST", ""
+  ].join("\n"));
+  const master = path.join(root, "master.m3u8");
+  await fsp.writeFile(master, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000,VIDEO-RANGE=HLG\nmedia.m3u8\n");
+  const result = await api.inspectHlsPackage({ sourcePath: master, packageDir: root }, { masterType: "hlg", mode: "copy" });
+  assert.equal(result.contract.colorTransfer, "arib-std-b67");
+  assert.equal(result.contract.colorEvidence.container.length, 0);
+  assert.equal(result.contract.colorEvidence.elementary.transfer, "arib-std-b67");
+});
+
 test("SDR transcode changes matrix pixels rather than merely relabeling them", async t => {
   const { api, root } = await fixture(t);
   const raw = path.join(root, "red.yuv");
@@ -799,6 +926,10 @@ test("Profile 5 retains its Dolby sample entry and converts through embedded RPU
   assert.equal(contract.dolbyMetadata.profile, "5");
   assert.equal(contract.dolbyMetadata.rpuCount, 12);
   assert.doesNotThrow(() => api.validateDolbyVisionUpload(metadata, probe, {}));
+  assert.equal(contract.matrixCoefficients, "ipt-pq-c2");
+  assert.ok(api.validateColorContract({ masterType: "hdr10" }, contract).some(error => /embedded Dolby Vision/.test(error)));
+  const unknownDepth = api.buildColorContract({ ...probe, pix_fmt: "unknown", bits_per_raw_sample: null }, metadata);
+  assert.equal(unknownDepth.bitDepth, null);
   const dir = path.join(root, "p5"); await fsp.mkdir(dir);
   const output = await api.generateHls(source, dir, metadata, probe);
   const final = await api.finalizeHlsOutput(output, metadata, contract, {}, probe);
@@ -808,6 +939,46 @@ test("Profile 5 retains its Dolby sample entry and converts through embedded RPU
   const target = path.join(root, "p5-sdr.mp4");
   await execFile(ffmpeg, sdr.buildSdrEncodeArgs(source, target, conversion));
   assert.deepEqual(sdr.validateSdrDerivative(api.buildColorContract(await api.probeVideo(target), { masterType: "sdr" }), contract), []);
+});
+
+test("P5 with unspecified VUI preserves its explicit colr and packet timing under either label", async t => {
+  const { api, root } = await fixture(t);
+  const source = path.join(root, "p5-unspecified.mp4");
+  await execFile(ffmpeg, ["-v", "error", "-i", path.join(__dirname, "fixtures/dolby-p5.mp4"),
+    "-map", "0:v:0", "-c:v", "copy", "-bsf:v", "hevc_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2",
+    "-tag:v", "dvh1", "-strict", "unofficial", source]);
+  // Stream copy retains the input container declaration independently of the rewritten VUI.
+  const bytes = await fsp.readFile(source);
+  const colr = bytes.indexOf("nclx");
+  assert.ok(colr > 4);
+  for (const offset of [4, 6, 8]) bytes.writeUInt16BE(2, colr + offset);
+  await fsp.writeFile(source, bytes);
+  const packets = await videoPackets(source);
+  const probe = await api.probeVideo(source);
+  for (const masterType of ["dolby_vision", "custom"]) {
+    const metadata = { masterType, mode: "copy" };
+    const contract = api.buildColorContract(probe, metadata);
+    assert.equal(contract.matrixCoefficients, "ipt-pq-c2");
+    assert.equal(contract.hlsVideoRange, "PQ");
+    assert.deepEqual([...api.validateColorContract(metadata, contract)], []);
+    const dir = path.join(root, masterType);
+    await fsp.mkdir(dir);
+    const output = await api.generateHls(source, dir, metadata, probe);
+    assert.deepEqual(await videoPackets(output.mediaPlaylistPath), packets);
+    const final = await api.finalizeHlsOutput(output, metadata, contract, {}, probe);
+    assert.deepEqual(final.outputContract.colorEvidence.container[0].colr,
+      { type: "nclx", primaries: 2, transfer: 2, matrix: 2, fullRange: true });
+    assert.equal(final.outputContract.dolbyMetadata.rpuSha256, contract.dolbyMetadata.rpuSha256);
+
+    const initPath = path.join(dir, "init.mp4");
+    const init = await fsp.readFile(initPath);
+    const nclx = init.indexOf("nclx");
+    assert.ok(nclx > 4);
+    init.writeUInt16BE(1, nclx + 8);
+    await fsp.writeFile(initPath, init);
+    await assert.rejects(api.inspectHlsPackage({ sourcePath: final.playlistPath, packageDir: dir }, metadata),
+      /IPT-PQ-C2 matrix.*colr matrix=1/);
+  }
 });
 
 test("wide-gamut SDR transcode uses perceptual gamut mapping without HDR peak expansion", async t => {

@@ -240,9 +240,12 @@ async function main(fixture) {
       await page.getByLabel("管理员令牌", { exact: true }).fill(fixture.token);
       await page.getByRole("button", { name: "进入管理模式", exact: true }).click();
       const uploader = page.locator(".album-photo-uploader");
+      const albumGallery = uploader.getByRole("region", { name: "远程图库" });
+      await albumGallery.getByRole("img").first().waitFor();
       const bytes = await fs.readFile(path.join(fixture.temp, "图文稿", "hdr", "图 1.png"));
       await uploader.locator('input[type="file"]').first().setInputFiles({ name: "from-story.png", mimeType: "image/png", buffer: bytes });
       await uploader.getByRole("status", { name: "from-story.png 的图库核对结果" }).filter({ hasText: "图库已有相同原图" }).waitFor();
+      await albumGallery.getByRole("img", { name: "相同原图 1" }).waitFor();
       await uploader.locator(".album-pair-list").screenshot({ path: path.join(output, "album-image-check.png") });
       const [saved] = await Promise.all([
         page.waitForResponse(response => response.url().endsWith(`/api/albums/${album.id}/photos`) && response.request().method() === "POST"),
@@ -268,9 +271,11 @@ async function main(fixture) {
       await uploader.locator('input[type="file"]').first().setInputFiles({ name: "large-renamed.png", mimeType: "image/png", buffer: large });
       await uploader.getByRole("status", { name: "large-renamed.png 的图库核对结果" }).filter({ hasText: "图库已有相同原图" }).waitFor();
       const metadata = { size: large.length, mimeType: "image/png" };
-      assert.deepEqual(probes, [metadata, { ...metadata, sha256: require("node:crypto").createHash("sha256").update(large).digest("hex") }]);
+      assert.deepEqual(probes, [metadata, { ...metadata, preview: true, sha256: require("node:crypto").createHash("sha256").update(large).digest("hex") }]);
       assert.equal(fixture.collections.files.length, 3);
       report.checks.push({ name: "large-image-match-requires-a-full-browser-digest-after-the-size-probe", status: "passed" });
+      await verifyRemoteGallery(page, fixture);
+      report.checks.push({ name: "browse-authorized-thumbnails-before-selection-and-pin-an-off-page-original", status: "passed" });
     }
     assert.deepEqual(report.errors, []);
     report.status = "passed";
@@ -283,6 +288,110 @@ async function main(fixture) {
   } finally {
     await fs.writeFile(path.join(output, "report.json"), JSON.stringify(report, null, 2));
     await browser.close();
+  }
+}
+
+async function verifyRemoteGallery(page, fixture) {
+  const original = fixture.collections.files.find(file => file.filename_download === "album-original.png");
+  const bytes = await fs.readFile(path.join(fixture.temp, "图文稿", "sdr", "图 1.png"));
+  const form = new FormData();
+  const photos = [];
+  for (let index = 0; index < 8; index++) {
+    const key = `gallery-fixture-${index}`;
+    photos.push({ key, published: false });
+    const png = await require("sharp")({ create: { width: 100 + index * 8, height: 100, channels: 3,
+      background: { r: 60 + index * 18, g: 110, b: 150 - index * 13 } } }).png().toBuffer();
+    form.append("sdrFiles", new Blob([png], { type: "image/png" }), key + ".png");
+  }
+  form.set("manifest", JSON.stringify({ photos }));
+  const seed = await fetch(fixture.apiUrl + `/albums/${fixture.collections.albums[0].id}/photos`, {
+    method: "POST", headers: { Authorization: `Bearer ${fixture.token}` }, body: form
+  });
+  assert.equal(seed.status, 201, await seed.text());
+  await page.goto(fixture.url + "/write", { waitUntil: "networkidle" });
+  const gallery = page.getByRole("region", { name: "远程图库" });
+  assert.equal(await gallery.count(), 0);
+  const token = page.locator("#article-token");
+  const navigate = async (cursor, action) => {
+    const [response] = await Promise.all([page.waitForResponse(r => {
+      const url = new URL(r.url());
+      return url.pathname === "/api/articles/image-library" && url.searchParams.get("cursor") === cursor;
+    }), action()]);
+    assert.equal(response.status(), 200);
+    const data = await response.json();
+    await gallery.getByRole("list", { name: "可浏览的远程图片" }).getByRole("img").first().waitFor();
+    return data;
+  };
+  const first = await navigate(null, () => token.fill(fixture.token));
+  assert.equal(first.ids.length, 8);
+  assert.ok(first.nextCursor);
+  assert.ok(!first.ids.includes(original.id));
+  await page.getByRole("link", { name: "浏览远程图库", exact: true }).click();
+  assert.ok(await gallery.evaluate(element => element === document.activeElement));
+  const nextPage = () => gallery.getByRole("button", { name: "下一页远程图片" }).click();
+  const second = await navigate(first.nextCursor, nextPage);
+  assert.ok(second.ids.includes(original.id));
+  assert.ok(second.ids.every(id => !first.ids.includes(id)));
+  assert.deepEqual(await navigate(null, () => gallery.getByRole("button", { name: "上一页远程图片" }).click()), first);
+
+  const remoteBytes = page.waitForResponse(r => r.url().endsWith(`/api/assets/${original.id}?key=album-thumb-sm`) && r.status() === 200);
+  await chooseCover("renamed-selection.png");
+  const match = gallery.getByRole("img", { name: "相同原图 1" });
+  await match.scrollIntoViewIfNeeded();
+  assert.match((await remoteBytes).headers()["content-type"], /image\/webp/);
+  await page.waitForFunction(() => {
+    const image = document.querySelector("li[data-matched] img");
+    return image?.complete && image.currentSrc.startsWith("blob:") && image.naturalWidth === 180;
+  });
+  assert.equal(await gallery.getByRole("img").first().getAttribute("alt"), "相同原图 1");
+  assert.doesNotMatch(await gallery.innerText(), /\.png|\.webp|MiB|SHA-256/i);
+  await gallery.screenshot({ path: path.join(output, "remote-gallery-desktop.png") });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await gallery.screenshot({ path: path.join(output, "remote-gallery-mobile.png") });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await navigate(first.nextCursor, nextPage);
+  assert.equal(await gallery.getByRole("img").count(), second.ids.length, "a pinned match also on the page appears only once");
+  await fixture.restartApi({ ARTICLE_API_TOKEN: "changed-gallery-fixture-token" });
+  await gallery.getByRole("button", { name: "上一页远程图片" }).click();
+  await gallery.getByText("请检查登录状态或令牌").waitFor();
+  assert.equal(await gallery.locator("img").count(), 0, "a rejected manual credential releases even mounted pinned previews");
+  await fixture.restartApi({ ARTICLE_API_TOKEN: "" });
+  await gallery.getByRole("button", { name: "重试", exact: true }).click();
+  await match.waitFor();
+  await page.getByRole("button", { name: "移除", exact: true }).click();
+  await match.waitFor({ state: "detached" });
+  await chooseCover("existing-cover.png");
+  await page.locator("#article-title").fill("Gallery draft");
+  await page.locator("#article-slug").fill("gallery-text-update");
+  const save = async name => {
+    const [response] = await Promise.all([page.waitForResponse(r => r.url().endsWith("/api/articles") && r.request().method() === "POST"),
+      page.getByRole("button", { name }).click()]);
+    assert.ok(response.ok(), await response.text());
+  };
+  await Promise.all([page.waitForResponse(r => r.url().endsWith("/api/articles/image-library")), save(/^保存草稿/)]);
+  await navigate(first.nextCursor, nextPage);
+  await page.locator("#article-title").fill("Text edit only");
+  await save(/^更新草稿/);
+  await page.waitForLoadState("networkidle");
+  assert.ok(await gallery.getByRole("button", { name: "上一页远程图片" }).isEnabled(), "a text-only save preserves the current gallery page");
+  await token.fill("invalid-fixture-token");
+  await gallery.getByText("请检查登录状态或令牌").waitFor();
+  assert.equal(await gallery.getByRole("img").count(), 0);
+  await token.fill("");
+  await gallery.waitFor({ state: "detached" });
+  const login = await page.request.post(fixture.url + "/api/author/session", {
+    headers: { Origin: fixture.url }, data: { token: fixture.token },
+  });
+  assert.equal(login.status(), 200);
+  const [sessionPage] = await Promise.all([page.waitForResponse(r => r.url().endsWith("/api/articles/image-library")),
+    page.reload({ waitUntil: "networkidle" })]);
+  assert.equal(sessionPage.status(), 200);
+  assert.ok(sessionPage.request().headers()["x-author-csrf"]);
+  await gallery.getByRole("img").first().waitFor();
+
+  async function chooseCover(name) {
+    const [picker] = await Promise.all([page.waitForEvent("filechooser"), page.getByRole("button", { name: /选择或拖入封面/ }).click()]);
+    await picker.setFiles({ name, mimeType: "image/png", buffer: bytes });
   }
 }
 
@@ -523,7 +632,7 @@ async function verifyFolderImport(page, fixture, report) {
   let interruptCheck = true;
   await page.route("**/api/articles/image-check", route => {
     const body = route.request().postDataJSON();
-    assert.deepEqual(Object.keys(body).sort(), ["mimeType", "sha256", "size"]);
+    assert.deepEqual(Object.keys(body).sort(), ["mimeType", "preview", "sha256", "size"]);
     if (body.sha256 === firstHash && interruptCheck) {
       interruptCheck = false;
       return route.fulfill({ status: 503, body: "temporarily unavailable" });

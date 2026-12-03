@@ -69,6 +69,8 @@ Implemented player behavior:
 - Fatal playback error fallback to SDR when available
 - Technical metadata display
 - HDR display, P3, Rec.2020, HEVC, and native HLS capability hints
+- Direct loading of a sole verified master, observed native HLS/MSE load mode,
+  and same-frame system/standard display range comparison on supported browsers
 - fMP4 HLS playback path for Dolby Vision uploads
 
 In local development, Next.js rewrites:

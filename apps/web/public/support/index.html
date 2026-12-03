@@ -143,7 +143,7 @@
           <h3><span class="sign sign-p">P2</span><span>从媒体内部确认 HDR 信息</span></h3>
           <p class="stop-meta"><span>播放线 · 服务器</span><span>FFprobe / 色彩校验</span><a class="transfer" href="#color-contract">与 C1 同站换乘</a></p>
           <p>读取编码配置、像素格式、原色、传递函数、矩阵和范围。对 PQ、HLG 或 Dolby 视频，再抽样解码开头 32 个 packet 范围内的帧，补查静态 HDR 与 Dolby 帧元数据。</p>
-          <p>Dolby Vision 还扫描完整 HEVC 码流中的 RPU，记录数量与 SHA-256。只有 sidecar 文件或“存在 RPU”的标志，不能通过验证。</p>
+          <p>验证报告分别记录容器、基本码流和解码帧的颜色信息。Dolby Vision 还检查全片 RPU 的数量和 SHA-256。对带有环境观看信息的素材，会核对封装前后 <code>amve</code> 的环境照度和色度。</p>
           <figure class="fig fig-tall-m" data-fig="p2">
             <div class="fig-plate"><canvas aria-hidden="true"></canvas></div>
             <figcaption><span class="fig-state" aria-hidden="true"></span>示意，字段与数值为示例：先读流信息，再抽样解码开头 32 个 packet 查找帧附加信息；Dolby Vision 再扫描完整码流中的全部 RPU，记录数量与 SHA-256。</figcaption>
@@ -199,8 +199,8 @@
         <article class="stage" id="playback-select" tabindex="-1" data-line="p" data-zone="2" data-code="P4" data-name="设备选源" data-where="播放线 · 网页播放器">
           <h3><span class="sign sign-p">P4</span><span>按具体配置选择可用母版</span></h3>
           <p class="stop-meta"><span>播放线 · 网页播放器</span><span>前端播放器 / MediaCapabilities</span></p>
-          <p>先检查显示环境是否报告 HDR，再读取候选母版首个 HLS variant 的 CODECS、VIDEO-RANGE、分辨率、帧率和带宽，连同色域及传递函数查询 <code>decodingInfo()</code>。</p>
-          <p>只有 <code>supported</code> 与 <code>smooth</code> 同时为真才自动选 HDR。支持的 HDR 中优先指定默认母版，再按 Dolby Vision、HDR10、HLG 排序。单次能力查询限时 1.5 秒，整体选源限时 5 秒；没有候选通过或整体超时时，如有已验证 SDR 就选用它。手动选择优先。</p>
+          <p>只有一份已验证母版时，播放器直接加载它，解码失败时显示具体原因。有多份可选时，再用显示能力和候选母版首个 HLS 档位的编码、动态范围、分辨率、帧率、带宽及色域查询 <code>decodingInfo()</code>。</p>
+          <p>多母版自动选择要求 HDR 的 <code>supported</code> 与 <code>smooth</code> 同时为真，优先指定的 HDR 默认母版，其次依序尝试 Dolby Vision、HDR10、HLG。单次解码查询限时 1.5 秒，整体限时 5 秒。没有候选通过时，可用的已验证 SDR 接续。手动选择优先。</p>
           <figure class="fig fig-tall" data-fig="p4">
             <div class="fig-plate"><canvas aria-hidden="true"></canvas></div>
             <div class="fig-controls"><button type="button" data-action="probe">用这台设备试一下</button></div>
@@ -249,6 +249,7 @@
           <h3><span class="sign sign-c">C5</span><span>适配屏幕可呈现的色彩与亮度</span></h3>
           <p class="stop-meta"><span>色彩线 · 浏览器与系统</span><span>系统色彩管理 / 显示设备</span><a class="transfer" href="#playback-recover">与 P6 同站换乘</a></p>
           <p>浏览器与系统结合源色域、HDR 信息和目标显示能力，执行所需的色域与亮度映射。支持 Dolby Vision 时，平台需要正确处理其动态元数据。</p>
+          <p>在支持同片对照的浏览器中，打开「播放信息」，把「页面显示上限」从系统动态范围切到标准动态范围，即可在同一时间码对照画面。面板也显示本次实际加载的原生 HLS 或 Shaka / MSE 路径。画中画和投屏由各自的显示端管理。</p>
           <p>屏幕峰值亮度、系统 HDR 设置、显示配置和连接方式都可能影响结果。能力 API 是选择信号，<code>ready</code> 是服务端验证状态；两者都不代表亮度实测、显示校准或 Dolby 参考渲染认证。</p>
           <figure class="fig fig-tall" data-fig="c5">
             <div class="fig-plate"><canvas aria-hidden="true"></canvas></div>

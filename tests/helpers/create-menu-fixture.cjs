@@ -44,7 +44,10 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
   const cms = http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, "http://fixture");
-      if (beforeCmsRead && req.method === "GET") await beforeCmsRead(url);
+      if (beforeCmsRead && req.method === "GET") {
+        await beforeCmsRead(url, res);
+        if (res.writableEnded) return;
+      }
       if (url.pathname === "/auth/login") return json(res, { data: { access_token: "fixture-cms", expires: 3600000 } });
       if (url.pathname === "/policies/me/globals") return json(res, { data: { admin_access: true } });
       if (url.pathname === "/relations") {
@@ -99,22 +102,35 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
         return json(res, { data: collections.site_settings[0] });
       }
       const rows = collections[collection] || [];
+      const comparable = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value) ? Date.parse(value) : value;
       function matches(row, filter) {
         return Object.entries(filter).every(([key, value]) => {
           if (key === "_or") return value.some(part => matches(row, part));
           if (key === "_and") return value.every(part => matches(row, part));
           if (key === "_eq") return String(row) === String(value);
+          if (key === "_lt") return row != null && comparable(row) < comparable(value);
+          if (key === "_gt") return row != null && comparable(row) > comparable(value);
+          if (key === "_lte") return row != null && comparable(row) <= comparable(value);
+          if (key === "_gte") return row != null && comparable(row) >= comparable(value);
           if (key === "_in") return value.map(String).includes(String(row));
+          if (key === "_nin") return !value.map(String).includes(String(row));
           if (key === "_contains") return String(row || "").includes(value);
           if (key === "_icontains") return String(row || "").toLowerCase().includes(String(value).toLowerCase());
+          if (key === "_istarts_with") return String(row || "").toLowerCase().startsWith(value.toLowerCase());
           if (key === "_null") return (row == null) === value;
-          const child = key === "album_id" && !Object.keys(value).some(key => key.startsWith("_"))
-            ? collections.albums.find(album => album.id === row.album_id) : row?.[key];
+          if (key === "_nnull") return (row != null) === value;
+          const related = { album_id: collections.albums, photo_id: collections.album_photos }[key];
+          const child = related && !Object.keys(value).some(key => key.startsWith("_"))
+            ? related.find(item => item.id === row?.[key]) : row?.[key];
           return matches(child, value);
         });
       }
       if (req.method === "GET") {
         let selected = rows.filter(row => !id || String(row.id) === id);
+        const sort = url.searchParams.get("sort") || "";
+        const fileField = /^-(\w+)\.(?:uploaded_on,-\1\.)?id$/.exec(sort)?.[1];
+        if (fileField) selected = selected.map(row => ({ ...row,
+          [fileField]: collections.files.find(file => file.id === row[fileField]) ?? null }));
         if (url.searchParams.has("filter")) selected = selected.filter(row => matches(row, JSON.parse(url.searchParams.get("filter"))));
         // The analytics recorder only folds events beyond its persisted cursor.
         if (url.searchParams.has("filter[id][_gt]")) {
@@ -137,16 +153,17 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
           return json(res, { data: [...groups.values()] });
         }
         if (collection === "albums") selected = selected.map(row => ({ ...row, photos: collections.album_photos.filter(photo => photo.album_id === row.id) }));
-        const sort = url.searchParams.get("sort") || "";
         // Directus answers 403 for a field it does not have, sort included.
         if (!id && unmigratedCollections.has(collection) && sort.includes("sort_order")) {
           return json(res, { errors: [{ message: `You don't have permission to access field "sort_order" in collection "${collection}" or it does not exist.` }] }, 403);
         }
-        if (!id && sort.startsWith("sort_order,")) {
+        if (!id && (sort.startsWith("sort_order,") || sort === "-uploaded_on,-id" || (collection === "files" && sort === "-id") || fileField ||
+            (sort === "id" && url.searchParams.get("fields") === "id,content"))) {
           const keys = sort.split(",").map(key => (key.startsWith("-") ? [key.slice(1), -1] : [key, 1]));
           selected.sort((a, b) => {
             for (const [key, direction] of keys) {
-              const [left, right] = [a[key] ?? 0, b[key] ?? 0];
+              const readKey = row => key.split(".").reduce((item, part) => item?.[part], row) ?? 0;
+              const [left, right] = [readKey(a), readKey(b)];
               if (left !== right) return (left < right ? -1 : 1) * direction;
             }
             return 0;

@@ -68,7 +68,7 @@ HDR color primaries may be:
 
 HDR10 must include mastering display metadata and MaxCLL/MaxFALL. HLG must use `arib-std-b67`. Dolby Vision must contain an embedded configuration and actual decodable RPU; a sidecar alone is not a playable Dolby Vision master.
 
-The player automatically prefers a verified HDR master only when the display and exact codec/range configuration report support. Unknown or unsupported capability falls back to SDR. Manual choices take precedence over pending detection.
+With one ready master the player loads its HLS directly. With alternatives it checks the display and exact codec/range configuration, preferring supported HDR and falling back to verified SDR. Manual choices take precedence over pending detection.
 
 The frontend player uses Shaka Player and only exposes masters with `verification_status=ready`.
 
@@ -85,6 +85,13 @@ POST /api/uploads/videos
 The backend stores the source file under `media/<slug>/source/`, generates or copies HLS under `media/<slug>/<master-type>/`, verifies the output, and writes `video_projects` plus `video_masters` records to Directus.
 
 The generated HLS root playlist is `master.m3u8`; the media playlist for API-generated packages is `media.m3u8`. The root playlist must include `VIDEO-RANGE=SDR|PQ|HLG`.
+
+Generated HDR fMP4 uses the HLS playlist to index the fragments. FFmpeg omits
+the local DASH sidx and preserves presentation timestamps across open-GOP
+boundaries, including iPhone variable-frame-rate captures with B-frame preroll.
+Custom-labeled Dolby Vision masters use the same timing policy. Profile 5
+preserves an explicit `colr` with unspecified 2/2/2 values through remuxing.
+An explicit matrix must agree with IPT-PQ-C2.
 
 HLS declarations are derived from the packaged streams: AVC/HEVC profile, constraints, tier and level come from their decoder configuration/SPS; AAC object types come from AudioSpecificConfig or a recognized probe profile. Video-only masters do not declare audio. Generated HLS selects the first video and optional first audio track; the uploaded source remains intact. Prepackaged HLS retains its rendition groups and rebases their local URIs when the root playlist moves. Every variant and referenced rendition must have nonempty local media files and valid groups before the master becomes ready; unsupported or incomplete codec configurations fail verification. The verification report records each variant's resulting declarations.
 
@@ -145,6 +152,18 @@ and SHA-256 must survive packaging unchanged. Each copied video variant is check
 Frame metadata sampling covers the first 32 packets; RPU hashing covers the full
 stream. Sidecar profiles never replace missing stream evidence.
 
+HDR verification records the selected ISO video sample entry (including nclc/nclx and
+amve), the elementary stream's first coded picture, the demuxed stream, and the
+sampled decoded frame descriptions in the version's `color-verification.json`.
+The report identifies each fMP4 initialization map and its byte range when present.
+An implicit media byte offset follows the previous media segment across map
+changes. MPEG-TS initialization maps carry program tables and have no ISO video
+sample entry.
+Conflicting color declarations include the original values in the validation error.
+A copied source amve must survive in the output sample entry, with the same
+ambient illuminance and chromaticity. This matters for camera HLG and Dolby
+Vision P8.4. Earlier verification reports can lack this evidence.
+
 SDR transcoding validates tagged SDR input separately from its BT.709/H.264/8-bit
 output target. `zscale` explicitly converts range, matrix, transfer and primaries
 in floating point with dithering. Intentional codec/depth changes are permitted;
@@ -154,8 +173,9 @@ without HDR peak detection or inverse tone mapping, instead of clipping via a ma
 
 ## Automatic playback selection
 
-The display's HDR media query is only a prerequisite, not proof of decoding.
-The player reads each candidate HLS variant's exact CODECS (Dolby supplemental
+Only multiple ready masters need automatic ranking. The display's HDR media
+query is a prerequisite for automatic HDR preference in that case.
+The player reads each candidate master's first HLS variant's exact CODECS (Dolby supplemental
 codec where present), VIDEO-RANGE, resolution, frame rate and bandwidth, then
 queries MediaCapabilities with gamut and transfer. Native HLS uses `file` checks;
 MSE uses `media-source` checks. Unsupported/unknown/unsmooth results or a five-second
@@ -164,6 +184,18 @@ explicit HDR default is preferred, followed by Dolby Vision, HDR10 and HLG.
 A pending probe cannot override manual selection. Fatal playback errors retain the
 paired SDR fallback; an SDR error never loops back to HDR. Reported capability is
 not a measurement of monitor calibration, actual luminance or visual fidelity.
+
+## Same-master display comparison
+
+Playback Info reports Shaka's observed load mode after loading and the page's
+requested display limit. Shaka's MSE path uses the Dolby fragments' encoded
+timestamps so a paused time link lands on the source frame. On supported browsers,
+switching between the system range (`no-limit`) and standard range (`standard`)
+changes the CSS of the same video element. Playback position, audio selection
+and pause state stay with it.
+PiP, remote playback and video-only system fullscreen identify their own
+presentation surfaces. Actual Dolby processing and screen luminance need terminal
+evidence. The display limit is independent of the encoded SDR derivative.
 
 ## Local verification (2026-10-14)
 

@@ -20,3 +20,15 @@ fallback for Profile 5. The pattern is not a calibrated artistic reference.
 Production never injects configuration boxes or sidecar RPU into uploads; this
 construction is exclusively a test fixture. Its decoded frames expose actual
 Dolby Vision Metadata, and the integrity tests compare the full RPU NAL sequence.
+
+`dolby-p84-amve.mp4` is a synthetic 12-frame, 160×90 testsrc2 pattern at 24 fps
+encoded with x265 4.3, Main10, BT.2020/HLG, limited range. Each access unit
+contains one type-62 NAL with the MIT-licensed `assets/tests/profile84.bin` RPU
+from the same upstream project (SHA-256
+`21ff68089a1c168e4d6931078d46a566fd906f2c25f157b7171e03129989ecfb`).
+Its hvc1 sample entry has a P8.4/level-1 dvvC, nclx 9/18/9, and an amve
+with 314 lux and chromaticity (0.3127, 0.3290). The fixture exercises
+container metadata, decoded samples and presentation timestamps. Its imagery
+is generated; camera captures and calibrated display measurements are separate
+acceptance evidence. Fixture SHA-256:
+`29be579ab665fe8d5cfb0591dde521454a550b5c728692601e7bf1ffdd153e4e`.

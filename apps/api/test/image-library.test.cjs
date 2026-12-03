@@ -85,3 +85,36 @@ test("a policy-filtered catalog cannot authorize physical deletion", async () =>
   await assert.rejects(library.removeIfUnused("token", "sample"), /Cannot verify all CMS file references/);
   assert.deepEqual(calls, ["GET", "GET"]);
 });
+
+test("preflight pins a readable exact copy even when an older private copy matches first", async () => {
+  const bytes = Buffer.from("the same image bytes");
+  const digest = require("node:crypto").createHash("sha256").update(bytes).digest("hex");
+  const uploaded = "2026-01-01T10:00:00Z";
+  const files = ["private", "readable"].map(id => ({ id, filename_disk: id, article_upload: true, uploaded_on: uploaded }));
+  files[0].image_fingerprint = `${uploaded}|${digest}`;
+  const library = createImageLibrary({
+    request: async () => ({ data: files }),
+    fetchOriginal: async (_token, _id, method) => new Response(method === "HEAD" ? null : bytes),
+  });
+  const descriptor = { size: bytes.length, mimeType: "image/png", sha256: digest };
+  assert.deepEqual(await library.check("test", descriptor, undefined, id => id === "readable"), { exists: true, previewId: "readable" });
+  assert.deepEqual(await library.check("test", descriptor, undefined, () => false), { exists: true });
+});
+
+test("one cold page reads each owner source in bulk, including when optional sources deny access", async () => {
+  const files = Array.from({ length: 8 }, (_, i) => ({
+    id: `00000000-0000-4000-8000-00000000000${8 - i}`, uploaded_on: "2026-12-01T00:00:00.000Z",
+  }));
+  const calls = [];
+  const library = createImageLibrary({ request: async route => {
+    const params = new URL(route, "http://fixture.invalid").searchParams;
+    calls.push(route);
+    if (route.startsWith("/items/album_photo_renditions")) throw Object.assign(new Error("Restricted collection"), { directusHttpStatus: 403 });
+    if (params.get("sort") === "-sdr_image.uploaded_on,-sdr_image.id") return { data: files.map(sdr_image => ({ sdr_image })) };
+    return { data: [] };
+  } });
+  const page = await library.browse("test", null, ["image/png"], { article: true, media: true });
+  assert.deepEqual(page, { ids: files.map(file => file.id), nextCursor: null });
+  assert.ok(calls.length <= 9, `Cold page required ${calls.length} CMS reads`);
+  assert.ok(calls.every(route => !route.startsWith("/files/")));
+});
