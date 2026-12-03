@@ -1,6 +1,7 @@
 const { createHash } = require("node:crypto");
 const { createReadStream } = require("node:fs");
 const { isArticleUpload } = require("./asset-access.cjs");
+const { browseImageGallery } = require("./image-gallery.cjs");
 const { createKeyedQueue } = require("./task-limiter.cjs");
 
 const uploadTag = /^(?:album-upload:[0-9a-f-]{36}:\d+:(?:sdr|hdr|pq|hlg)|album-hdr:\d+:\d+:[0-9a-f-]{36}|article-upload:[0-9a-f-]{36})$/i;
@@ -21,7 +22,7 @@ function createImageLibrary({ request, uploadFile, fetchOriginal, publicAssetIds
   const bySize = createKeyedQueue();
   const holders = new Map();
 
-  async function lookup(token, file, readDigest, { uploadKind, signal }) {
+  async function lookup(token, file, readDigest, { uploadKind, signal, acceptMatch }) {
     const query = new URLSearchParams({
       "filter[filesize][_eq]": String(file.size), "filter[type][_eq]": file.mimeType,
       fields: "id,description,article_upload,image_fingerprint,uploaded_on,modified_on,filename_disk",
@@ -55,7 +56,7 @@ function createImageLibrary({ request, uploadFile, fetchOriginal, publicAssetIds
           if (digest === incoming) {
             const original = await fetchOriginal(token, candidate.id, "HEAD", signal);
             const length = original?.headers.get("content-length");
-            if (original && (length == null || Number(length) === file.size)) return candidate;
+            if (!original || (length != null && Number(length) !== file.size)) continue;
           }
         } else {
           const original = await fetchOriginal(token, candidate.id, "GET", signal);
@@ -69,18 +70,27 @@ function createImageLibrary({ request, uploadFile, fetchOriginal, publicAssetIds
           if (uploadKind) await request(`/files/${candidate.id}`, token, {
             method: "PATCH", body: { image_fingerprint: stableRevision ? prefix + digest : digest }
           });
-          if (digest === incoming) return candidate;
         }
+        if (digest === incoming && (!acceptMatch || await acceptMatch(candidate.id))) return candidate;
       }
       if (data.length < 50) return null;
     }
   }
 
-  async function check(token, file, signal) {
+  async function check(token, file, signal, canPreview) {
     const readDigest = file.sha256 === undefined ? undefined : () => file.sha256;
-    const match = await lookup(token, file, readDigest, { signal });
+    let found = false;
+    const match = await lookup(token, file, readDigest, { signal, acceptMatch: canPreview && (id => {
+      // A private duplicate confirms existence. Keep looking for a copy this author may see.
+      found = true;
+      return canPreview(id);
+    }) });
     if (match && !readDigest) return { needsHash: true };
-    return { exists: Boolean(match) };
+    return match && canPreview ? { exists: true, previewId: match.id } : { exists: found || Boolean(match) };
+  }
+
+  function browse(token, cursor, types, access, signal) {
+    return browseImageGallery({ request, token, types, storageLocations, publicAssetIds, access, cursor, signal });
   }
 
   async function hasUploadOwner(token, id, signal) {
@@ -221,7 +231,7 @@ function createImageLibrary({ request, uploadFile, fetchOriginal, publicAssetIds
     }
     return { upload, created, release, discard, retainUnconfirmed, articleGrants, usage: () => ({ created: created.size, reused }) };
   }
-  return { batch, check, removeIfUnused };
+  return { batch, check, browse, removeIfUnused };
 }
 
 module.exports = { createImageLibrary };

@@ -2,15 +2,20 @@ import type { VideoMaster } from "./directus";
 
 type PlaybackMaster = Pick<VideoMaster,
   "id" | "type" | "is_default" | "verification_status" | "hls_url" | "derived_from_master_id"
-> & Partial<Pick<VideoMaster, "hls_video_range">>;
+> & Partial<Pick<VideoMaster, "hls_video_range" | "dolby_profile" | "dolby_rpu_present">>;
 
 export function isPlayableMaster(master: PlaybackMaster) {
   return master.verification_status === "ready" && Boolean(master.hls_url?.trim());
 }
 
-export function isSdrMaster(master: Pick<PlaybackMaster, "type" | "hls_video_range">) {
+export function hasDolbySignal(master: Pick<VideoMaster, "type"> & Partial<Pick<VideoMaster, "dolby_profile" | "dolby_rpu_present">>) {
+  return master.type === "dolby_vision" ||
+    (master.type === "custom" && Boolean(master.dolby_profile && master.dolby_rpu_present));
+}
+
+export function isSdrMaster(master: Pick<PlaybackMaster, "type" | "hls_video_range" | "dolby_profile" | "dolby_rpu_present">) {
   // Custom masters can be SDR; require an explicit range rather than guessing from their label.
-  return master.type === "sdr" || (master.type === "custom" && master.hls_video_range === "SDR");
+  return master.type === "sdr" || (master.type === "custom" && master.hls_video_range === "SDR" && !hasDolbySignal(master));
 }
 
 export function playbackErrorMessage(error: unknown) {

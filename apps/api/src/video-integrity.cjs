@@ -67,8 +67,51 @@ function canonicalMetadata(value) {
   return value;
 }
 
+function matchesDeclaredColor(source, output) {
+  if (!source) return true;
+  if (!output) return false;
+  // CICP code 2 means unspecified. An nclc entry also omits the range bit.
+  const sameCodes = ["primaries", "transfer", "matrix"]
+    .every(key => source[key] === 2 || source[key] === output[key]);
+  return sameCodes && (source.fullRange === null || source.fullRange === output.fullRange);
+}
+
 function compareHdrMetadata(source, output) {
   const errors = [];
+  const before = source.colorEvidence;
+  const after = output.colorEvidence;
+  if (before?.elementary) {
+    for (const [field, value] of Object.entries(before.elementary)) {
+      if (value !== null && value !== after?.elementary?.[field]) errors.push(`output: elementary ${field} changed from ${value} to ${after?.elementary?.[field] ?? "unknown"}.`);
+    }
+  }
+  if (before?.container.some(entry => entry.colr)) {
+    // nclc has no range bit; writing nclx with a known range is a valid remux.
+    const expected = before.container.map(entry => entry.colr);
+    const actual = (after?.container || []).map(entry => entry.colr);
+    if (!expected.every(declared => actual.some(value => matchesDeclaredColor(declared, value))) ||
+        !actual.every(value => expected.some(declared => matchesDeclaredColor(declared, value)))) {
+      errors.push("output: sample entry colr changed or was lost.");
+    }
+  }
+  // Frame side data can survive even if the init segment loses the original
+  // amve box. Check the declared location independently from effective values.
+  if (before?.container.some(entry => entry.amve)) {
+    const sequence = entries => (entries || []).map(entry => JSON.stringify(entry.amve))
+      .filter((value, index, values) => index === 0 || value !== values[index - 1]);
+    if (JSON.stringify(sequence(before.container)) !== JSON.stringify(sequence(after?.container))) {
+      errors.push("output: sample entry amve (ambient illuminance or chromaticity) changed or was lost.");
+    }
+  }
+  if (before?.demuxedStream.ambient && JSON.stringify(before.demuxedStream.ambient) !== JSON.stringify(after?.demuxedStream.ambient)) {
+    errors.push("output: stream ambient viewing environment changed or was lost.");
+  }
+  for (const frame of before?.decodedFrames || []) {
+    if (frame.ambient && !after?.decodedFrames.some(item => JSON.stringify(item.ambient) === JSON.stringify(frame.ambient))) {
+      errors.push("output: decoded frame ambient viewing environment changed or was lost.");
+      break;
+    }
+  }
   for (const field of ["masteringDisplay", "contentLightLevel"]) {
     if (JSON.stringify(canonicalMetadata(source.hdrStaticMetadata?.[field] ?? null)) !==
         JSON.stringify(canonicalMetadata(output.hdrStaticMetadata?.[field] ?? null))) errors.push(`output: HDR ${field} changed or was lost.`);

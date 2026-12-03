@@ -4540,10 +4540,15 @@ body:has(main[data-route-status]) .create-menu {
    Keep the loading state quiet instead of flashing a second, global indicator. */
 
 .video-player {
+  dynamic-range-limit: no-limit;
   width: 100%;
   aspect-ratio: 16 / 9;
   display: block;
   background: #000;
+}
+
+.video-player[data-range-limit="standard"] {
+  dynamic-range-limit: standard;
 }
 
 /* Paired and follow-up uploads reuse the existing form rhythm and native controls. */

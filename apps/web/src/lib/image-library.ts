@@ -2,6 +2,36 @@ import { AuthorSessionError, authorHeaders, observeAuthorResponse } from "./auth
 
 export type ImageScope = "article" | "album";
 export type ImageUsage = { created: number; reused: number };
+type ImageMatch = { exists: boolean; previewId?: string };
+export type ImageLibraryPage = { ids: string[]; nextCursor: string | null };
+export const IMAGE_LIBRARY_UPDATED = "image-library-updated";
+
+function isFileId(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value);
+}
+
+async function libraryRequest(scope: ImageScope, token: string, path: string, signal: AbortSignal, body?: object): Promise<unknown> {
+  const response = await fetch(`/api/${scope === "article" ? "articles" : "albums"}/${path}`, {
+    method: body ? "POST" : "GET", cache: "no-store", redirect: "error",
+    headers: { ...authorHeaders(token, scope === "article" ? "article" : "upload"), ...(body && { "Content-Type": "application/json" }) },
+    body: body && JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
+  });
+  observeAuthorResponse(response.status, token);
+  if ([401, 403].includes(response.status)) throw new AuthorSessionError(response.status, "请检查登录状态或令牌");
+  if (!response.ok) throw new Error("图库暂不可用");
+  return response.json();
+}
+
+export async function readImageLibraryPage(scope: ImageScope, token: string, cursor: string | null, signal: AbortSignal): Promise<ImageLibraryPage> {
+  const query = cursor ? "?" + new URLSearchParams({ cursor }) : "";
+  const page = await libraryRequest(scope, token, "image-library" + query, signal);
+  if (!page || typeof page !== "object" || !("ids" in page) || !Array.isArray(page.ids) ||
+      !page.ids.every(isFileId) || !("nextCursor" in page) || !(page.nextCursor === null ||
+        (typeof page.nextCursor === "string" && page.nextCursor.length > 0 && page.nextCursor !== cursor))) {
+    throw new Error("图库预览结果无效");
+  }
+  return { ids: page.ids, nextCursor: page.nextCursor };
+}
 
 export function imageUsageText(usage?: ImageUsage) {
   if (!usage || !(usage.created || usage.reused)) return "";
@@ -50,28 +80,27 @@ export function checkImageFile(file: File, scope: ImageScope, token: string, sig
     // size index can already rule it out. Small files take one round trip.
     if (file.size >= 8 * 1024 ** 2 && !digests.has(file)) {
       const candidate = await lookup();
-      if (candidate === false) return false;
+      if (candidate !== "needsHash") return candidate;
     }
     const sha256 = await imageFileSha256(file, signal);
-    return (await lookup(sha256)) === true;
+    const match = await lookup(sha256);
+    if (match === "needsHash") throw new Error("图库核对结果无效");
+    return match;
   });
   previousCheck = check.then(() => {}, () => {});
   return check;
 
-  async function lookup(sha256?: string) {
+  async function lookup(sha256?: string): Promise<ImageMatch | "needsHash"> {
     signal.throwIfAborted();
-    const response = await fetch(`/api/${scope === "article" ? "articles" : "albums"}/image-check`, {
-      method: "POST", cache: "no-store", redirect: "error",
-      headers: { ...authorHeaders(token, scope === "article" ? "article" : "upload"), "Content-Type": "application/json" },
-      body: JSON.stringify({ sha256, size: file.size, mimeType: file.type }),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
+    const result = await libraryRequest(scope, token, "image-check", signal, {
+      ...(sha256 && { sha256, preview: true }), size: file.size, mimeType: file.type,
     });
-    observeAuthorResponse(response.status, token);
-    if ([401, 403].includes(response.status)) throw new AuthorSessionError(response.status, "请检查登录状态或令牌");
-    if (!response.ok) throw new Error("图库核对暂不可用");
-    const result: unknown = await response.json();
     if (result && typeof result === "object") {
-      if ("exists" in result && (result.exists === false || (sha256 && result.exists === true))) return result.exists;
+      if ("exists" in result && result.exists === false) return { exists: false };
+      if (sha256 && "exists" in result && result.exists === true) {
+        if (!("previewId" in result)) return { exists: true };
+        if (isFileId(result.previewId)) return { exists: true, previewId: result.previewId };
+      }
       if (!sha256 && "needsHash" in result && result.needsHash === true) return "needsHash";
     }
     throw new Error("图库核对结果无效");

@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { trackAnalyticsEvent } from "@/components/AnalyticsTracker";
 import type { VideoMaster } from "@/lib/directus";
 import { masterResolution, mediaUrl } from "@/lib/directus";
-import { getDefaultMaster, getSdrFallback, isPlayableMaster, isSdrMaster, playbackErrorMessage } from "@/lib/video-playback";
+import { getDefaultMaster, getSdrFallback, hasDolbySignal, isPlayableMaster, isSdrMaster, playbackErrorMessage } from "@/lib/video-playback";
 import { isHdrVideo, selectAutomaticMaster } from "@/lib/video-capabilities";
 import { playbackFormat } from "@/lib/video-format";
 import {
@@ -51,11 +51,13 @@ type DeviceCapabilities = {
   rec2020: boolean;
   hevc: boolean;
   nativeHls: boolean;
+  rangeLimit: boolean;
 };
 
 type ShakaPlayer = {
   configure(config: unknown): void;
   load(source: string, startTime?: number | null): Promise<void>;
+  getLoadMode(): number;
   destroy(): Promise<void>;
   addEventListener(type: string, listener: (event: Event & { detail?: unknown }) => void): void;
 };
@@ -67,6 +69,7 @@ type ShakaNamespace = {
   Player: {
     new (video: HTMLVideoElement): ShakaPlayer;
     isBrowserSupported(): boolean;
+    LoadMode: { SRC_EQUALS: number; MEDIA_SOURCE: number };
   };
 };
 
@@ -111,6 +114,8 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
   const [error, setError] = useState<string | null>(null);
   const [playbackNotice, setPlaybackNotice] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<DeviceCapabilities | null>(null);
+  const [loadPath, setLoadPath] = useState<string | null>(null);
+  const [standardRange, setStandardRange] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -161,6 +166,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
     linkTimeConsumed.current = false;
     manualSelectionRef.current = false;
     fallbackAttemptedRef.current = false;
+    setStandardRange(false);
   }, [videoProjectId]);
 
   useEffect(() => {
@@ -173,10 +179,10 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
     const fallback = getDefaultMaster(playableMasters.filter(isSdrMaster));
     setSelectionReady(false);
     setPlaybackState("loading");
-    const timer = setTimeout(() => {
+    const timer = playableMasters.length > 1 ? setTimeout(() => {
       controller.abort();
       if (!cancelled && !manualSelectionRef.current) { setActiveMasterId(fallback?.id); setSelectionReady(true); }
-    }, 5000);
+    }, 5000) : undefined;
     void selectAutomaticMaster(playableMasters, {
       hdrDisplay: device.hdr, nativeHls: device.nativeHls,
       canPlayType: type => probe.canPlayType(type),
@@ -376,6 +382,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
       settlingRequestRef.current = snapshot.requestId;
       if (mountedRef.current) {
         setPlaybackState("loading");
+        setLoadPath(null);
         setError(null);
       }
 
@@ -423,8 +430,13 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
           playerVideoRef.current = video;
         }
 
-        // Capability checks used native HLS when available; use that same path for HDR playback.
-        playerRef.current.configure({ streaming: { preferNativeHls: isHdrVideo(activeMaster) && detectCapabilities().nativeHls } });
+        playerRef.current.configure({
+          streaming: { preferNativeHls: isHdrVideo(activeMaster) && detectCapabilities().nativeHls },
+          // Dolby fMP4 carries presentation timestamps. In MSE sequence mode a
+          // muxed audio/video fragment can land one segment past the requested time.
+          // Shaka restores its platform default on the next non-Dolby master.
+          manifest: { hls: { sequenceMode: hasDolbySignal(activeMaster) ? false : undefined } },
+        });
         // Native HLS can present its paused frame before load() resolves. Observe from
         // this source's metadata event so a refused play() does not lose that evidence.
         let firstPresented: ReturnType<typeof waitForPresentedFrame> | null = null;
@@ -445,6 +457,10 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
           return;
         }
         loadingMasterRef.current = false;
+        // Read the path Shaka actually loaded; preferNativeHls is only a request.
+        const mode = playerRef.current.getLoadMode();
+        if (mode === shaka.Player.LoadMode.SRC_EQUALS) setLoadPath("原生 HLS");
+        if (mode === shaka.Player.LoadMode.MEDIA_SOURCE) setLoadPath("Shaka / MSE");
 
         let correctedPosition = false;
         if (snapshot.time > 0 && Number.isFinite(snapshot.time)) {
@@ -667,10 +683,15 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
     );
   }
 
+  const hdr = isHdrVideo(activeMaster);
   const hdrWarning =
-    capabilities && isHdrMaster(activeMaster) && !capabilities.hdr
-      ? "这块屏幕可能不支持 HDR。如果播放失败，会改用可用的 SDR 母版。"
+    capabilities && hdr && !capabilities.hdr
+      ? "浏览器未报告 HDR 显示能力。"
       : null;
+  const dolby = hasDolbySignal(activeMaster);
+  const localRangeControl = hdr && capabilities?.rangeLimit && viewing.surface === "page";
+  const systemSurface = { page: "系统动态范围（同片对照不可用）", "native-fullscreen": "由系统全屏管理",
+    "picture-in-picture": "由画中画窗口管理", remote: "由投放设备管理" }[viewing.surface];
 
   const resolutionLabel = masterResolution(activeMaster);
   const dolbyProfileVersion = formatDolbyProfileVersion(
@@ -733,6 +754,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
             <video
               ref={videoRef}
               className="video-player"
+              data-range-limit={localRangeControl && standardRange ? "standard" : "no-limit"}
               tabIndex={-1}
               x-webkit-airplay="allow"
               onClick={(event) => {
@@ -780,9 +802,12 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
               poster={poster || undefined}
               aria-label={`视频：${activeMaster.label}`}
               preload="metadata"
-              onError={() => void handleFatalPlaybackError(
-                new Error(videoRef.current?.error?.message || "浏览器无法解码这个视频流。")
-              )}
+              onError={event => {
+                const failure = event.currentTarget.error;
+                const mediaErrors: Record<number, string> = { 1: "媒体加载已中止。", 2: "读取媒体时发生网络错误。",
+                  3: "浏览器无法解码这个视频流。", 4: "浏览器不支持该媒体来源或格式。" };
+                void handleFatalPlaybackError(new Error(failure?.message || mediaErrors[failure?.code ?? 0] || "媒体加载失败。"));
+              }}
             />
             <canvas ref={freezeRef} className={styles.freeze} aria-hidden="true" />
             <p
@@ -804,7 +829,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
               visible={controlsVisible}
               masters={playableMasters}
               activeMaster={activeMaster}
-              hdrUnsupported={(master) => Boolean(capabilities && !capabilities.hdr && isHdrMaster(master))}
+              hdrUnsupported={(master) => Boolean(capabilities && !capabilities.hdr && isHdrVideo(master))}
               onSelect={switchMaster}
               addMaster={addMaster && device ? addMaster : null}
               menuOpen={menuOpen}
@@ -862,7 +887,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
                   </div>
                   <div><dt>处理方式</dt><dd>{activeMaster.processing_mode || NOT_RECORDED}</dd></div>
                   <div><dt>验证状态</dt><dd>{activeMaster.verification_status || NOT_RECORDED}</dd></div>
-                  {activeMaster.type === "dolby_vision" ? (
+                  {dolby ? (
                     <>
                       <div><dt>杜比视界 Profile</dt><dd>{dolbyProfileVersion || NOT_RECORDED}</dd></div>
                       <div><dt>杜比视界 Level</dt><dd>{activeMaster.dolby_level || NOT_RECORDED}</dd></div>
@@ -877,6 +902,22 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
 
               {capabilities ? (
                 <div className="info-section info-section-device">
+                  <h3>本次播放</h3>
+                  <dl className="capability-grid">
+                    <div><dt>加载路径</dt><dd>{loadPath ?? "尚未确认"}</dd></div>
+                    {hdr ? <div>
+                      <dt>页面显示上限</dt>
+                      <dd>{localRangeControl ? (
+                        <select aria-label="页面显示上限" className={styles.rangeSelect}
+                          value={standardRange ? "standard" : "no-limit"}
+                          onChange={event => setStandardRange(event.target.value === "standard")}>
+                          <option value="no-limit">系统动态范围</option>
+                          <option value="standard">限制到标准动态范围</option>
+                        </select>
+                      ) : systemSurface}</dd>
+                    </div> : null}
+                    {dolby ? <div><dt>屏幕 Dolby Vision 状态</dt><dd>终端未报告</dd></div> : null}
+                  </dl>
                   <h3>本机能力</h3>
                   <dl className="capability-grid" aria-label="这台设备的播放能力">
                     <div>
@@ -921,7 +962,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
               role="alert"
             >
               {/* Say what happened and what to do; the decoder's own message is the detail. */}
-              <p>这个母版暂时无法播放。可以重试，或在播放器右下角的母版菜单里换一个。</p>
+              <p>{playableMasters.length > 1 ? "这个母版暂时无法播放。可以重试，或在播放器右下角的母版菜单里换一个。" : "这个母版暂时无法播放。可以重试。"}</p>
               <p className="player-error-detail">{error}</p>
               {playbackState === "error" ? (
                 <button
@@ -954,14 +995,6 @@ function formatDisplayGamut(master: VideoMaster) {
   if (master.display_gamut === "dci_p3") return "DCI-P3(smpte431)";
   if (master.display_gamut === "bt709") return "BT.709";
   return master.color_space || master.display_gamut || NOT_RECORDED;
-}
-
-function isHdrMaster(master: VideoMaster) {
-  return (
-    master.type === "hdr10" ||
-    master.type === "hlg" ||
-    master.type === "dolby_vision"
-  );
 }
 
 /** A field the CMS never recorded for this master. */
@@ -1015,7 +1048,7 @@ function normalizeNumberLabel(value: string | number | null | undefined) {
 
 function detectCapabilities(): DeviceCapabilities {
   if (typeof window === "undefined") {
-    return { hdr: false, p3: false, rec2020: false, hevc: false, nativeHls: false };
+    return { hdr: false, p3: false, rec2020: false, hevc: false, nativeHls: false, rangeLimit: false };
   }
 
   const video = document.createElement("video");
@@ -1029,5 +1062,6 @@ function detectCapabilities(): DeviceCapabilities {
       video.canPlayType('video/mp4; codecs="hvc1.1.6.L93.B0"') !== "" ||
       video.canPlayType('video/mp4; codecs="hev1.1.6.L93.B0"') !== "",
     nativeHls: video.canPlayType("application/vnd.apple.mpegurl") !== "",
+    rangeLimit: Boolean(window.CSS?.supports("dynamic-range-limit", "standard") && window.CSS.supports("dynamic-range-limit", "no-limit")),
   };
 }

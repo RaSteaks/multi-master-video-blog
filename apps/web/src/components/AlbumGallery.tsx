@@ -30,6 +30,7 @@ import { albumLayoutScript, justifyRows, readAlbumGridMetrics, type AlbumGridMet
 import { canAuthorize, requestAuthorSignIn, useAuthorDevice, useAuthorSession } from "@/lib/author-session";
 import { AuthorCredential } from "@/components/AuthorCredential";
 import { ImageLibraryStatus } from "./ImageLibraryStatus";
+import { ImageLibraryProvider, RemoteImageGallery } from "./RemoteImageGallery";
 import { imageUsageText, type ImageUsage } from "@/lib/image-library";
 import { AlbumPhotoUploader, MAX_FILE_BYTES, UploadIcon } from "@/components/AlbumPhotoUploader";
 import { albumThumbSrcSet, assetUrl } from "@/lib/asset-url";
@@ -1097,7 +1098,10 @@ function PhotoEditDialog({
                   : "上传并配对"}
             </button>
           </div>
-          {hdrFile && <ImageLibraryStatus file={hdrFile} scope="album" token={token} maxBytes={MAX_FILE_BYTES} />}
+          <ImageLibraryProvider scope="album" token={token}>
+            {hdrFile && <ImageLibraryStatus file={hdrFile} maxBytes={MAX_FILE_BYTES} />}
+            <RemoteImageGallery />
+          </ImageLibraryProvider>
           {hdrUploading ? (
             <progress max={100} value={hdrProgress} />
           ) : null}

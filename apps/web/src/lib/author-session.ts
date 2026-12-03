@@ -130,8 +130,8 @@ export function useAuthorSession() {
   return useSyncExternalStore(subscribe, () => session, () => guest);
 }
 
-export function canAuthorize(token: string, scope: "upload" | "article" = "upload") {
-  return Boolean(token.trim()) || (session.author && session.expiresAt > Date.now() && (scope === "upload" || session.article));
+export function canAuthorize(token: string, scope: "upload" | "article" = "upload", snapshot = session) {
+  return Boolean(token.trim()) || (snapshot.author && snapshot.expiresAt > Date.now() && (scope === "upload" || snapshot.article));
 }
 
 /** Explicit manual credentials take precedence, including when they are wrong. */

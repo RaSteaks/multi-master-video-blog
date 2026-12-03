@@ -1,10 +1,14 @@
 import type { VideoMaster } from "./directus";
+import { hasDolbySignal } from "./video-playback";
 import { sanitizeSourceFormat, type SourceFormat } from "../../../../shared/video-source-format.cjs";
 
 export type { SourceFormat };
 type Lang = "zh" | "en";
+type PlaybackFormatMaster = Pick<VideoMaster, "type" | "hls_video_range"> &
+  Partial<Pick<VideoMaster, "dolby_profile" | "dolby_rpu_present">>;
 
-export function playbackFormat(master: Pick<VideoMaster, "type" | "hls_video_range">) {
+export function playbackFormat(master: PlaybackFormatMaster) {
+  if (hasDolbySignal(master)) return "Dolby Vision";
   return { sdr: "SDR", hdr10: "HDR10", hlg: "HLG", dolby_vision: "Dolby Vision", custom: master.hls_video_range === "PQ" ? "PQ HDR" : master.hls_video_range || "Custom" }[master.type] || "Unknown";
 }
 
@@ -14,7 +18,7 @@ const FORMAT_ORDER = ["SDR", "HDR10", "HLG", "Dolby Vision"];
  * The distinct formats a project's masters play as, SDR first, for list cards and the
  * video header. Format names stay the source labels; only an unnamed custom range is Chinese.
  */
-export function masterFormatLabels(masters: ReadonlyArray<Pick<VideoMaster, "type" | "hls_video_range">> | null | undefined) {
+export function masterFormatLabels(masters: ReadonlyArray<PlaybackFormatMaster> | null | undefined) {
   const labels = new Set((masters ?? []).map((master) => {
     const label = playbackFormat(master);
     return label === "Custom" || label === "Unknown" ? "自定义" : label;
@@ -32,7 +36,7 @@ export function masterFormatLabels(masters: ReadonlyArray<Pick<VideoMaster, "typ
  * buttons in one row keep one height.
  */
 export function masterButtonDetail(
-  master: Pick<VideoMaster, "label" | "type" | "hls_video_range" | "resolution_height" | "bit_depth">,
+  master: PlaybackFormatMaster & Pick<VideoMaster, "label" | "resolution_height" | "bit_depth">,
 ) {
   const format = playbackFormat(master);
   const shown = format === "Custom" || format === "Unknown" ? "自定义" : format;

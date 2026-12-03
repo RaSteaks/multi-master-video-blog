@@ -5,6 +5,11 @@ import { useCallback, useEffect, useRef, useState, type RefObject } from "react"
 const IDLE_MS = 2500;
 const FULLSCREEN_EXIT_MS = 1000;
 type LockableOrientation = ScreenOrientation & { lock?: (orientation: "landscape") => Promise<void> };
+type PresentationSurface = "page" | "picture-in-picture" | "native-fullscreen" | "remote";
+type PresentationVideo = HTMLVideoElement & {
+  webkitPresentationMode?: string;
+  webkitCurrentPlaybackTargetIsWireless?: boolean;
+};
 
 /** Owns surrounding UI only. Never transforms, filters or copies media pixels. */
 export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, shellRef: RefObject<HTMLElement | null>, enabled: boolean) {
@@ -12,6 +17,7 @@ export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, s
   const [fullscreen, setFullscreen] = useState(false);
   const [idle, setIdle] = useState(false);
   const [playing, setPlaying] = useState(false);
+  const [surface, setSurface] = useState<PresentationSurface>("page");
   // Keyboard focus on a control inside the player, which keeps the controls shown.
   const [focusHeld, setFocusHeld] = useState(false);
   const autoImmersive = useRef(false);
@@ -64,7 +70,7 @@ export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, s
   }, [immersive, shellRef]);
 
   useEffect(() => {
-    const video = videoRef.current;
+    const video: PresentationVideo | null = videoRef.current;
     const shell = shellRef.current;
     if (!enabled || !video || !shell) return;
     let timer: ReturnType<typeof setTimeout>;
@@ -99,8 +105,16 @@ export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, s
         if (!full) document.documentElement.dataset.watching = "idle";
       }, IDLE_MS);
     }
-    function begin() { nativeFullscreen.current = true; synchronize(); }
-    function end() { nativeFullscreen.current = false; synchronize(); }
+    // Page CSS controls the inline picture and shell fullscreen. PiP and
+    // receiver-managed playback have independent presentation surfaces.
+    const updateSurface = () => {
+      if (video.remote?.state === "connected" || video.webkitCurrentPlaybackTargetIsWireless) setSurface("remote");
+      else if (document.pictureInPictureElement === video || video.webkitPresentationMode === "picture-in-picture") setSurface("picture-in-picture");
+      else if (nativeFullscreen.current || document.fullscreenElement === video || video.webkitPresentationMode === "fullscreen") setSurface("native-fullscreen");
+      else setSurface("page");
+    };
+    function begin() { nativeFullscreen.current = true; updateSurface(); synchronize(); }
+    function end() { nativeFullscreen.current = false; updateSurface(); synchronize(); }
     function orientation() {
       if (matchMedia("(orientation: portrait)").matches) {
         dismissedLandscape.current = false;
@@ -152,6 +166,12 @@ export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, s
       }
     }
     const fullscreenRequest = () => { void toggleFullscreen(); };
+    const presentationEvents = ["enterpictureinpicture", "leavepictureinpicture", "webkitpresentationmodechanged", "webkitcurrentplaybacktargetiswirelesschanged"];
+    for (const event of presentationEvents) video.addEventListener(event, updateSurface);
+    video.remote?.addEventListener("connect", updateSurface);
+    video.remote?.addEventListener("disconnect", updateSurface);
+    document.addEventListener("fullscreenchange", updateSurface);
+    updateSurface();
     for (const event of ["pause", "ended", "emptied"]) video.addEventListener(event, synchronize);
     video.addEventListener("play", play);
     video.addEventListener("webkitbeginfullscreen", begin); video.addEventListener("webkitendfullscreen", end);
@@ -164,6 +184,10 @@ export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, s
     synchronize();
     return () => {
       clearTimeout(timer);
+      for (const event of presentationEvents) video.removeEventListener(event, updateSurface);
+      video.remote?.removeEventListener("connect", updateSurface);
+      video.remote?.removeEventListener("disconnect", updateSurface);
+      document.removeEventListener("fullscreenchange", updateSurface);
       for (const event of ["pause", "ended", "emptied"]) video.removeEventListener(event, synchronize);
       video.removeEventListener("play", play);
       video.removeEventListener("webkitbeginfullscreen", begin); video.removeEventListener("webkitendfullscreen", end);
@@ -189,5 +213,5 @@ export function usePlayerViewing(videoRef: RefObject<HTMLVideoElement | null>, s
     window.addEventListener("scroll", keep, { once: true });
     setTimeout(() => window.removeEventListener("scroll", keep), FULLSCREEN_EXIT_MS);
   }, []);
-  return { immersive, fullscreen, idle, playing, focusHeld, toggleFullscreen };
+  return { immersive, fullscreen, idle, playing, focusHeld, surface, toggleFullscreen };
 }

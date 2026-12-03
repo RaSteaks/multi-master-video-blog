@@ -33,7 +33,8 @@ import { markdownHeadings } from "@/lib/markdown-headings";
 import { authorHeaders, canAuthorize, observeAuthorResponse, useAuthorSession } from "@/lib/author-session";
 import { AuthorCredential } from "@/components/AuthorCredential";
 import { ImageLibraryStatus } from "./ImageLibraryStatus";
-import { imageUsageText, type ImageUsage } from "@/lib/image-library";
+import { ImageLibraryLink, ImageLibraryProvider, RemoteImageGallery } from "./RemoteImageGallery";
+import { IMAGE_LIBRARY_UPDATED, imageUsageText, type ImageUsage } from "@/lib/image-library";
 
 type SubmitPhase = "idle" | "uploading" | "success" | "error";
 type ViewMode = "write" | "split" | "preview";
@@ -1193,6 +1194,9 @@ export function ArticleEditor() {
         setProgress(100);
         setSavedFingerprint(persistedFingerprint);
         setLastArticle(responseArticle);
+        if ((submitted.cover && !submitted.cover.persistedId) || submitted.images.length || submitted.removeCover) {
+          window.dispatchEvent(new Event(IMAGE_LIBRARY_UPDATED));
+        }
         setAttemptedAction(null);
         const imageMessage = imageUsageText(payload.imageUsage);
         if (payload.archivePending) {
@@ -1255,6 +1259,7 @@ export function ArticleEditor() {
   }
 
   return (
+    <ImageLibraryProvider scope="article" token={token}>
     <main className={styles.page}>
       <form
         className={styles.form}
@@ -1466,8 +1471,9 @@ export function ArticleEditor() {
                   </button>
                 )}
               </div>
-              {cover && !cover.persistedId && <ImageLibraryStatus file={cover.file} scope="article" token={token} maxBytes={MAX_IMAGE_BYTES} />}
+              {cover && !cover.persistedId && <ImageLibraryStatus file={cover.file} maxBytes={MAX_IMAGE_BYTES} />}
             </div>
+            <RemoteImageGallery />
           </aside>
         </div>
 
@@ -1503,6 +1509,7 @@ export function ArticleEditor() {
               <span className={styles.toolbarDivider} aria-hidden="true" />
               <ToolbarButton label="插入链接" mark="链接" shortcut="Ctrl/⌘ K" onClick={openLinkEditor} />
               <ToolbarButton label="插入本地图片" mark="＋图片" onClick={openImagePicker} />
+              <ImageLibraryLink className={styles.toolButton} />
               <input
                 ref={imageInputRef}
                 className={styles.visuallyHidden}
@@ -1667,7 +1674,7 @@ export function ArticleEditor() {
                       </button>
                       <div>
                         <strong title={image.file.name}>{image.file.name}</strong>
-                        <ImageLibraryStatus file={image.file} scope="article" token={token} maxBytes={MAX_IMAGE_BYTES} />
+                        <ImageLibraryStatus file={image.file} maxBytes={MAX_IMAGE_BYTES} />
                         <label>
                           <span>替代文字</span>
                           <input
@@ -1782,5 +1789,6 @@ export function ArticleEditor() {
         </SiteDialog>
       )}
     </main>
+    </ImageLibraryProvider>
   );
 }

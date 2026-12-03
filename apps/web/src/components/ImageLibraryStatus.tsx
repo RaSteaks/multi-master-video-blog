@@ -1,8 +1,9 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { AuthorSessionError, canAuthorize, useAuthorSession } from "@/lib/author-session";
-import { checkImageFile, type ImageScope } from "@/lib/image-library";
+import { AuthorSessionError } from "@/lib/author-session";
+import { checkImageFile } from "@/lib/image-library";
+import { useImageLibrary } from "./RemoteImageGallery";
 import styles from "./ImageLibraryStatus.module.css";
 
 const labels = {
@@ -14,20 +15,18 @@ const labels = {
   unavailable: "暂未确认，提交时会再核对",
 };
 
-export function ImageLibraryStatus({ file, scope, token, maxBytes }: {
-  file: File; scope: ImageScope; token: string; maxBytes: number;
+export function ImageLibraryStatus({ file, maxBytes }: {
+  file: File; maxBytes: number;
 }) {
-  const session = useAuthorSession();
-  const authorized = canAuthorize(token, scope === "article" ? "article" : "upload");
-  const credential = token.trim() || (session.author ? session.csrf : "");
+  const { version, token, authorized, denied, denyAccess, registerMatch, galleryId } = useImageLibrary();
   const eligible = file.size > 0 && file.size <= maxBytes;
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<{
-    file: File; scope: ImageScope; credential: string; attempt: number; state: keyof typeof labels;
+    file: File; version: typeof version; attempt: number; state: keyof typeof labels; previewId?: string;
   }>();
 
   useEffect(() => {
-    if (!eligible || !authorized) return;
+    if (!eligible || !authorized || denied) return;
     let active: AbortController | undefined;
     let timer: number | undefined;
     function stop() {
@@ -42,10 +41,15 @@ export function ImageLibraryStatus({ file, scope, token, maxBytes }: {
       active = controller;
       // A manual token can be entered after picking files. Wait until typing pauses.
       timer = window.setTimeout(async () => {
-        let state: keyof typeof labels;
-        try { state = await checkImageFile(file, scope, token, controller.signal) ? "existing" : "missing"; }
-        catch (error) { state = error instanceof AuthorSessionError ? "unauthorized" : "unavailable"; }
-        if (!controller.signal.aborted) setResult({ file, scope, credential, attempt, state });
+        try {
+          const match = await checkImageFile(file, version.scope, token, controller.signal);
+          if (!controller.signal.aborted) setResult({ file, version, attempt,
+            state: match.exists ? "existing" : "missing", previewId: match.previewId });
+        } catch (error) {
+          if (controller.signal.aborted) return;
+          if (error instanceof AuthorSessionError) denyAccess();
+          else setResult({ file, version, attempt, state: "unavailable" });
+        }
       }, 250);
     }
     checkWhenVisible();
@@ -58,14 +62,19 @@ export function ImageLibraryStatus({ file, scope, token, maxBytes }: {
       window.removeEventListener("pagehide", stop);
       window.removeEventListener("pageshow", checkWhenVisible);
     };
-  }, [file, scope, token, credential, eligible, authorized, attempt]);
+  }, [file, version, token, eligible, authorized, denied, denyAccess, attempt]);
 
+  const current = eligible && authorized && !denied && result?.file === file && result.version === version &&
+    result.attempt === attempt ? result : undefined;
+  const previewId = current?.previewId;
+  useEffect(() => { if (previewId) return registerMatch(previewId); }, [previewId, registerMatch]);
   if (!eligible) return null;
-  let state: keyof typeof labels = authorized ? "checking" : "guest";
-  if (authorized && result?.file === file && result.scope === scope && result.credential === credential && result.attempt === attempt) state = result.state;
+  const state = denied ? "unauthorized" : current?.state ?? (authorized ? "checking" : "guest");
   return (
     <span className={styles.status} data-state={state}>
-      <span role="status" aria-label={`${file.name} 的图库核对结果`} aria-atomic="true">{labels[state]}</span>
+      <span role="status" aria-label={`${file.name} 的图库核对结果`} aria-atomic="true">
+        {previewId ? <a href={`#${galleryId}-${previewId}`}>{labels[state]}</a> : labels[state]}
+      </span>
       {state === "unavailable" && <button type="button" onClick={() => setAttempt(value => value + 1)}>重新核对</button>}
     </span>
   );

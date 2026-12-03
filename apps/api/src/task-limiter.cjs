@@ -55,4 +55,15 @@ function createKeyedQueue() {
   };
 }
 
-module.exports = { createTaskLimiter, createKeyedQueue };
+/** Stop waiting independently of other consumers of the same operation. */
+function waitForShared(work, signal, onAbort) {
+  if (!signal) return work;
+  return new Promise((resolve, reject) => {
+    const abort = () => { onAbort?.(); reject(signal.reason); };
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+module.exports = { createTaskLimiter, createKeyedQueue, waitForShared };
