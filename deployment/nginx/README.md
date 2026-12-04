@@ -4,6 +4,7 @@
 
 - `/` proxies to the frontend app on `127.0.0.1:3000`.
 - `/admin/` proxies to Directus on `127.0.0.1:8055`.
+- The License screen fetches `/license` and its subpaths from the site root. For an existing Windows deployment, add `license` to the Directus location list in the active Nginx configuration and reload it after a successful configuration check.
 - `/api/` proxies to the Node media and article API on `127.0.0.1:8060`.
 - `/uploads/` proxies to Directus assets.
 - `/media/` proxies to the guarded Node media handler, including playlists and range requests.

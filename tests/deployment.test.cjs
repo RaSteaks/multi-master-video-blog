@@ -23,6 +23,21 @@ test("Directus License management routes reach the CMS through Next.js", async t
   }
 });
 
+test("Directus License management routes reach the CMS in both Nginx templates", async () => {
+  for (const [file, upstream] of [
+    ["windows-nginx.example.conf", "http://127.0.0.1:8055"],
+    ["blog-routes.conf", "http://blog_cms"]
+  ]) {
+    const config = await fs.readFile(path.join(__dirname, "../deployment/nginx", file), "utf8");
+    const locations = [...config.matchAll(/location ~ (\S+) \{\s*proxy_pass (\S+);/g)];
+    const destination = pathname => locations.find(match => new RegExp(match[1]).test(pathname))?.[2];
+    for (const pathname of ["/license", "/license/pending-resolution"]) {
+      assert.equal(destination(pathname), upstream, `${file} ${pathname}`);
+    }
+    assert.notEqual(destination("/license-notes"), upstream);
+  }
+});
+
 // Fault injection exercises the actual deployment script without Docker or host services.
 for (const mode of ["success", "build-failure", "restart-failure", "homepage-failure", "stop-failure", "legacy-helper"]) {
   test(`Docker maintenance update: ${mode}`, async t => {
