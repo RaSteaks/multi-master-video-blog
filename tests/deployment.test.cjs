@@ -7,6 +7,22 @@ const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const exec = promisify(execFile);
 
+test("Directus License management routes reach the CMS through Next.js", async t => {
+  const cms = "https://cms.example";
+  const previous = process.env.DIRECTUS_URL;
+  process.env.DIRECTUS_URL = cms;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DIRECTUS_URL;
+    else process.env.DIRECTUS_URL = previous;
+  });
+  const { default: nextConfig } = await import("../apps/web/next.config.mjs");
+  const { unstable_getResponseFromNextConfig, getRewrittenUrl } = require("next/experimental/testing/server");
+  for (const pathname of ["/license", "/license/pending-resolution", "/license-notes"]) {
+    const response = await unstable_getResponseFromNextConfig({ url: "https://blog.example" + pathname, nextConfig });
+    assert.equal(getRewrittenUrl(response), pathname === "/license-notes" ? null : cms + pathname);
+  }
+});
+
 // Fault injection exercises the actual deployment script without Docker or host services.
 for (const mode of ["success", "build-failure", "restart-failure", "homepage-failure", "stop-failure", "legacy-helper"]) {
   test(`Docker maintenance update: ${mode}`, async t => {

@@ -101,6 +101,15 @@ test("preflight pins a readable exact copy even when an older private copy match
   assert.deepEqual(await library.check("test", descriptor, undefined, () => false), { exists: true });
 });
 
+test("a Directus license lock fails the gallery page even on an optional collection", async () => {
+  const lock = Object.assign(new Error("License locked"), { directusHttpStatus: 403, directusLicenseLocked: true });
+  const library = createImageLibrary({ request: async route => {
+    if (route.startsWith("/items/album_photo_renditions")) throw lock;
+    return { data: [] };
+  } });
+  await assert.rejects(library.browse("test", null, ["image/png"], { article: true, media: true }), error => error === lock);
+});
+
 test("one cold page reads each owner source in bulk, including when optional sources deny access", async () => {
   const files = Array.from({ length: 8 }, (_, i) => ({
     id: `00000000-0000-4000-8000-00000000000${8 - i}`, uploaded_on: "2026-12-01T00:00:00.000Z",

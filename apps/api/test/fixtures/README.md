@@ -1,5 +1,9 @@
 # Synthetic Dolby Vision fixture
 
+Keep the three MP4 files described below in this directory on the machine running
+the Dolby Vision tests. Git ignores these local inputs. A fresh checkout needs
+a local copy to run those tests. Production builds and startup do not use them.
+
 `dolby-p8.mp4` is a 160x90, 24 fps, 12-frame FFmpeg `testsrc2` pattern encoded
 with x265 4.3 as Main10/PQ/BT.2020. It contains one valid Profile 8 RPU per frame
 and an explicit `dvvC` Profile 8.1 / Level 1 / BL+RPU configuration box.

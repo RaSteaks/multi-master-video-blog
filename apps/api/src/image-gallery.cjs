@@ -67,11 +67,12 @@ async function browseImageGallery({ request, token, types, storageLocations, pub
   }
 
   // Read the owning collection with the service account's real field and row permissions.
-  // Missing access to one source contributes no grant. Transport and other CMS errors propagate.
+  // A collection denial contributes no grant. An instance-wide license lock fails the whole page.
   async function read(route, params) {
     signal?.throwIfAborted();
     try { return (await request(route + "?" + new URLSearchParams(params), token, { signal })).data; }
     catch (error) {
+      if (error.directusLicenseLocked) throw error;
       if ([403, 404].includes(error.directusHttpStatus || error.statusCode)) return null;
       throw error;
     }
