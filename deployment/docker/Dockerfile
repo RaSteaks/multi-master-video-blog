@@ -16,7 +16,7 @@ COPY shared shared
 COPY scripts/run-service.cjs scripts/directus-health.cjs scripts/
 COPY apps/web apps/web
 # The preview route shares authorization and response hardening with the API.
-COPY apps/api/src/asset-access.cjs apps/api/src/media-security.cjs apps/api/src/
+COPY apps/api/src/asset-access.cjs apps/api/src/media-security.cjs apps/api/src/task-limiter.cjs apps/api/src/
 ARG RESOURCE_PROFILE=low-2gb
 ARG API_INTERNAL_URL=http://api:8060
 ARG DIRECTUS_URL=http://cms:8055

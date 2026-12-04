@@ -2,9 +2,11 @@ import { Suspense, type CSSProperties } from "react";
 import Image from "next/image";
 import Link from "next/link";
 import { ContactStrip } from "@/components/ContactStrip";
+import { GitHubContributions } from "@/components/GitHubContributions";
 import { HomeDiagram } from "@/components/HomeDiagram";
 import { IntentLink } from "@/components/IntentLink";
 import { getContactSheet, getCounts } from "@/lib/directus";
+import { getGitHubContributions, initialContributions } from "@/lib/github-contributions";
 import {
   homeLayout,
   type HomeWidgetLayout,
@@ -28,39 +30,43 @@ export default async function Home() {
   } = await counts;
 
   return (
-    <>
-      <main className="orbital-home" aria-label={siteConfig.home.profileName}>
-        <div
-          className="orbital-stage"
-          style={{ "--home-stage-height": homeLayout.stage.minHeight } as HomeWidgetStyle}
-        >
-          {/* Desktop: positioning canvas that grows with the profile card so the
-              action dock below can never overlap it. Elsewhere it is transparent. */}
-          <div className="orbital-canvas">
-            <ProfileHub layout={homeLayout.widgets.profileHub} titleId="home-title" />
-            <CollectionCard
-              layout={homeLayout.widgets.collection}
-              postCount={postCount}
-              videoCount={videoCount}
-              albumCount={albumCount}
-            />
+    <main className="orbital-home" aria-label={siteConfig.home.profileName}>
+      <div
+        className="orbital-stage"
+        style={{ "--home-stage-height": homeLayout.stage.minHeight } as HomeWidgetStyle}
+      >
+        <div className="orbital-canvas">
+          <ProfileHub layout={homeLayout.widgets.profileHub} titleId="home-title" />
+          <div className="home-contributions-slot">
+            <Suspense fallback={<GitHubContributions calendar={initialContributions} />}>
+              <HomeContributions />
+            </Suspense>
           </div>
-
           <div className="home-action-row">
             <LabWidget />
             <GitHubWidget />
             <BilibiliWidget />
           </div>
+          <CollectionCard
+            layout={homeLayout.widgets.collection}
+            postCount={postCount}
+            videoCount={videoCount}
+            albumCount={albumCount}
+          />
         </div>
-        <HomeDiagram />
-        <div className="home-contact-slot">
-          <Suspense fallback={null}>
-            <HomeContactStrip frames={frames ?? getContactSheet()} />
-          </Suspense>
-        </div>
-      </main>
-    </>
+      </div>
+      <HomeDiagram />
+      <div className="home-contact-slot">
+        <Suspense fallback={null}>
+          <HomeContactStrip frames={frames ?? getContactSheet()} />
+        </Suspense>
+      </div>
+    </main>
   );
+}
+
+async function HomeContributions() {
+  return <GitHubContributions calendar={await getGitHubContributions()} />;
 }
 
 async function HomeContactStrip({ frames }: { frames: ReturnType<typeof getContactSheet> }) {

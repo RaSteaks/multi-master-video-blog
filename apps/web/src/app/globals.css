@@ -6418,10 +6418,15 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 
-/* Transparent wrapper: the tablet/mobile grid and flex layouts treat the hub
-   and collection card as direct children of .orbital-stage. */
+/* Tablet and phone layouts place the canvas children directly in the stage. */
 .orbital-canvas {
   display: contents;
+}
+
+.home-contributions-slot {
+  grid-column: 1 / -1;
+  width: 100%;
+  min-width: 0;
 }
 
 .profile-hub {
@@ -6804,10 +6809,8 @@ body:has(main[data-route-status]) .create-menu {
   }
 }
 
-/* Desktop: the stage stacks a positioning canvas (profile card + collection
-   card) above the action dock in normal flow. The canvas has a minimum height
-   but grows with the profile card, so a wrapped name or longer bio pushes the
-   dock down instead of sliding underneath it. */
+/* Desktop: use the space around the centered profile for the calendar.
+   A taller profile can grow the canvas and push the action dock down. */
 @media (min-width: 1201px) {
   .orbital-stage {
     display: flex;
@@ -6817,10 +6820,14 @@ body:has(main[data-route-status]) .create-menu {
   }
 
   .orbital-canvas {
+    --dock-gap: clamp(12px, 1.8dvh, 18px);
     position: relative;
     display: grid;
     width: 100%;
-    min-height: var(--home-stage-height, clamp(520px, 66dvh, 640px));
+    min-height: calc(var(--home-stage-height, clamp(520px, 66dvh, 640px)) + var(--dock-gap) + 44px);
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    /* Spare height goes above the stack so the calendar always stays next to the profile. */
+    grid-template-rows: minmax(0, 1fr) auto auto auto;
     place-items: center;
   }
 
@@ -6830,8 +6837,8 @@ body:has(main[data-route-status]) .create-menu {
   .orbital-canvas > .profile-hub.home-free-widget {
     --motion-x: 0px;
     --motion-y: 0px;
-    grid-column: 1;
-    grid-row: 1;
+    grid-column: 2;
+    grid-row: 2;
     position: relative;
     left: auto;
     top: auto;
@@ -6840,20 +6847,28 @@ body:has(main[data-route-status]) .create-menu {
     margin: 0;
   }
 
-  /* Absolutely positioned: clear the legacy grid lines so its containing block
-     is the canvas itself rather than a stray grid area. */
+  /* The profile sets the center track's width. Its lower free space holds the
+     calendar, and a taller biography can still push both the calendar and dock down. */
+  .home-contributions-slot {
+    grid-area: 3 / 2;
+    align-self: end;
+    contain: inline-size;
+    margin-top: 14px;
+  }
+
+  /* The collection's percentage coordinates refer to the canvas above the dock. */
   .orbital-canvas > .orbit-collection {
-    grid-column: auto;
-    grid-row: auto;
+    grid-area: 1 / 1 / 4 / -1;
   }
 
   .home-action-row {
     position: relative;
     z-index: 2;
     display: grid;
+    grid-area: 4 / 1 / 5 / -1;
     width: max-content;
     max-width: 100%;
-    margin-top: clamp(20px, 4dvh, 44px);
+    margin-top: var(--dock-gap);
     grid-template-columns: repeat(3, 140px);
     align-items: center;
     justify-content: center;
@@ -6956,7 +6971,7 @@ body:has(main[data-route-status]) .create-menu {
   .orbital-stage {
     display: grid;
     grid-template-columns: minmax(260px, 0.64fr) minmax(150px, 0.36fr);
-    grid-template-rows: auto auto auto auto;
+    grid-template-rows: repeat(5, auto);
     column-gap: clamp(14px, 2.4vw, 24px);
     row-gap: clamp(14px, 2.2vh, 22px);
     width: min(clamp(440px, calc(112vw - 275px), 760px), 100%);
@@ -6984,6 +6999,12 @@ body:has(main[data-route-status]) .create-menu {
     --motion-y: clamp(0px, calc(35.2px - 4vw), 12px);
   }
 
+  .home-contributions-slot {
+    grid-row: 2;
+    width: min(520px, 90%);
+    justify-self: center;
+  }
+
   .profile-avatar {
     width: clamp(96px, 13vw, 122px);
     height: clamp(96px, 13vw, 122px);
@@ -7002,7 +7023,7 @@ body:has(main[data-route-status]) .create-menu {
 
   .orbit-collection {
     grid-column: 1 / 2;
-    grid-row: 2 / 7;
+    grid-row: 3 / 8;
     width: 100%;
     min-width: 0;
     min-height: 0;
@@ -7029,19 +7050,19 @@ body:has(main[data-route-status]) .create-menu {
   }
 
   .orbit-lab-entry {
-    grid-row: 2;
+    grid-row: 3;
   }
 
 
 
   .github-widget {
-    grid-row: 3;
+    grid-row: 4;
     justify-content: center;
     --motion-y: clamp(15px, calc(153.5px - 15.4vw), 55px);
   }
 
   .bilibili-widget {
-    grid-row: 4;
+    grid-row: 5;
     justify-content: center;
     --motion-y: clamp(32px, calc(302px - 30vw), 110px);
   }
@@ -7080,8 +7101,8 @@ body:has(main[data-route-status]) .create-menu {
     justify-content: center;
     width: min(var(--home-column-width), 100%);
     margin: 0 auto;
-    padding: clamp(18px, 3.5svh, 32px) var(--home-column-gutter);
-    gap: clamp(12px, 2svh, 18px);
+    padding: clamp(10px, 1.8svh, 18px) var(--home-column-gutter);
+    gap: clamp(8px, 1.2svh, 12px);
   }
 
   .home-action-row {
@@ -10699,7 +10720,7 @@ object {
   }
 }
 
-/* ---- Home, 641-960px: one centered column (profile -> collection -> create actions -> social links).
+/* ---- Home, 641-960px: one centered column (profile, calendar, action dock, collection).
    Replaces the side-rail grid whose per-item vertical offsets looked unbalanced on tablets. ---- */
 @media (min-width: 641px) and (max-width: 960px) {
   .orbital-home {
@@ -10738,7 +10759,6 @@ object {
   }
 
   .profile-hub {
-    order: 1;
     grid-column: auto;
     grid-row: auto;
     justify-self: auto;
@@ -10746,8 +10766,11 @@ object {
     margin-left: 0;
   }
 
+  .home-contributions-slot {
+    width: 100%;
+  }
+
   .orbit-collection {
-    order: 2;
     grid-column: auto;
     grid-row: auto;
     width: 100%;
@@ -10755,7 +10778,6 @@ object {
 
   .home-action-row {
     display: flex;
-    order: 3;
     flex-wrap: wrap;
     justify-content: center;
     gap: 12px;
@@ -10841,6 +10863,11 @@ object {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
   }
+
+  .orbital-canvas > .profile-hub { grid-area: 1 / 1; }
+  .orbital-canvas > .home-contributions-slot { grid-area: 2 / 1; }
+  .orbital-canvas > .orbit-collection { grid-area: 1 / 2 / span 2; }
+  .orbital-canvas > .home-action-row { grid-area: 3 / 1 / 4 / -1; }
 }
 
 /* Reference signals in the empty side of the composition. On narrower screens,
