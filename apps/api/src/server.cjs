@@ -8539,7 +8539,9 @@ verifyApiSchema().then(() => prepareFilmScanStorage(MEDIA_ROOT, FILM_SCAN_ROOT))
   });
 }).catch(error => {
   if (error.code === "ELOCKED") console.error(`API upload storage is locked: ${error.message}`);
-  else console.error(`API storage/schema is not ready; run setup:cms-schema and verify service permissions: ${error.message}`);
+  else if (error.directusLicenseLocked || error.cause?.directusLicenseLocked) {
+    console.error("Directus license status is locked. Sign in to Directus as an administrator, open Settings > License, resolve the lock, and restart the API.");
+  } else console.error(`API storage/schema is not ready; run npm run setup:cms-schema from the repository root and verify service permissions: ${error.message}`);
   process.exitCode = 1;
 });
 

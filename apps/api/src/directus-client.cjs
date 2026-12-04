@@ -221,7 +221,14 @@ async function readDirectusResponse(response, method, pathname, description = `D
   }
 
   if (!response.ok) {
-    throw directusHttpError(response, description, data?.errors?.[0]?.message || text);
+    const detail = data?.errors?.[0];
+    const error = directusHttpError(response, description, detail?.message || text);
+    // Directus 12 reports the instance lock before checking collection permissions.
+    if (response.status === 403 && detail?.extensions?.code === "RESOURCE_RESTRICTED" &&
+        ["items", "login"].includes(detail.extensions.category)) {
+      error.directusLicenseLocked = true;
+    }
+    throw error;
   }
   if (!text && method !== "DELETE" && method !== "HEAD") {
     throw Object.assign(new Error(`${description} returned an empty response.`), {
