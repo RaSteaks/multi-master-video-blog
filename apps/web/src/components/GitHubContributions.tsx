@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
 import type { ContributionCalendar } from "@/lib/github-contributions";
 import styles from "./GitHubContributions.module.css";
 
@@ -21,9 +21,10 @@ export function GitHubContributions({ calendar }: { calendar: ContributionCalend
   const days = useMemo(() => displayDays(calendar), [calendar]);
   const [selection, setSelection] = useState<number | null>(null);
   const [hover, setHover] = useState<number | null>(null);
+  // Set on pointerdown, before focus selects the day, so a second tap can clear it.
+  const pressedSelected = useRef(false);
   const active = selection ?? days.length - 1;
-  const detail = days[hover ?? active];
-  const inspectingDay = hover !== null || selection !== null;
+  const inspected = hover ?? selection;
   const firstWeekday = days[0].weekday;
   const weeks = Math.ceil((firstWeekday + days.length) / 7);
 
@@ -35,8 +36,19 @@ export function GitHubContributions({ calendar }: { calendar: ContributionCalend
     }
   }
 
+  function toggleDay(target: EventTarget | null) {
+    if (pressedSelected.current) {
+      pressedSelected.current = false;
+      setSelection(null);
+    } else selectDay(target);
+  }
+
   function navigate(event: KeyboardEvent<HTMLDivElement>) {
     const index = dayIndex(event.target);
+    if (index !== null && event.key === "Escape") {
+      setSelection(null);
+      return;
+    }
     if (index === null || event.altKey || event.ctrlKey || event.metaKey) return;
     const steps: Record<string, number> = { ArrowLeft: -7, ArrowRight: 7, ArrowUp: -1, ArrowDown: 1 };
     let next = index;
@@ -52,8 +64,7 @@ export function GitHubContributions({ calendar }: { calendar: ContributionCalend
     style={{ "--weeks": weeks } as CSSProperties}>
     <header className={styles.heading}>
       <h2 id="github-contributions-title">GitHub 贡献</h2>
-      <p className={styles.summary} title={`近一年 · 截至 ${calendar.through}`}>近一年 <strong>{calendar.counts.reduce((a, b) => a + b, 0).toLocaleString("zh-CN")}</strong> 次贡献
-        <span aria-hidden="true"> · </span>{calendar.counts.filter(count => count > 0).length} 个活跃日</p>
+      <span className={styles.asOf}>截至 <time dateTime={calendar.through}>{calendar.through}</time></span>
       <a href={`https://github.com/${calendar.login}`} target="_blank" rel="noreferrer">
         @{calendar.login} <span aria-hidden="true">↗</span>
       </a>
@@ -71,7 +82,9 @@ export function GitHubContributions({ calendar }: { calendar: ContributionCalend
             })}
           </div>
           <div className={styles.days} role="group" aria-label="每日 GitHub 贡献" onKeyDown={navigate}
-            onFocus={e => selectDay(e.target)} onClick={e => selectDay(e.target)}
+            onFocus={e => selectDay(e.target)} onClick={e => toggleDay(e.target)}
+            onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) setSelection(null); }}
+            onPointerDown={e => { pressedSelected.current = selection !== null && dayIndex(e.target) === selection; }}
             onPointerOver={e => { if (e.pointerType !== "touch") setHover(dayIndex(e.target)); }}
             onPointerLeave={() => setHover(null)}>
             {Array.from({ length: firstWeekday }, (_, i) => <span key={i} aria-hidden="true" />)}
@@ -82,8 +95,12 @@ export function GitHubContributions({ calendar }: { calendar: ContributionCalend
         </div>
       </div>
     </div>
+    {/* The yearly summary shares the legend's row and gives way to the inspected day. */}
     <footer className={styles.footer}>
-      <span>{!inspectingDay && "截至 "}<time dateTime={detail.date}>{detail.date}</time>{inspectingDay && ` · ${detail.count} 次贡献`}</span>
+      {inspected === null
+        ? <p className={styles.summary}><span className={styles.period}>近一年 </span><strong>{calendar.counts.reduce((a, b) => a + b, 0).toLocaleString("zh-CN")}</strong> 次贡献
+          <span aria-hidden="true"> · </span>{calendar.counts.filter(count => count > 0).length} 个活跃日</p>
+        : <span><time dateTime={days[inspected].date}>{days[inspected].date}</time> · {days[inspected].count} 次贡献</span>}
       <div className={styles.legend} aria-label="贡献量从少到多">
         少{[0, 1, 2, 3, 4].map(level => <i key={level} data-level={level} aria-hidden="true" />)}多
       </div>

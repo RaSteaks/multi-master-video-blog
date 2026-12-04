@@ -15,11 +15,11 @@
 .heading { margin-bottom: 5px; }
 .heading h2, .summary { margin: 0; }
 .heading h2 { font-size: .87rem; line-height: 1.2; letter-spacing: -.02em; }
-.heading a, .footer time { font-family: var(--font-mono); }
+.heading a, .asOf time, .footer time { font-family: var(--font-mono); }
 .heading a { margin-inline-start: auto; color: var(--text-secondary); font-size: .7rem; }
 .heading a:hover, .heading a:focus-visible { color: var(--text); text-decoration: underline; }
-.summary, .footer, .months, .axis { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
-.summary { font-size: .7rem; line-height: 1.35; }
+.asOf, .footer, .months, .axis { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.asOf { font-size: .65rem; }
 .summary strong { color: var(--text); font-family: var(--font-mono); font-weight: 600; }
 
 .chart {
@@ -63,10 +63,14 @@
 .footer { justify-content: space-between; margin-top: 4px; font-size: .65rem; line-height: 1.35; }
 .legend { align-items: center; gap: 3px; }
 .legend i { width: 7px; height: 7px; }
-@container (max-width: 375px) {
-  .summary { order: 1; flex-basis: 100%; }
+/* Keep the summary and legend on one row in the narrowest cards. */
+@container (max-width: 290px) {
+  .period { display: none; }
 }
+/* Phones scroll the year from the newest week. Compact rows keep the film strip on the first screen. */
 @media (max-width: 640px), (max-width: 960px) and (max-height: 500px) and (orientation: landscape) {
-  .chart { --cell: 11px; --gap: 2px; --month-height: 14px; }
-  .footer { font-size: .7rem; }
+  .calendar { padding-block: 6px; }
+  .heading { margin-bottom: 4px; }
+  .chart { --cell: 10px; --gap: 2px; --month-height: 12px; }
+  .footer { margin-top: 3px; font-size: .7rem; }
 }

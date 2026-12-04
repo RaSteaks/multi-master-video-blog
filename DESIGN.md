@@ -400,6 +400,15 @@ readout controls and the em-relative station signs use the `support*` radii.
   submitted works within the slots they hold, so drafts and works past the visible
   page never move; arranged rows count from 1, so a new work (0) leads its list.
 
+- RaSteaks's GitHub contribution calendar sits between the profile card and the
+  action links. On desktop it matches the profile width and shows the full year.
+  Phones open at the latest week and scroll horizontally, with the yearly total
+  sharing the legend's row; phones under 700px tall hide the calendar so the film
+  strip keeps its first screen. Short landscape windows place the calendar under the
+  profile and the dock beside it. The section links follow the actions. A dated
+  snapshot supplies the initial calendar in Primer's Halloween colors, and the
+  server caches public GitHub updates for six hours.
+
 - `ContactStrip` closes the home page, on the first screen wherever the content
   fits: published videos,
   articles, albums and laboratory sites on full-width film, with the album card's
