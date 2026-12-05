@@ -1,3 +1,4 @@
+import { withDeadline } from "./abort-deadline";
 import { AuthorSessionError, authorHeaders, observeAuthorResponse } from "./author-session";
 
 export type UploadFile = {
@@ -47,7 +48,7 @@ export async function uploadRequest<T>(id: string, token: string, signal: AbortS
     response = await fetch(`${base}/${id}${suffix}`, {
       method, headers: { ...authorHeaders(token), ...(body ? { "Content-Type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined, cache: "no-store",
-      signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+      signal: withDeadline(signal, 20_000),
     });
   } catch (error) {
     signal.throwIfAborted();

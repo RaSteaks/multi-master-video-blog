@@ -7,9 +7,19 @@ import styles from "./GitHubContributions.module.css";
 function displayDays(calendar: ContributionCalendar) {
   const dayMs = 86_400_000;
   const start = Date.parse(calendar.through + "T00:00:00Z") - (calendar.counts.length - 1) * dayMs;
+  // GitHub's levels are count ranges. Splitting each at its midpoint gives eight shades
+  // that never cross GitHub's own level boundaries.
+  const ranges = Array.from({ length: 5 }, () => ({ min: Infinity, max: -Infinity }));
+  calendar.counts.forEach((count, index) => {
+    const range = ranges[calendar.levels[index]];
+    range.min = Math.min(range.min, count);
+    range.max = Math.max(range.max, count);
+  });
   return calendar.counts.map((count, index) => {
     const date = new Date(start + index * dayMs);
-    return { date: date.toISOString().slice(0, 10), weekday: date.getUTCDay(), count, level: calendar.levels[index] };
+    const level = calendar.levels[index], { min, max } = ranges[level];
+    const lowerHalf = min < max && count * 2 <= min + max;
+    return { date: date.toISOString().slice(0, 10), weekday: date.getUTCDay(), count, shade: level && level * 2 - Number(lowerHalf) };
   });
 }
 
@@ -88,7 +98,7 @@ export function GitHubContributions({ calendar }: { calendar: ContributionCalend
             onPointerOver={e => { if (e.pointerType !== "touch") setHover(dayIndex(e.target)); }}
             onPointerLeave={() => setHover(null)}>
             {Array.from({ length: firstWeekday }, (_, i) => <span key={i} aria-hidden="true" />)}
-            {days.map((day, index) => <button type="button" key={day.date} data-day={index} data-level={day.level}
+            {days.map((day, index) => <button type="button" key={day.date} data-day={index} data-shade={day.shade}
               tabIndex={index === active ? 0 : -1} aria-label={`${day.date} · ${day.count} 次贡献`}
               title={`${day.date} · ${day.count} 次贡献`} />)}
           </div>
@@ -102,7 +112,7 @@ export function GitHubContributions({ calendar }: { calendar: ContributionCalend
           <span aria-hidden="true"> · </span>{calendar.counts.filter(count => count > 0).length} 个活跃日</p>
         : <span><time dateTime={days[inspected].date}>{days[inspected].date}</time> · {days[inspected].count} 次贡献</span>}
       <div className={styles.legend} aria-label="贡献量从少到多">
-        少{[0, 1, 2, 3, 4].map(level => <i key={level} data-level={level} aria-hidden="true" />)}多
+        少{Array.from({ length: 9 }, (_, shade) => <i key={shade} data-shade={shade} aria-hidden="true" />)}多
       </div>
     </footer>
   </section>;

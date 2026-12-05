@@ -42,8 +42,16 @@ async function checkGitHubContributions(page, browser, fixture) {
   assert.ok(await calendar.locator('[aria-hidden="true"] span[style*="grid-column"]').evaluateAll(labels =>
     labels.every((label, index) => !index || label.getBoundingClientRect().left >= labels[index - 1].getBoundingClientRect().right)),
     "Month labels have distinct reading space in the compact grid.");
-  const legend = await calendar.locator("footer [data-level]").evaluateAll(cells => cells.map(cell => getComputedStyle(cell).backgroundColor));
-  assert.deepEqual(legend, ["rgb(21, 27, 35)", "rgb(250, 198, 143)", "rgb(196, 98, 18)", "rgb(152, 75, 16)", "rgb(227, 208, 79)"]);
+  const legend = await calendar.locator("footer [data-shade]").evaluateAll(cells => cells.map(cell => getComputedStyle(cell).backgroundColor));
+  assert.deepEqual(legend, ["rgb(21, 27, 35)", "rgb(172, 131, 90)", "rgb(250, 198, 143)", "rgb(224, 148, 88)", "rgb(196, 98, 18)",
+    "rgb(174, 86, 17)", "rgb(152, 75, 16)", "rgb(191, 141, 47)", "rgb(227, 208, 79)"], "Primer's Halloween colours keep the even steps.");
+  // Each shade covers a higher count range than the one before it.
+  const shades = await days.evaluateAll(buttons => buttons.map(b => [Number(b.dataset.shade), Number(b.title.match(/· (\d+) 次贡献$/)[1])]));
+  for (let shade = 1; shade < 8; shade++) {
+    const below = shades.filter(([s]) => s === shade).map(([, n]) => n), above = shades.filter(([s]) => s > shade).map(([, n]) => n);
+    if (below.length && above.length) assert.ok(Math.max(...below) <= Math.min(...above), `Shade ${shade} counts stay below every higher shade.`);
+  }
+  assert.ok(shades.every(([s, n]) => (s === 0) === (n === 0)), "Only days without contributions use the empty shade.");
   const counts = await days.evaluateAll(buttons => buttons.map(b => Number(b.title.match(/· (\d+) 次贡献$/)[1])));
   assert.equal(await calendar.locator("strong").innerText(), counts.reduce((a, b) => a + b, 0).toLocaleString("zh-CN"));
   assert.ok((await calendar.innerText()).includes(`${counts.filter(n => n > 0).length} 个活跃日`));
@@ -72,6 +80,9 @@ async function checkGitHubContributions(page, browser, fixture) {
   try {
     const mobile = await phone.newPage();
     await mobile.goto(fixture.url, { waitUntil: "networkidle" });
+    const header = mobile.locator(".site-header");
+    assert.equal(await header.evaluate(element => element.hidden), true, "The server marks the home header hidden before hydration.");
+    assert.equal(await header.isVisible(), false);
     const panel = mobile.getByRole("region", { name: "GitHub 贡献" });
     await panel.scrollIntoViewIfNeeded();
     const cells = panel.getByRole("button");
@@ -210,6 +221,7 @@ async function main() {
     await caption("最新的文章");
     await mobile.locator('.contact-frame[href="/posts/fixture-post"]').tap();
     await mobile.waitForURL("**/posts/fixture-post");
+    await mobile.getByRole("banner").waitFor({ state: "visible" });
     const toggle = mobile.getByRole("button", { name: "目录 · 2 节" });
     const thumb = await mobile.locator(".article-toc-cover").boundingBox();
     const disclosure = await toggle.boundingBox();
@@ -775,6 +787,24 @@ async function main() {
     pass("a phone shows the strip on its first screen and keeps normal scrolling");
     await checkGitHubContributions(page, browser, fixture);
     pass("the compact Halloween calendar aligns beneath the profile and above the dock, fitting the desktop year and scrolling to recent weeks on phones without JavaScript");
+
+    // The home layout hides the header; a home page that failed to load keeps it.
+    const failed = await context.newPage();
+    fixture.unavailableCollections.add("posts");
+    try {
+      await failed.goto(`${fixture.url}/`, { waitUntil: "networkidle" });
+      await failed.getByRole("heading", { name: "这一页暂时没能打开" }).waitFor();
+      await failed.getByRole("banner").waitFor({ state: "visible" });
+      assert.equal(await failed.getByRole("navigation", { name: "主要导航" }).isVisible(), true);
+      fixture.unavailableCollections.delete("posts");
+      await failed.getByRole("button", { name: "重试", exact: true }).click();
+      await failed.locator(".profile-hub").waitFor();
+      await failed.waitForFunction(() => document.querySelector(".site-header").hidden);
+    } finally {
+      fixture.unavailableCollections.delete("posts");
+      await failed.close();
+    }
+    pass("a failed home page keeps the site header and the recovered home hides it again");
 
     // Put a scrollport inside the viewport: the fourth card is partially visible,
     // while the fifth sits inside the window but outside the scrollport.

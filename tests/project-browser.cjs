@@ -109,6 +109,12 @@ async function main() {
     await page.getByRole("link", { name: "添加网站", exact: true }).click();
     const form = page.getByRole("dialog", { name: "添加网站", exact: true });
     await form.waitFor();
+    const openMode = form.getByRole("combobox", { name: "打开方式" });
+    const chevron = await openMode.evaluate(field => getComputedStyle(field).backgroundImage);
+    assert.match(chevron, /url\(/);
+    await openMode.focus();
+    assert.equal(await openMode.evaluate(field => getComputedStyle(field).backgroundImage), chevron,
+      "The single-choice field keeps its chevron on focus.");
     await form.getByRole("button", { name: "保存草稿", exact: true }).click();
     await page.waitForFunction(() => document.activeElement?.getAttribute("name") === "title");
     assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("name")), "title");

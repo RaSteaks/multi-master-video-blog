@@ -29,6 +29,7 @@ Directus CMS 内容管理，支持 Windows、Linux systemd 和 Docker Compose �
 | **文章博客** | Markdown 正文、封面、标签、分类、草稿/发布状态 |
 | **站内写作台** | `/write` 直接编写与预览 Markdown，统一上传封面和正文图片后由 Directus 入库 |
 | **HDR 相簿** | `/albums` 页内新建相簿、批量配对 SDR 与 HDR AVIF；网格使用 SDR，HDR 设备的灯箱优先显示 PQ / HLG 原片 |
+| **多浏览器与响应式** | 针对 Chrome、Edge、Safari（含 iOS）和 Firefox 优化，布局覆盖手机、平板与桌面 |
 
 ---
 
@@ -43,6 +44,10 @@ Directus CMS 内容管理，支持 Windows、Linux systemd 和 Docker Compose �
 | **TypeScript 5** | 全量类型安全 |
 | **Shaka Player** | 浏览器端 HLS 自适应播放，支持 DRM 与多码率 |
 | **React Markdown** | 文章 Markdown 渲染 |
+
+浏览器目标为 Chrome / Edge 111+、Firefox 111+、Safari 与 iOS Safari 16.4+，由
+`apps/web/package.json` 的 `browserslist` 决定语法降级和 CSS 前缀。比这更新的接口
+（如 `AbortSignal.any`）需要回退，或仅作渐进增强。
 
 #### 后端 `apps/api/`
 

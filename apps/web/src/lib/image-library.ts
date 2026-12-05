@@ -1,3 +1,4 @@
+import { withDeadline } from "./abort-deadline";
 import { AuthorSessionError, authorHeaders, observeAuthorResponse } from "./author-session";
 
 export type ImageScope = "article" | "album";
@@ -14,7 +15,7 @@ async function libraryRequest(scope: ImageScope, token: string, path: string, si
   const response = await fetch(`/api/${scope === "article" ? "articles" : "albums"}/${path}`, {
     method: body ? "POST" : "GET", cache: "no-store", redirect: "error",
     headers: { ...authorHeaders(token, scope === "article" ? "article" : "upload"), ...(body && { "Content-Type": "application/json" }) },
-    body: body && JSON.stringify(body), signal: AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
+    body: body && JSON.stringify(body), signal: withDeadline(signal, 60_000),
   });
   observeAuthorResponse(response.status, token);
   if ([401, 403].includes(response.status)) throw new AuthorSessionError(response.status, "请检查登录状态或令牌");

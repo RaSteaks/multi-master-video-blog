@@ -359,13 +359,9 @@ a {
    Layout
    ========================================================================== */
 
-/* ---- Home page: hide header, let orbital layout fill full viewport ---- */
-body:has(.orbital-home) .site-header {
+/* The header's flex layout would otherwise override the native hidden style. */
+.site-header[hidden] {
   display: none;
-}
-
-body:has(.orbital-home) .orbital-home {
-  min-height: 100dvh;
 }
 
 /* ---- Site Header ---- */
@@ -8145,7 +8141,7 @@ body:has(main[data-route-status]) .create-menu {
 .album-field textarea:focus,
 .album-field select:focus {
   border-color: color-mix(in srgb, var(--album-amber) 70%, transparent);
-  background: rgba(7, 9, 11, 0.82);
+  background-color: rgba(7, 9, 11, 0.82);
   box-shadow: 0 0 0 3px rgb(var(--darkroom-amber-rgb) / 0.1);
   outline: none;
 }
@@ -10661,6 +10657,20 @@ object {
   select {
     font-size: 16px !important;
   }
+}
+
+/* Safari draws a default-appearance select as a native popup button that ignores
+   padding and min-height, leaving it 10–20px shorter than the fields beside it.
+   Every browser draws the closed box from the field styles instead; the option
+   list stays the system popup. Specificity (0,1,1) and source order keep the
+   chevron over component `background` shorthands. */
+select:not([multiple], [size]) {
+  appearance: none;
+  padding-inline-end: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%237C8B9C' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-position: right 13px center;
+  background-repeat: no-repeat;
+  background-size: 11px 8px;
 }
 
 /* Phones: the header scrolls away with the page to leave room for reading. */

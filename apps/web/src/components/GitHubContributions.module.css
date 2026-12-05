@@ -54,15 +54,24 @@
 .days button { appearance: none; width: var(--cell); height: var(--cell); cursor: pointer; }
 .days button:hover, .days button:focus-visible { outline: 1px solid var(--text); outline-offset: 1px; }
 
-/* GitHub Primer contribution.halloween.bgColor, with the default calendar neutral for zero. */
-.calendar [data-level="0"] { background: #151b23; background: light-dark(#eff2f5, #151b23); box-shadow: inset 0 0 0 1px rgb(128 128 128 / .12); }
-.calendar [data-level="1"] { background: #fac68f; background: light-dark(#f0db3d, #fac68f); }
-.calendar [data-level="2"] { background: #c46212; background: light-dark(#ffd642, #c46212); }
-.calendar [data-level="3"] { background: #984b10; background: light-dark(#f68c41, #984b10); }
-.calendar [data-level="4"] { background: #e3d04f; background: light-dark(#1f2328, #e3d04f); }
+/* Eight steps along GitHub Primer's contribution.halloween ramp, with the default calendar
+   neutral for zero. Even steps are Primer's four colours; odd steps are the lower half of
+   each GitHub level, an OKLab midpoint toward the previous colour. The first keeps peach's
+   hue and chroma at lower lightness instead of greying toward the empty cell. */
+.calendar [data-shade="0"] { background: #151b23; background: light-dark(#eff2f5, #151b23); box-shadow: inset 0 0 0 1px rgb(128 128 128 / .12); }
+.calendar [data-shade="1"] { background: #ac835a; background: light-dark(#efe7a0, #ac835a); }
+.calendar [data-shade="2"] { background: #fac68f; background: light-dark(#f0db3d, #fac68f); }
+.calendar [data-shade="3"] { background: #e09458; background: light-dark(#f8d940, #e09458); }
+.calendar [data-shade="4"] { background: #c46212; background: light-dark(#ffd642, #c46212); }
+.calendar [data-shade="5"] { background: #ae5611; background: light-dark(#fcb242, #ae5611); }
+.calendar [data-shade="6"] { background: #984b10; background: light-dark(#f68c41, #984b10); }
+.calendar [data-shade="7"] { background: #bf8d2f; background: light-dark(#84563b, #bf8d2f); }
+.calendar [data-shade="8"] { background: #e3d04f; background: light-dark(#1f2328, #e3d04f); }
 .footer { justify-content: space-between; margin-top: 4px; font-size: .65rem; line-height: 1.35; }
-.legend { align-items: center; gap: 3px; }
-.legend i { width: 7px; height: 7px; }
+.legend { align-items: center; gap: 2px; }
+.legend i { width: 6px; height: 6px; }
+.legend i:first-of-type { margin-inline-start: 1px; }
+.legend i:last-of-type { margin-inline-end: 1px; }
 /* Keep the summary and legend on one row in the narrowest cards. */
 @container (max-width: 290px) {
   .period { display: none; }

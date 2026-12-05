@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect } from "react";
+import { useKeepSiteHeader } from "@/components/SiteHeader";
 
 /**
  * A page that failed to render, usually because the CMS was unreachable or slow.
@@ -14,6 +15,8 @@ export default function RouteError({
   error: Error & { digest?: string };
   retry: () => void;
 }) {
+  // A failed home page keeps the header the home layout otherwise hides.
+  useKeepSiteHeader();
   useEffect(() => {
     console.error(error);
   }, [error]);

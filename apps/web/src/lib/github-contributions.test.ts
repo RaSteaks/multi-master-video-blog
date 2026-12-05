@@ -1,4 +1,8 @@
+import { DomUtils, parseDocument } from "htmlparser2";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import { GitHubContributions } from "../components/GitHubContributions";
 import { getGitHubContributions, initialContributions, parsePublicCalendar, type ContributionCalendar } from "./github-contributions";
 
 const cachedRead = vi.hoisted(() => vi.fn<() => Promise<ContributionCalendar>>());
@@ -14,6 +18,16 @@ const tips = dates.map((_, i) =>
 const calendarHtml = `<table><tr>${cells.join("")}</tr></table>${tips.toReversed().join("")}`;
 
 describe("public GitHub calendar", () => {
+  it("renders both halves of each level, including the midpoint in the lower shade", () => {
+    const calendar = { login: "fixture", through: "2024-01-10",
+      counts: [0, 1, 3, 5, 6, 8, 9, 10, 11, 15],
+      levels: [0, 1, 1, 1, 2, 2, 3, 3, 4, 4] };
+    const html = renderToStaticMarkup(createElement(GitHubContributions, { calendar }));
+    const buttons = DomUtils.getElementsByTagName("button", parseDocument(html));
+    expect(buttons.map(button => button.attribs["data-shade"])).toEqual(
+      ["0", "1", "1", "2", "3", "4", "5", "6", "7", "8"]);
+  });
+
   it("selects 365 UTC dates, including leap day, and keeps GitHub's published levels", () => {
     const result = parsePublicCalendar(calendarHtml, new Date("2024-12-31T01:59:59+08:00"));
     expect(result.through).toBe("2024-12-30");

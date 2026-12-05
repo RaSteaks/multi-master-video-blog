@@ -9,6 +9,13 @@
     "lint": "eslint src --max-warnings 0",
     "test": "vitest run"
   },
+  "browserslist": [
+    "chrome 111",
+    "edge 111",
+    "firefox 111",
+    "safari 16.4",
+    "ios_saf 16.4"
+  ],
   "dependencies": {
     "@noble/hashes": "2.3.0",
     "@playcanvas/react": "^0.11.5",
