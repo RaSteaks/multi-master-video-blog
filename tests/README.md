@@ -66,9 +66,19 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 | Manager 登录、配置、仓库、任务与更新 | `manager-login-browser.cjs`、`manager-config-browser.cjs`、`manager-repo-browser.cjs`、`manager-tasks-browser.cjs`、`manager-update-browser.cjs` |
 | 本地 OSS 协议与内容存储 | `content-storage-integration.cjs`，也可用 `npm run test:content-storage` |
 
+`phase6-browser.cjs` 从 P8.4 样片生成真实 HLS，通过 `/media/` 解码完整播放清单和分片，并核对清单、初始化段和 Range 响应。
+浏览器的网络或清单错误会使测试失败。只有出现解码或格式支持错误，且浏览器未声明支持这份样片的 HEVC 基础层或 Dolby 编码时，报告才记录设备解码限制。
+同一测试目录内的 `report.json`、`p84-color-verification.json`、`p84-signal-check.json` 分别记录播放器、颜色和视频包/代表帧的哈希与时码。
+报告区分实际 CSS 计算结果和仅模拟控件可用性的播放连续性测试。测试截图只能说明界面状态。
+
+用 `HDR_P84_CAMERA_FILE` 指定一份本地 P8.4 原始 MOV，可将同一流程用于真实相机素材。一个可复核的例子是
+[Immich 公共领域 iPhone 12 Pro 测试片](https://github.com/immich-app/test-assets/blob/4eec414c98bb65781b63160dc11b56044b2c6c40/videos/train.mov)，
+SHA-256 为 `41cc5f00b7318627f83a67ef8be08aca65a26e6d39d265a6079717e520d6e096`。
+使用 `node tests/phase6-browser.cjs --hdr-preview` 可以在本机保留实际播放器和同源原片地址供屏前检查。Ctrl+C 关闭预览和临时服务。
+
 上述流程自行创建隔离 fixture。以下检查需要额外准备：
 
-- `article-editor-browser.cjs`：已有测试用 Web 服务时，可由 `ARTICLE_EDITOR_BASE_URL` 指定地址。加 `--fixture` 会构建生产版并启动隔离的 Web、API 和临时 CMS，验证文件夹配图、共享原图链接和代码示例的草稿回读，以及脚注定位和长文编辑的后台附件索引。
+- `article-editor-browser.cjs`：已有测试用 Web 服务时，可由 `ARTICLE_EDITOR_BASE_URL` 指定地址。加 `--fixture` 会构建生产版并启动隔离的 Web、API 和临时 CMS，验证文件夹配图、共享原图链接和代码示例的草稿回读，以及脚注定位和长文编辑的后台附件索引。图库用例覆盖游标翻页、改名原图跨页置顶、服务端撤销令牌时清除预览，以及只改文字后保留页码。
 - `motion-panels-browser.cjs`：使用测试用 Web 服务，地址可由 `MOTION_TEST_URL` 指定。
 - `npm run test:cms-security`：临时 SQLite 和真实 Directus；使用 `--no-node-snapshot`。
   如需接着运行 `security-browser.cjs`，先用 `HOLD_FIXTURE=1` 保留该隔离 fixture。

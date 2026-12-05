@@ -1,7 +1,13 @@
+const { waitForShared } = require("./task-limiter.cjs");
+
 function isArticleUpload(file) {
   // Directus returns SQLite boolean fields as 0/1 and PostgreSQL booleans as true/false.
   return file?.article_upload === true || file?.article_upload === 1 ||
     /^article-image:[0-9a-f-]{36}$/i.test(file?.description || "");
+}
+
+function articleAssetReference(idPattern, flags) {
+  return new RegExp(`/api/assets/${idPattern}(?=$|[\\s)\\]<>\"'?/#])`, flags);
 }
 
 // CMS credentials authorize the service, not the anonymous caller. Check the owning
@@ -42,7 +48,7 @@ async function canReadAsset(fileId, access, request, publicAssetIds = new Set(),
     })).length > 0,
     article: async () => {
   // Match a whole asset ID, not a prefix of another file's URL.
-  const reference = new RegExp(`/api/assets/${fileId}(?=$|[\\s)\\]<>\"'?/#])`);
+  const reference = articleAssetReference(fileId);
   const filePath = `/files/${encodeURIComponent(fileId)}?fields=description`;
   const file = (await read(filePath + ",article_upload", filePath)).data;
   // A writer can type any UUID into Markdown. Only service-tagged article uploads
@@ -85,6 +91,27 @@ async function canReadAsset(fileId, access, request, publicAssetIds = new Set(),
   return false;
 }
 
+// A page of thumbnails can share both an authorization check and an underlying CMS
+// read. Cancel each caller immediately, and cancel upstream only when nobody still needs it.
+function shareRead(pending, key, signal, load) {
+  signal?.throwIfAborted();
+  let entry = pending.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    entry = { controller, consumers: 0, promise: load(controller.signal).finally(() => {
+      if (pending.get(key) === entry) pending.delete(key);
+    }) };
+    pending.set(key, entry);
+  }
+  entry.consumers++;
+  return waitForShared(entry.promise, signal, () => {
+    if (--entry.consumers === 0 && pending.get(key) === entry) {
+      pending.delete(key);
+      entry.controller.abort();
+    }
+  });
+}
+
 /** Share simultaneous checks and bound misses; ownership hints preserve immediate revocation. */
 function createAssetAuthorizer({ request, publicAssetIds = new Set(), maxEntries = 2048, negativeTtlMs = 2000, now = Date.now }) {
   const hints = new Map(), pending = new Map(), misses = new Map(), reads = new Map();
@@ -93,28 +120,24 @@ function createAssetAuthorizer({ request, publicAssetIds = new Set(), maxEntries
     if (map.size >= maxEntries) map.delete(map.keys().next().value);
     map.set(key, value);
   };
-  const sharedRead = route => {
-    // Concurrent images from one post share its current snapshot, never a retained grant.
-    if (reads.has(route)) return reads.get(route);
-    const work = (async () => request(route))().finally(() => reads.delete(route));
-    reads.set(route, work); return work;
-  };
-  return async (id, access) => {
+  return async (id, access, { cacheMiss = true, signal } = {}) => {
+    signal?.throwIfAborted();
     const key = `${id}:${Boolean(access.media)}:${Boolean(access.article)}:${Boolean(access.preview)}`;
     if (publicAssetIds.has(id)) return true;
-    if ((misses.get(key) || 0) > now()) return false;
-    if (pending.has(key)) return pending.get(key);
-    if (pending.size >= maxEntries) throw Object.assign(new Error("Asset authorization is busy."), { statusCode: 503 });
-    const work = canReadAsset(id, access, sharedRead, publicAssetIds, {
-      preferred: hints.get(key)?.owner, postId: hints.get(key)?.postId,
-      onMatch: (owner, postId) => remember(hints, key, { owner, postId })
-    }).then(allowed => {
-      if (!allowed) remember(misses, key, now() + negativeTtlMs);
+    if (cacheMiss && (misses.get(key) || 0) > now()) return false;
+    if (!pending.has(key) && pending.size >= maxEntries) throw Object.assign(new Error("Asset authorization is busy."), { statusCode: 503 });
+    return shareRead(pending, key, signal, async checkSignal => {
+      const sharedRead = route => shareRead(reads, route, checkSignal, async readSignal => request(route, readSignal));
+      const allowed = await canReadAsset(id, access, sharedRead, publicAssetIds, {
+        preferred: hints.get(key)?.owner, postId: hints.get(key)?.postId,
+        onMatch: (owner, postId) => remember(hints, key, { owner, postId })
+      });
+      checkSignal.throwIfAborted();
+      if (allowed) misses.delete(key);
+      else if (cacheMiss) remember(misses, key, now() + negativeTtlMs);
       return allowed;
-    }).finally(() => pending.delete(key));
-    pending.set(key, work);
-    return work;
+    });
   };
 }
 
-module.exports = { canReadAsset, createAssetAuthorizer, isArticleUpload };
+module.exports = { canReadAsset, createAssetAuthorizer, isArticleUpload, articleAssetReference };

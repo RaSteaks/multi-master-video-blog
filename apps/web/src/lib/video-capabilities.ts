@@ -1,5 +1,5 @@
 import type { VideoMaster } from "./directus";
-import { getDefaultMaster, isPlayableMaster, isSdrMaster } from "./video-playback";
+import { getDefaultMaster, hasDolbySignal, isPlayableMaster, isSdrMaster } from "./video-playback";
 
 export type PlaybackEnvironment = {
   hdrDisplay: boolean;
@@ -11,7 +11,7 @@ export type PlaybackEnvironment = {
 };
 
 export function isHdrVideo(master: VideoMaster) {
-  return ["hdr10", "hlg", "dolby_vision"].includes(master.type) ||
+  return hasDolbySignal(master) || master.type === "hdr10" || master.type === "hlg" ||
     ["PQ", "HLG"].includes(master.hls_video_range || "");
 }
 
@@ -20,7 +20,7 @@ export function hdrConfiguration(master: VideoMaster, manifest: string, env: Pla
   if (!line) return null;
   const attributes = Object.fromEntries([...line.matchAll(/([A-Z0-9-]+)=("[^"]*"|[^,\s]+)/g)]
     .map(match => [match[1], match[2].replace(/^"|"$/g, "")]));
-  const dolby = master.type === "dolby_vision";
+  const dolby = hasDolbySignal(master);
   const codec = (dolby ? attributes["SUPPLEMENTAL-CODECS"] || attributes.CODECS : attributes.CODECS)
     ?.split(",").find(value => /^(?:avc[13]|hvc1|hev1|dvh1|dvhe|av01)\./.test(value))?.split("/")[0];
   // A generic HEVC result cannot establish Dolby Vision decoding support.
@@ -45,11 +45,14 @@ export function hdrConfiguration(master: VideoMaster, manifest: string, env: Pla
 
 export async function selectAutomaticMaster(masters: VideoMaster[], env: PlaybackEnvironment, signal: AbortSignal) {
   const playable = masters.filter(isPlayableMaster);
+  // A capability estimate ranks alternatives. With only one published stream,
+  // let the media pipeline try it and report the actual load or decode error.
+  if (playable.length <= 1) return playable[0];
   // Share SDR eligibility with playback recovery and the player's detection deadline.
   const sdr = getDefaultMaster(playable.filter(isSdrMaster));
   if (!env.hdrDisplay || !env.decodingInfo || signal.aborted) return sdr;
   const ranks: Partial<Record<VideoMaster["type"], number>> = { dolby_vision: 3, hdr10: 2, hlg: 1 };
-  const priority = (master: VideoMaster) => (master.is_default ? 10 : 0) + (ranks[master.type] || 0);
+  const priority = (master: VideoMaster) => (master.is_default ? 10 : 0) + (ranks[hasDolbySignal(master) ? "dolby_vision" : master.type] || 0);
   const candidates = playable.filter(isHdrVideo).sort((a, b) => priority(b) - priority(a));
   for (const master of candidates) {
     try {

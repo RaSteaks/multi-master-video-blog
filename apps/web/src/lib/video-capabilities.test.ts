@@ -38,6 +38,9 @@ describe("capability-based initial master selection", () => {
     expect(hdrConfiguration(hdr, manifest, environment({ nativeHls: false }))?.type).toBe("media-source");
     expect(hdrConfiguration(hdr, manifest, environment({ nativeHls: false, mseSupports: () => false }))).toBeNull();
     expect(hdrConfiguration(hdr, manifest.replace("FRAME-RATE=24.000,", ""), environment())).toBeNull();
+    const customDolby = { ...dv, type: "custom" as const, dolby_profile: "8.1", dolby_rpu_present: true };
+    expect(hdrConfiguration(customDolby, manifest, environment())?.video?.contentType).toContain("dvh1.08.06");
+    expect(hdrConfiguration(customDolby, manifest.replace(/,SUPPLEMENTAL-CODECS="[^"]*"/, ""), environment())).toBeNull();
   });
   it("automatically loads a verified custom SDR default when HDR support is unavailable", async () => {
     const custom = { ...master(4, "custom"), is_default: true, hls_video_range: "SDR" };
@@ -51,12 +54,19 @@ describe("capability-based initial master selection", () => {
   it("does not treat unknown, HDR, or unverified custom masters as SDR fallback", async () => {
     for (const custom of [master(4, "custom"), { ...master(4, "custom"), hls_video_range: null },
       { ...master(4, "custom"), hls_video_range: "SDR", verification_status: "quarantine" }]) {
-      expect(await selectAutomaticMaster([custom], environment({ hdrDisplay: false }), new AbortController().signal)).toBeUndefined();
+      expect(await selectAutomaticMaster([hdr, dv, custom], environment({ hdrDisplay: false }), new AbortController().signal)).toBeUndefined();
     }
   });
-  it("rejects unverified masters and does not select unknown HDR when no SDR exists", async () => {
-    expect(await selectAutomaticMaster([{ ...hdr, verification_status: "quarantine" }, sdr], environment(), new AbortController().signal)).toBe(sdr);
-    expect(await selectAutomaticMaster([hdr], environment({ hdrDisplay: false }), new AbortController().signal)).toBeUndefined();
+  it("loads the only ready master without probing, while excluding unpublished playback versions", async () => {
+    const manifest = vi.fn(async () => { throw new Error("unexpected probe"); });
+    const env = environment({ hdrDisplay: false, decodingInfo: undefined, manifest });
+    const quarantined = { ...sdr, verification_status: "quarantine" };
+    expect(await selectAutomaticMaster([quarantined, hdr], env, new AbortController().signal)).toBe(hdr);
+    expect(await selectAutomaticMaster([dv], environment({ manifest }), new AbortController().signal)).toBe(dv);
+    expect(await selectAutomaticMaster([quarantined], env, new AbortController().signal)).toBeUndefined();
+    expect(manifest).not.toHaveBeenCalled();
+  });
+  it("still falls back to SDR on cancellation when several masters exist", async () => {
     const controller = new AbortController(); controller.abort();
     expect(await selectAutomaticMaster([hdr, sdr], environment(), controller.signal)).toBe(sdr);
   });

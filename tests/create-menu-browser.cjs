@@ -329,6 +329,8 @@ async function main() {
 
     await page.goto(`${fixture.url}/albums?dialog=upload`, { waitUntil: "networkidle" });
     const photoDialog = page.getByRole("dialog", { name: "上传照片", exact: true });
+    const bulkGallery = photoDialog.getByRole("region", { name: "远程图库" });
+    await bulkGallery.waitFor();
     await checkAlbumFileLimits(photoDialog, limitFiles);
     await page.setViewportSize({ width: 390, height: 844 });
     await photoDialog.locator('.album-drop-zone input[type="file"]').first().setInputFiles(limitFiles.oversized);
@@ -344,6 +346,10 @@ async function main() {
     ]);
     assert.equal(photoResponse.status(), 201, await photoResponse.text());
     assert.deepEqual((await photoResponse.json()).imageUsage, { created: 1, reused: 0 });
+    await bulkGallery.scrollIntoViewIfNeeded();
+    await bulkGallery.locator('img[src^="blob:"]').first().waitFor();
+    await photoDialog.locator('.album-drop-zone input[type="file"]').first().setInputFiles({ name: "same-bytes.png", mimeType: "image/png", buffer: png });
+    await bulkGallery.getByRole("img", { name: "相同原图 1" }).waitFor();
     await photoDialog.getByRole("button", { name: "关闭", exact: true }).click();
     await page.waitForURL(`${fixture.url}/albums`); await page.waitForLoadState("networkidle");
     pass("session creates albums/uploads real PNGs; Bearer remains valid, manual errors do not fall back, maintenance stays token-only");
@@ -356,9 +362,21 @@ async function main() {
     assert.equal(fixture.collections.album_photos.length, 1);
     await uploader.locator(".album-pair-list").screenshot({ path: path.join(fixture.output, "album-existing-original.png") });
     pass("both album upload forms show the CMS match before submission, including a renamed original with session credentials");
+    const hdrPath = path.join(fixture.temp, "portrait-pq.avif");
+    execFileSync(process.env.FFMPEG_PATH || "/opt/homebrew/bin/ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
+      "color=c=steelblue:size=32x24,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
+      "-frames:v", "1", "-c:v", "libaom-av1", "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", hdrPath]);
+    const hdrBytes = await fs.readFile(hdrPath);
+    const pendingHdr = uploader.getByRole("status", { name: "renamed-photo.avif 的图库核对结果" });
+    await uploader.locator('.album-drop-zone input[type="file"]').nth(1).setInputFiles({
+      name: "renamed-photo.avif", mimeType: "image/avif", buffer: hdrBytes,
+    });
+    await pendingHdr.filter({ hasText: "图库暂无相同原图" }).waitFor();
     await page.getByRole("button", { name: "第 1 张照片的操作", exact: true }).click();
     await page.getByRole("group", { name: "第 1 张照片的操作" }).getByRole("button", { name: "编辑", exact: true }).click();
     const editPhoto = page.getByRole("dialog", { name: "编辑照片信息", exact: true });
+    const hdrGallery = editPhoto.getByRole("region", { name: "远程图库" });
+    await hdrGallery.getByRole("img").first().waitFor();
     const hdrInput = editPhoto.locator('input[type="file"]');
     await hdrInput.setInputFiles(limitFiles.oversized);
     await editPhoto.getByRole("button", { name: "上传并配对", exact: true }).click();
@@ -377,15 +395,12 @@ async function main() {
     assert.equal(hdrRequests, 1);
     await page.screenshot({ path: path.join(fixture.output, "album-limits-hdr.png") });
     await page.unroute(hdrRoute);
-    const hdrPath = path.join(fixture.temp, "portrait-pq.avif");
-    execFileSync(process.env.FFMPEG_PATH || "/opt/homebrew/bin/ffmpeg", ["-v", "error", "-f", "lavfi", "-i",
-      "color=size=32x24,format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc",
-      "-frames:v", "1", "-c:v", "libaom-av1", "-color_primaries", "bt2020", "-color_trc", "smpte2084", "-colorspace", "bt2020nc", hdrPath]);
     for (const [expectedMatch, button, created, reused] of [
       ["图库暂无相同原图", "上传并配对", 1, 0], ["图库已有相同原图", "替换 HDR", 0, 1]
     ]) {
       await hdrInput.setInputFiles(hdrPath);
       await editPhoto.getByText(expectedMatch, { exact: true }).waitFor();
+      if (reused) await hdrGallery.getByRole("img", { name: "相同原图 1" }).waitFor();
       const [saved] = await Promise.all([page.waitForResponse(response => hdrRoute.test(response.url()) && response.request().method() === "POST"),
         editPhoto.getByRole("button", { name: button, exact: true }).click()]);
       assert.equal(saved.status(), 200, await saved.text());
@@ -393,6 +408,25 @@ async function main() {
       await editPhoto.getByText(new RegExp(`新增 ${created} 份原图，复用 ${reused} 次`)).waitFor();
     }
     await editPhoto.getByRole("button", { name: "关闭", exact: true }).click();
+    await pendingHdr.filter({ hasText: "图库已有相同原图" }).waitFor();
+    const inlineGallery = uploader.getByRole("region", { name: "远程图库" });
+    assert.equal(await inlineGallery.locator("li[data-matched]").count(), 2);
+    await uploader.locator('.album-drop-zone input[type="file"]').first().setInputFiles([]);
+    await uploader.locator('.album-drop-zone input[type="file"]').nth(1).setInputFiles({
+      name: "hdr-only.avif", mimeType: "image/avif", buffer: hdrBytes,
+    });
+    await uploader.getByRole("status", { name: "hdr-only.avif 的图库核对结果" }).filter({ hasText: "图库已有相同原图" }).waitFor();
+    await inlineGallery.getByRole("img", { name: "相同原图 1" }).waitFor();
+    await uploader.getByText(/hdr-only.*没有同名 SDR/).waitFor();
+    await inlineGallery.scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => {
+      const gallery = document.querySelector('.album-photo-uploader [aria-label="远程图库"]');
+      const images = Array.from(gallery?.querySelectorAll("img") || []);
+      return gallery?.querySelector("li[data-matched] img") && images.every(image =>
+        image.complete && image.naturalWidth > 0 && image.currentSrc.startsWith("blob:"));
+    });
+    await inlineGallery.screenshot({ path: path.join(fixture.output, "hdr-only-remote-match.png") });
+    pass("open batch selection rechecks after a manual HDR save, and an unpaired HDR pins independently of upload validation");
     pass("manual HDR upload reports the size limit and server errors, then distinguishes a new PQ original from verified reuse");
 
     await page.goto(`${fixture.url}/upload`, { waitUntil: "networkidle" });

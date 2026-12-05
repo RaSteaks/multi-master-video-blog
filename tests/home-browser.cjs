@@ -5,6 +5,105 @@ const sharp = require("sharp");
 const { webkit } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 const { startFixture } = require("./helpers/create-menu-fixture.cjs");
 
+async function checkGitHubContributions(page, browser, fixture) {
+  // Short landscape windows put the dock beside the calendar, on the first screen.
+  async function checkPlacement(view, { dockBeside = false } = {}) {
+    const layout = await view.getByRole("region", { name: "GitHub 贡献" }).evaluate(panel => {
+      const profile = document.querySelector(".profile-hub").getBoundingClientRect();
+      const box = panel.getBoundingClientRect();
+      const actions = [...document.querySelectorAll(".home-action-row a")].map(a => a.getBoundingClientRect());
+      const film = document.querySelector(".home-contact-slot").getBoundingClientRect();
+      return {
+        edges: Math.max(Math.abs(box.left - profile.left), Math.abs(box.right - profile.right)),
+        profileGap: box.top - profile.bottom, dockGap: Math.min(...actions.map(a => a.top)) - box.bottom,
+        dockTop: Math.min(...actions.map(a => a.top)), dockLeft: Math.min(...actions.map(a => a.left)),
+        dockBottom: Math.max(...actions.map(a => a.bottom)) + scrollY, viewport: innerHeight, right: box.right, bottom: box.bottom,
+        filmGap: film.top - Math.max(...actions.map(a => a.bottom), box.bottom), height: box.height,
+      };
+    });
+    const dockPlaced = dockBeside
+      ? layout.dockLeft >= layout.right && layout.dockTop >= layout.bottom - layout.height && layout.dockBottom <= layout.viewport
+      : layout.dockGap >= 0 && layout.dockGap <= 32;
+    assert.ok(layout.edges < 1 && layout.profileGap >= 0 && dockPlaced && layout.filmGap >= 0,
+      `The calendar shares the profile width and clears the profile, all three actions and the film: ${JSON.stringify(layout)}`);
+    return layout;
+  }
+
+  await page.goto(fixture.url, { waitUntil: "networkidle" });
+  const calendar = page.getByRole("region", { name: "GitHub 贡献" });
+  const days = calendar.getByRole("group", { name: "每日 GitHub 贡献" }).getByRole("button");
+  assert.equal(await days.count(), 365);
+  assert.equal(await calendar.getByRole("link", { name: /RaSteaks/ }).getAttribute("href"), "https://github.com/RaSteaks");
+  const desktop = await checkPlacement(page);
+  assert.ok(desktop.height <= 135 && desktop.profileGap <= 45 && desktop.dockGap <= 24,
+    `The full year fits the compact space immediately above the desktop dock: ${JSON.stringify(desktop)}`);
+  const box = await calendar.boundingBox(), firstDay = await days.first().boundingBox(), lastDay = await days.last().boundingBox();
+  assert.ok(firstDay.x >= box.x && lastDay.x + lastDay.width <= box.x + box.width);
+  assert.ok(await calendar.locator('[aria-hidden="true"] span[style*="grid-column"]').evaluateAll(labels =>
+    labels.every((label, index) => !index || label.getBoundingClientRect().left >= labels[index - 1].getBoundingClientRect().right)),
+    "Month labels have distinct reading space in the compact grid.");
+  const legend = await calendar.locator("footer [data-shade]").evaluateAll(cells => cells.map(cell => getComputedStyle(cell).backgroundColor));
+  assert.deepEqual(legend, ["rgb(21, 27, 35)", "rgb(172, 131, 90)", "rgb(250, 198, 143)", "rgb(224, 148, 88)", "rgb(196, 98, 18)",
+    "rgb(174, 86, 17)", "rgb(152, 75, 16)", "rgb(191, 141, 47)", "rgb(227, 208, 79)"], "Primer's Halloween colours keep the even steps.");
+  // Each shade covers a higher count range than the one before it.
+  const shades = await days.evaluateAll(buttons => buttons.map(b => [Number(b.dataset.shade), Number(b.title.match(/· (\d+) 次贡献$/)[1])]));
+  for (let shade = 1; shade < 8; shade++) {
+    const below = shades.filter(([s]) => s === shade).map(([, n]) => n), above = shades.filter(([s]) => s > shade).map(([, n]) => n);
+    if (below.length && above.length) assert.ok(Math.max(...below) <= Math.min(...above), `Shade ${shade} counts stay below every higher shade.`);
+  }
+  assert.ok(shades.every(([s, n]) => (s === 0) === (n === 0)), "Only days without contributions use the empty shade.");
+  const counts = await days.evaluateAll(buttons => buttons.map(b => Number(b.title.match(/· (\d+) 次贡献$/)[1])));
+  assert.equal(await calendar.locator("strong").innerText(), counts.reduce((a, b) => a + b, 0).toLocaleString("zh-CN"));
+  assert.ok((await calendar.innerText()).includes(`${counts.filter(n => n > 0).length} 个活跃日`));
+  await days.first().focus();
+  await page.keyboard.press("ArrowRight");
+  assert.equal(await days.nth(7).evaluate(b => b === document.activeElement), true);
+  assert.ok((await calendar.locator("footer").innerText()).includes(await days.nth(7).getAttribute("title")));
+  await page.keyboard.press("End");
+  assert.equal(await days.last().evaluate(b => b === document.activeElement), true);
+  await page.evaluate(() => document.activeElement.blur());
+  await calendar.screenshot({ path: path.join(fixture.output, "github-contributions-desktop.png") });
+  await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+  await page.screenshot({ path: path.join(fixture.output, "home-with-contributions.png"), fullPage: true });
+
+  const bio = page.locator(".profile-hub .summary");
+  const originalBio = await bio.textContent();
+  try {
+    await bio.evaluate(node => { node.textContent = Array(17).fill("这是一段会换行的创作者简介。").join("\n"); });
+    await checkPlacement(page);
+    assert.ok((await page.locator(".profile-hub").boundingBox()).y >= 0, "A long biography stays visible from the top.");
+  } finally {
+    await bio.evaluate((node, text) => { node.textContent = text; }, originalBio);
+  }
+
+  const phone = await browser.newContext({ viewport: { width: 390, height: 844 }, javaScriptEnabled: false });
+  try {
+    const mobile = await phone.newPage();
+    await mobile.goto(fixture.url, { waitUntil: "networkidle" });
+    const header = mobile.locator(".site-header");
+    assert.equal(await header.evaluate(element => element.hidden), true, "The server marks the home header hidden before hydration.");
+    assert.equal(await header.isVisible(), false);
+    const panel = mobile.getByRole("region", { name: "GitHub 贡献" });
+    await panel.scrollIntoViewIfNeeded();
+    const cells = panel.getByRole("button");
+    assert.equal(await cells.count(), 365, "Offline snapshot or fresh data also renders without client JavaScript.");
+    await checkPlacement(mobile);
+    const newest = await cells.last().boundingBox(), oldest = await cells.first().boundingBox();
+    assert.ok(newest.x >= 0 && newest.x + newest.width <= 390 && oldest.x < 0, "The phone opens at the newest week.");
+    assert.ok(await mobile.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await panel.screenshot({ path: path.join(fixture.output, "github-contributions-mobile.png") });
+    for (const viewport of [{ width: 320, height: 760 }, { width: 844, height: 390 },
+      { width: 768, height: 1024 }, { width: 1024, height: 768 }]) {
+      await mobile.setViewportSize(viewport);
+      await checkPlacement(mobile, { dockBeside: viewport.height < 500 });
+    }
+    for (const viewport of [{ width: 320, height: 650 }, { width: 375, height: 667 }]) {
+      await mobile.setViewportSize(viewport);
+      assert.equal(await panel.isVisible(), false, `Short phones give the calendar's space to the film strip: ${JSON.stringify(viewport)}`);
+    }
+  } finally { await phone.close(); }
+}
+
 async function main() {
   process.env.SITE_HOME_PROFILE_BIO = "第一行说明\\n第二行说明";
   const fixture = await startFixture({ name: "home", cmsPort: 18101, apiPort: 18106, webPort: 13021 });
@@ -122,6 +221,7 @@ async function main() {
     await caption("最新的文章");
     await mobile.locator('.contact-frame[href="/posts/fixture-post"]').tap();
     await mobile.waitForURL("**/posts/fixture-post");
+    await mobile.getByRole("banner").waitFor({ state: "visible" });
     const toggle = mobile.getByRole("button", { name: "目录 · 2 节" });
     const thumb = await mobile.locator(".article-toc-cover").boundingBox();
     const disclosure = await toggle.boundingBox();
@@ -670,6 +770,13 @@ async function main() {
     await page.goto(fixture.url, { waitUntil: "networkidle" });
     const phoneFilm = await page.locator(".contact-strip-track").boundingBox();
     assert.ok(phoneFilm.y < 844 - 60, `A phone shows the film on its first screen, got y=${phoneFilm.y}.`);
+    // 375x812 keeps the compact calendar; 375x667 hides it so the film still fits.
+    for (const viewport of [{ width: 375, height: 812 }, { width: 375, height: 667 }]) {
+      await page.setViewportSize(viewport);
+      await page.evaluate(() => window.scrollTo({ top: 0, behavior: "instant" }));
+      const film = await page.locator(".contact-strip-track").boundingBox();
+      assert.ok(film.y < viewport.height - 60, `A ${viewport.width}x${viewport.height} phone shows the film on its first screen, got y=${film.y}.`);
+    }
     await page.setViewportSize({ width: 390, height: 1200 });
     const tallFilm = await page.locator(".contact-strip").boundingBox();
     assert.ok(tallFilm.y + tallFilm.height >= 1190, `A short page keeps the strip at the bottom, ended at ${tallFilm.y + tallFilm.height}.`);
@@ -678,6 +785,26 @@ async function main() {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
     await page.setViewportSize({ width: 1280, height: 900 });
     pass("a phone shows the strip on its first screen and keeps normal scrolling");
+    await checkGitHubContributions(page, browser, fixture);
+    pass("the compact Halloween calendar aligns beneath the profile and above the dock, fitting the desktop year and scrolling to recent weeks on phones without JavaScript");
+
+    // The home layout hides the header; a home page that failed to load keeps it.
+    const failed = await context.newPage();
+    fixture.unavailableCollections.add("posts");
+    try {
+      await failed.goto(`${fixture.url}/`, { waitUntil: "networkidle" });
+      await failed.getByRole("heading", { name: "这一页暂时没能打开" }).waitFor();
+      await failed.getByRole("banner").waitFor({ state: "visible" });
+      assert.equal(await failed.getByRole("navigation", { name: "主要导航" }).isVisible(), true);
+      fixture.unavailableCollections.delete("posts");
+      await failed.getByRole("button", { name: "重试", exact: true }).click();
+      await failed.locator(".profile-hub").waitFor();
+      await failed.waitForFunction(() => document.querySelector(".site-header").hidden);
+    } finally {
+      fixture.unavailableCollections.delete("posts");
+      await failed.close();
+    }
+    pass("a failed home page keeps the site header and the recovered home hides it again");
 
     // Put a scrollport inside the viewport: the fourth card is partially visible,
     // while the fifth sits inside the window but outside the scrollport.

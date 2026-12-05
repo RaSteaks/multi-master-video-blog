@@ -40,6 +40,7 @@ test("embedded P8.4 advertises its HLG base and Dolby supplemental codec; SDR ne
   const attributes = hlsAttributesFromProbe(video);
   assert.equal(attributes.CODECS, "hvc1.2.4.L120.B0");
   assert.equal(attributes["SUPPLEMENTAL-CODECS"], "dvh1.08.03/db4h");
+  assert.throws(() => hlsAttributesFromProbe({ ...video, codec_tag_string: "dvh1" }), /HEVC base-layer sample entry/);
   assert.equal(attributes["VIDEO-RANGE"], "HLG");
   assert.equal(attributes["FRAME-RATE"], "23.976");
   const p5 = { ...video, side_data_list: [{ ...video.side_data_list[0], dv_profile: 5 }] };

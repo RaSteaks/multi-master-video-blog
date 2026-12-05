@@ -359,13 +359,9 @@ a {
    Layout
    ========================================================================== */
 
-/* ---- Home page: hide header, let orbital layout fill full viewport ---- */
-body:has(.orbital-home) .site-header {
+/* The header's flex layout would otherwise override the native hidden style. */
+.site-header[hidden] {
   display: none;
-}
-
-body:has(.orbital-home) .orbital-home {
-  min-height: 100dvh;
 }
 
 /* ---- Site Header ---- */
@@ -4540,10 +4536,15 @@ body:has(main[data-route-status]) .create-menu {
    Keep the loading state quiet instead of flashing a second, global indicator. */
 
 .video-player {
+  dynamic-range-limit: no-limit;
   width: 100%;
   aspect-ratio: 16 / 9;
   display: block;
   background: #000;
+}
+
+.video-player[data-range-limit="standard"] {
+  dynamic-range-limit: standard;
 }
 
 /* Paired and follow-up uploads reuse the existing form rhythm and native controls. */
@@ -6413,10 +6414,15 @@ body:has(main[data-route-status]) .create-menu {
 }
 
 
-/* Transparent wrapper: the tablet/mobile grid and flex layouts treat the hub
-   and collection card as direct children of .orbital-stage. */
+/* Tablet and phone layouts place the canvas children directly in the stage. */
 .orbital-canvas {
   display: contents;
+}
+
+.home-contributions-slot {
+  grid-column: 1 / -1;
+  width: 100%;
+  min-width: 0;
 }
 
 .profile-hub {
@@ -6799,10 +6805,8 @@ body:has(main[data-route-status]) .create-menu {
   }
 }
 
-/* Desktop: the stage stacks a positioning canvas (profile card + collection
-   card) above the action dock in normal flow. The canvas has a minimum height
-   but grows with the profile card, so a wrapped name or longer bio pushes the
-   dock down instead of sliding underneath it. */
+/* Desktop: use the space around the centered profile for the calendar.
+   A taller profile can grow the canvas and push the action dock down. */
 @media (min-width: 1201px) {
   .orbital-stage {
     display: flex;
@@ -6812,10 +6816,14 @@ body:has(main[data-route-status]) .create-menu {
   }
 
   .orbital-canvas {
+    --dock-gap: clamp(12px, 1.8dvh, 18px);
     position: relative;
     display: grid;
     width: 100%;
-    min-height: var(--home-stage-height, clamp(520px, 66dvh, 640px));
+    min-height: calc(var(--home-stage-height, clamp(520px, 66dvh, 640px)) + var(--dock-gap) + 44px);
+    grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+    /* Spare height goes above the stack so the calendar always stays next to the profile. */
+    grid-template-rows: minmax(0, 1fr) auto auto auto;
     place-items: center;
   }
 
@@ -6825,8 +6833,8 @@ body:has(main[data-route-status]) .create-menu {
   .orbital-canvas > .profile-hub.home-free-widget {
     --motion-x: 0px;
     --motion-y: 0px;
-    grid-column: 1;
-    grid-row: 1;
+    grid-column: 2;
+    grid-row: 2;
     position: relative;
     left: auto;
     top: auto;
@@ -6835,20 +6843,28 @@ body:has(main[data-route-status]) .create-menu {
     margin: 0;
   }
 
-  /* Absolutely positioned: clear the legacy grid lines so its containing block
-     is the canvas itself rather than a stray grid area. */
+  /* The profile sets the center track's width. Its lower free space holds the
+     calendar, and a taller biography can still push both the calendar and dock down. */
+  .home-contributions-slot {
+    grid-area: 3 / 2;
+    align-self: end;
+    contain: inline-size;
+    margin-top: 14px;
+  }
+
+  /* The collection's percentage coordinates refer to the canvas above the dock. */
   .orbital-canvas > .orbit-collection {
-    grid-column: auto;
-    grid-row: auto;
+    grid-area: 1 / 1 / 4 / -1;
   }
 
   .home-action-row {
     position: relative;
     z-index: 2;
     display: grid;
+    grid-area: 4 / 1 / 5 / -1;
     width: max-content;
     max-width: 100%;
-    margin-top: clamp(20px, 4dvh, 44px);
+    margin-top: var(--dock-gap);
     grid-template-columns: repeat(3, 140px);
     align-items: center;
     justify-content: center;
@@ -6951,7 +6967,7 @@ body:has(main[data-route-status]) .create-menu {
   .orbital-stage {
     display: grid;
     grid-template-columns: minmax(260px, 0.64fr) minmax(150px, 0.36fr);
-    grid-template-rows: auto auto auto auto;
+    grid-template-rows: repeat(5, auto);
     column-gap: clamp(14px, 2.4vw, 24px);
     row-gap: clamp(14px, 2.2vh, 22px);
     width: min(clamp(440px, calc(112vw - 275px), 760px), 100%);
@@ -6979,6 +6995,12 @@ body:has(main[data-route-status]) .create-menu {
     --motion-y: clamp(0px, calc(35.2px - 4vw), 12px);
   }
 
+  .home-contributions-slot {
+    grid-row: 2;
+    width: min(520px, 90%);
+    justify-self: center;
+  }
+
   .profile-avatar {
     width: clamp(96px, 13vw, 122px);
     height: clamp(96px, 13vw, 122px);
@@ -6997,7 +7019,7 @@ body:has(main[data-route-status]) .create-menu {
 
   .orbit-collection {
     grid-column: 1 / 2;
-    grid-row: 2 / 7;
+    grid-row: 3 / 8;
     width: 100%;
     min-width: 0;
     min-height: 0;
@@ -7024,19 +7046,19 @@ body:has(main[data-route-status]) .create-menu {
   }
 
   .orbit-lab-entry {
-    grid-row: 2;
+    grid-row: 3;
   }
 
 
 
   .github-widget {
-    grid-row: 3;
+    grid-row: 4;
     justify-content: center;
     --motion-y: clamp(15px, calc(153.5px - 15.4vw), 55px);
   }
 
   .bilibili-widget {
-    grid-row: 4;
+    grid-row: 5;
     justify-content: center;
     --motion-y: clamp(32px, calc(302px - 30vw), 110px);
   }
@@ -7075,8 +7097,8 @@ body:has(main[data-route-status]) .create-menu {
     justify-content: center;
     width: min(var(--home-column-width), 100%);
     margin: 0 auto;
-    padding: clamp(18px, 3.5svh, 32px) var(--home-column-gutter);
-    gap: clamp(12px, 2svh, 18px);
+    padding: clamp(10px, 1.8svh, 18px) var(--home-column-gutter);
+    gap: clamp(8px, 1.2svh, 12px);
   }
 
   .home-action-row {
@@ -8119,7 +8141,7 @@ body:has(main[data-route-status]) .create-menu {
 .album-field textarea:focus,
 .album-field select:focus {
   border-color: color-mix(in srgb, var(--album-amber) 70%, transparent);
-  background: rgba(7, 9, 11, 0.82);
+  background-color: rgba(7, 9, 11, 0.82);
   box-shadow: 0 0 0 3px rgb(var(--darkroom-amber-rgb) / 0.1);
   outline: none;
 }
@@ -10637,6 +10659,20 @@ object {
   }
 }
 
+/* Safari draws a default-appearance select as a native popup button that ignores
+   padding and min-height, leaving it 10–20px shorter than the fields beside it.
+   Every browser draws the closed box from the field styles instead; the option
+   list stays the system popup. Specificity (0,1,1) and source order keep the
+   chevron over component `background` shorthands. */
+select:not([multiple], [size]) {
+  appearance: none;
+  padding-inline-end: 34px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 8'%3E%3Cpath d='M1 1.5l5 5 5-5' fill='none' stroke='%237C8B9C' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  background-position: right 13px center;
+  background-repeat: no-repeat;
+  background-size: 11px 8px;
+}
+
 /* Phones: the header scrolls away with the page to leave room for reading. */
 @media (max-width: 640px) {
   .site-header {
@@ -10694,7 +10730,7 @@ object {
   }
 }
 
-/* ---- Home, 641-960px: one centered column (profile -> collection -> create actions -> social links).
+/* ---- Home, 641-960px: one centered column (profile, calendar, action dock, collection).
    Replaces the side-rail grid whose per-item vertical offsets looked unbalanced on tablets. ---- */
 @media (min-width: 641px) and (max-width: 960px) {
   .orbital-home {
@@ -10733,7 +10769,6 @@ object {
   }
 
   .profile-hub {
-    order: 1;
     grid-column: auto;
     grid-row: auto;
     justify-self: auto;
@@ -10741,8 +10776,11 @@ object {
     margin-left: 0;
   }
 
+  .home-contributions-slot {
+    width: 100%;
+  }
+
   .orbit-collection {
-    order: 2;
     grid-column: auto;
     grid-row: auto;
     width: 100%;
@@ -10750,7 +10788,6 @@ object {
 
   .home-action-row {
     display: flex;
-    order: 3;
     flex-wrap: wrap;
     justify-content: center;
     gap: 12px;
@@ -10821,6 +10858,13 @@ object {
   }
 }
 
+/* Short phones keep the film strip on the first screen instead of the calendar. */
+@media (max-width: 640px) and (max-height: 700px) {
+  .home-contributions-slot {
+    display: none;
+  }
+}
+
 @media (min-width: 641px) and (max-width: 960px) and (max-height: 500px) and (orientation: landscape) {
   .orbital-home {
     padding-top: 16px;
@@ -10836,6 +10880,13 @@ object {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
   }
+
+  /* The calendar sits under the profile and the dock beside it, so the dock keeps
+     its first-screen position and the collection keeps its own height. */
+  .orbital-canvas > .profile-hub { grid-area: 1 / 1; }
+  .orbital-canvas > .home-contributions-slot { grid-area: 2 / 1; }
+  .orbital-canvas > .orbit-collection { grid-area: 1 / 2; }
+  .orbital-canvas > .home-action-row { grid-area: 2 / 2; align-self: start; }
 }
 
 /* Reference signals in the empty side of the composition. On narrower screens,

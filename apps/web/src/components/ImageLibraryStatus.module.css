@@ -9,6 +9,8 @@
 
 .status[data-state="existing"] { color: var(--success); }
 
+.status a { color: inherit; text-decoration: underline; text-underline-offset: .18em; }
+
 .status button {
   margin-inline-start: .5em;
   border: 0;

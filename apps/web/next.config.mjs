@@ -40,6 +40,7 @@ const directusAdminRoutes = [
   "utils",
   "extensions",
   "settings",
+  "license",
   "flows",
   "notifications",
   "comments",

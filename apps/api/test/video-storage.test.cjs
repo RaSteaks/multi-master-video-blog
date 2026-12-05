@@ -214,7 +214,7 @@ class Reply extends Writable {
   bytes() { return Buffer.concat(this.chunks); }
 }
 
-function mediaHandler(f) {
+function mediaHandler(f, hlsUrl = "/media/film/sdr/v1/master.m3u8") {
   const source = fs.readFileSync(path.join(__dirname, "../src/server.cjs"), "utf8");
   let published = true;
   const context = vm.createContext({ fs, fsp, path, Buffer, AbortController, AbortSignal, pipeline,
@@ -223,7 +223,7 @@ function mediaHandler(f) {
     JSON_COMPRESSION_MIN_BYTES: Infinity, TRUST_PROXY: false, PUBLIC_MEDIA_FILES: new Set(),
     assetAccess: () => ({}), assetBudget: { consume() {} }, assetSlots: { acquire: async () => () => {} },
     requestAddress: () => "fixture", directusLogin: async () => "fixture",
-    directusRequest: async () => ({ data: published ? [{ hls_url: "/media/film/sdr/v1/master.m3u8", file_url: "/media/film/source/original.mp4" }] : [] }),
+    directusRequest: async () => ({ data: published ? [{ hls_url: hlsUrl, file_url: "/media/film/source/original.mp4" }] : [] }),
     canReadMedia
   });
   vm.runInContext(["handleMedia", "contentType", "cacheControl", "httpError", "sendJson"].map(name =>
@@ -269,6 +269,38 @@ test("evicted videos preserve /media playback, Range, HEAD and validators, with 
   assert.equal((await api.request("film-scans/1/private.jpg")).status, 404);
   assert.equal((await api.request("../private/secret.mp4")).status, 404);
   assert.equal(cloudReads, 0);
+});
+
+test("the same verified P8.4 playlists, init and fragment are served byte-for-byte locally and after OSS eviction", async t => {
+  const f = await fixture(t);
+  const api = loadServer(f.root, process.env.FFMPEG_PATH || require("ffmpeg-static"),
+    process.env.FFPROBE_PATH || require("ffprobe-static").path);
+  const sourcePath = await f.write("film/source/original.mp4", await fsp.readFile(path.join(__dirname, "fixtures/dolby-p84-amve.mp4")));
+  const folder = "film/dolby/v1";
+  const dir = path.join(f.root, folder);
+  await fsp.mkdir(dir, { recursive: true });
+  const metadata = { masterType: "dolby_vision", mode: "copy" };
+  const probe = await api.probeVideo(sourcePath, metadata.masterType);
+  const output = await api.generateHls(sourcePath, dir, metadata, probe);
+  const final = await api.finalizeHlsOutput(output, metadata, api.buildColorContract(probe, metadata), {}, probe);
+  const handler = mediaHandler(f, `/media/${folder}/master.m3u8`);
+  const files = ["master.m3u8", "media.m3u8", "init.mp4", "segment_000.m4s"];
+  const expected = await Promise.all(files.map(file => fsp.readFile(path.join(dir, file))));
+  async function checkReads() {
+    for (const [i, name] of files.entries()) {
+      const url = `${folder}/${name}`;
+      const response = await handler.request(url);
+      assert.equal(response.status, 200);
+      assert.deepEqual(response.bytes(), expected[i]);
+      const part = await handler.request(url, { range: "bytes=4-15" });
+      assert.equal(part.status, 206);
+      assert.deepEqual(part.bytes(), expected[i].subarray(4, 16));
+    }
+  }
+  await checkReads();
+  await f.storage.complete([await f.storage.publish({ sourcePath, playlistPath: final.playlistPath })]);
+  await assert.rejects(fsp.stat(path.join(dir, "init.mp4")), { code: "ENOENT" });
+  await checkReads();
 });
 
 test("real S3 SDK transfers multipart data with Content-MD5 and streams ranges without completed-object deletion", async t => {

@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useDroppedFiles } from "@/lib/dropped-files";
 import { canAuthorize, useAuthorSession } from "@/lib/author-session";
 import { AuthorCredential } from "@/components/AuthorCredential";
+import { ImageLibraryProvider, RemoteImageGallery } from "./RemoteImageGallery";
 import { imageUsageText, type ImageUsage } from "@/lib/image-library";
 import {
   useEffect,
@@ -30,6 +31,7 @@ import {
   FileDropZone,
   MAX_FILE_BYTES,
   MAX_PHOTOS,
+  UnpairedImageChecks,
   UploadPairEditor,
   type UploadMetadata,
 } from "@/components/AlbumPhotoUploader";
@@ -608,6 +610,7 @@ function UploadAlbumPhotosForm({
   }
 
   return (
+    <ImageLibraryProvider scope="album" token={token}>
     <form className="album-form album-upload-form" onSubmit={submit} noValidate>
       <section className="album-upload-context" aria-label="上传目标">
         <TokenField token={token} errorId={error === TOKEN_REQUIRED ? errorId : undefined} setToken={(value) => {
@@ -684,7 +687,9 @@ function UploadAlbumPhotosForm({
           files={hdrFiles}
           onFiles={setHdrFiles}
         />
+        <RemoteImageGallery />
       </div>
+      <UnpairedImageChecks files={pairing.unpairedFiles} />
 
       {(showValidation || sdrFiles.length > 0 || hdrFiles.length > 0) &&
       selectionErrors.length ? (
@@ -717,7 +722,6 @@ function UploadAlbumPhotosForm({
               <UploadPairEditor
                 key={pair.key}
                 pair={pair}
-                token={token}
                 value={
                   metadata[pair.key] ?? {
                     caption: "",
@@ -752,6 +756,7 @@ function UploadAlbumPhotosForm({
         {busy ? "正在上传…" : "验证并上传整批照片"}
       </button>
     </form>
+    </ImageLibraryProvider>
   );
 }
 

@@ -225,12 +225,34 @@ async function port() {
     });
     const articleHeaders = { "X-Article-Token": "fixture-article" };
     for (const [scope, auth, wrongAuth] of [["articles", articleHeaders, headers], ["albums", headers, articleHeaders]]) {
+      const libraryUrl = api + `/${scope}/image-library`;
+      assert.equal((await fetch(libraryUrl)).status, 401);
+      assert.equal((await fetch(libraryUrl, { headers: wrongAuth })).status, 401);
+      assert.equal((await fetch(libraryUrl + "?cursor=invalid", { headers: auth })).status, 400);
+      const page = await fetch(libraryUrl, { headers: auth });
+      const library = await page.json();
+      assert.equal(page.status, 200, JSON.stringify(library));
+      assert.match(page.headers.get("cache-control"), /private, no-store/);
+      assert.deepEqual({ ...library, ids: library.ids.slice().sort() },
+        { ids: scope === "albums" ? [scanFile.id, file.id].sort() : [], nextCursor: null });
       assert.equal((await checkImage(scope, descriptor)).status, 401);
       assert.equal((await checkImage(scope, descriptor, wrongAuth)).status, 401);
       const hit = await checkImage(scope, descriptor, auth);
       assert.equal(hit.status, 200);
       assert.match(hit.headers.get("cache-control"), /no-store/);
       assert.deepEqual(await hit.json(), { exists: true });
+      const preview = await checkImage(scope, { ...descriptor, preview: true }, auth);
+      assert.deepEqual(await preview.json(), scope === "albums" ? { exists: true, previewId: file.id } : { exists: true });
+      const thumbnail = await fetch(api + `/assets/${file.id}?key=album-thumb-sm`, { headers: auth });
+      assert.equal(thumbnail.status, scope === "albums" ? 200 : 404);
+      if (thumbnail.ok) {
+        assert.match(thumbnail.headers.get("cache-control"), /no-store/);
+        const rendered = await require("sharp")(Buffer.from(await thumbnail.arrayBuffer())).metadata();
+        assert.equal(rendered.format, "webp");
+        assert.equal(rendered.width, 48);
+      }
+      assert.deepEqual(await (await checkImage(scope, { size: image.length, mimeType: "image/png", preview: true }, auth)).json(), { needsHash: true });
+      assert.deepEqual(await (await checkImage(scope, { ...descriptor, preview: true, sha256: "0".repeat(64) }, auth)).json(), { exists: false });
       assert.deepEqual(await (await checkImage(scope, { size: image.length, mimeType: "image/png" }, auth)).json(), { needsHash: true });
       assert.deepEqual(await (await checkImage(scope, { size: 1234567, mimeType: "image/png" }, auth)).json(), { exists: false });
       assert.deepEqual(await (await checkImage(scope, { ...descriptor, sha256: "0".repeat(64) }, auth)).json(), { exists: false });
@@ -243,6 +265,7 @@ async function port() {
     assert.equal(checkedFile.image_fingerprint, beforeLibraryCheck.image_fingerprint);
     assert.equal(checkedFile.article_upload, beforeLibraryCheck.article_upload);
     checks.push("Authenticated preflight identifies legacy originals before any multipart upload and returns only existence without changing file ownership or metadata");
+    checks.push("Image browsing and exact-match previews respect separate article and album grants and omit unrelated CMS files");
     const story = new FormData();
     story.set("slug", "shared-image"); story.set("title", "Shared image");
     story.set("content", "![Story caption](article-image://detail)");
@@ -266,6 +289,8 @@ async function port() {
     assert.equal(article.uploadedImages[0].id, file.id);
     const storedStory = await request(`/items/posts/${article.article.id}`);
     assert.equal(storedStory.content, `![Story caption](/api/assets/${file.id})`);
+    assert.deepEqual(await (await fetch(api + "/articles/image-library", { headers: articleHeaders })).json(),
+      { ids: [file.id], nextCursor: null });
     const adopted = await request(`/files/${file.id}`);
     assert.equal(Number(adopted.article_upload), 1);
     assert.equal(adopted.article_origin, article.article.id);
@@ -436,6 +461,8 @@ async function port() {
     assert.equal((await request(`/items/albums/${scanAlbum.id}?fields=cover_image`)).cover_image, null);
     assert.deepEqual(await request("/files?fields=id&sort=id&limit=-1"), filesBeforeScan);
     checks.push("Rejecting the final film commit restores the prior cover and removes the rendered photos and files");
+    const reads = await verifyGalleryPaging(cms, token, request);
+    checks.push(`Restricted CMS gallery fills its first page in ${reads} reads across 40 private images, and continues through insertions, deletions and legacy files`);
     if (process.env.HOLD_FIXTURE === "1") {
       const web = `http://127.0.0.1:${webPort}`;
       const child = start("web", [path.join(root, "node_modules/next/dist/bin/next"), "dev", "-H", "127.0.0.1", "-p", String(webPort)], {
@@ -452,3 +479,98 @@ async function port() {
     await close();
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+async function verifyGalleryPaging(cms, admin, request) {
+  const { createDirectusClient } = require("../apps/api/src/directus-client.cjs");
+  const { createImageLibrary } = require("../apps/api/src/image-library.cjs");
+  const { parseGalleryCursor } = require("../apps/api/src/image-gallery.cjs");
+  const role = await request("/roles", "POST", { name: "Gallery fixture reader" });
+  const policy = await request("/policies", "POST", { name: "Gallery fixture policy" });
+  await request("/access", "POST", { role: role.id, policy: policy.id });
+  const album = await request("/items/albums", "POST", { title: "Gallery", slug: "gallery-scope", published: false });
+  for (const collection of ["directus_files", "album_photos", "posts"]) {
+    await request("/permissions", "POST", { policy: policy.id, collection, action: "read", fields: ["*"] });
+  }
+  const reader = require("node:crypto").randomUUID();
+  await request("/users", "POST", { email: "gallery-reader@example.com", role: role.id, token: reader });
+  const transport = createDirectusClient({ url: cms });
+  const calls = [];
+  const library = createImageLibrary({ publicAssetIds: new Set(), request: (route, token, options) => {
+    calls.push(route);
+    return transport.directusRequest(route, token, options);
+  } });
+  // This fixture alone uses GIF, so earlier assets do not affect the expected page boundaries.
+  const image = await require("sharp")({ create: { width: 12, height: 9, channels: 3, background: "#587480" } }).gif().toBuffer();
+  const browse = (cursor = null) => library.browse(reader, parseGalleryCursor(cursor), ["image/gif"],
+    { media: true, article: false }, AbortSignal.timeout(20_000));
+  const denied = await fetch(cms + "/items/album_photo_renditions?fields=id", { headers: { Authorization: "Bearer " + reader } });
+  assert.equal(denied.status, 403);
+  async function upload(name) {
+    const form = new FormData();
+    form.append("file", new Blob([image], { type: "image/gif" }), "gallery-scope-" + name + ".gif");
+    const response = await fetch(cms + "/files", { method: "POST", headers: { Authorization: "Bearer " + admin }, body: form });
+    assert.equal(response.status, 200);
+    return (await response.json()).data;
+  }
+  const attach = id => request("/items/album_photos", "POST", { album_id: album.id, sdr_image: id, published: false });
+  const originals = [];
+  for (let i = 0; i < 12; i++) {
+    const file = await upload("photo-" + i);
+    originals.push({ ...file, owner: (await attach(file.id)).id });
+  }
+  originals.sort((a, b) => Date.parse(b.uploaded_on) - Date.parse(a.uploaded_on) || b.id.localeCompare(a.id));
+  for (let i = 0; i < 10; i++) await attach(originals[0].id);
+  // The one published reference below will lie behind a full window of private originals.
+  await delay(1100);
+  const privateFiles = [];
+  for (let i = 0; i < 40; i++) {
+    const file = await upload("draft-" + i);
+    await request("/files/" + file.id, "PATCH", { article_upload: true });
+    privateFiles.push(file);
+  }
+  privateFiles.sort((a, b) => Date.parse(a.uploaded_on) - Date.parse(b.uploaded_on) || a.id.localeCompare(b.id));
+  const privateIds = privateFiles.map(file => file.id);
+  const first = await browse();
+  const firstPageReads = calls.length;
+  assert.deepEqual(first.ids, originals.slice(0, 8).map(file => file.id));
+  assert.ok(first.nextCursor);
+  assert.ok(calls.length < 20, `Cold gallery made ${calls.length} CMS reads`);
+  const retired = originals[7];
+  const removed = await fetch(cms + "/items/album_photos/" + retired.owner,
+    { method: "DELETE", headers: { Authorization: "Bearer " + admin } });
+  assert.equal(removed.status, 204);
+  await delay(1100); // Directus SQLite stores upload timestamps to the second.
+  const incoming = await upload("new");
+  await attach(incoming.id);
+  const second = await browse(first.nextCursor);
+  assert.deepEqual(second, { ids: originals.slice(8).map(file => file.id), nextCursor: null });
+  const linkPost = i => request("/items/posts", "POST", { title: "Linked image", slug: "gallery-scope-" + i,
+    published: true, content: `![](/api/assets/${privateIds[0]}) /api/assets/${privateIds[1]}suffix` });
+  for (let i = 0; i < 5; i++) {
+    await linkPost(i);
+    if (i !== 0 && i !== 4) continue;
+    const visible = [];
+    const cursors = new Set();
+    let cursor = null;
+    do {
+      const page = await browse(cursor);
+      assert.ok(page.ids.length);
+      visible.push(...page.ids);
+      cursor = page.nextCursor;
+      assert.ok(!cursors.has(cursor));
+      cursors.add(cursor);
+    } while (cursor);
+    const expected = [incoming.id, privateIds[0], ...originals.filter(file => file !== retired).map(file => file.id)];
+    assert.deepEqual(visible.sort(), expected.sort());
+  }
+  const legacy = originals.filter(file => file !== retired).slice(0, 10);
+  for (const file of legacy) await request("/files/" + file.id, "PATCH", { uploaded_on: null });
+  const datedAndLegacy = await browse();
+  assert.match(datedAndLegacy.nextCursor, /^undated~/);
+  const legacyTail = await browse(datedAndLegacy.nextCursor);
+  const combined = [...datedAndLegacy.ids, ...legacyTail.ids];
+  assert.equal(combined.length, 13);
+  assert.deepEqual(combined.slice(-legacy.length), legacy.map(file => file.id).sort().reverse());
+  assert.equal(legacyTail.nextCursor, null);
+  return firstPageReads;
+}

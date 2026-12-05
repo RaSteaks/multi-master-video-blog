@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { withDeadline } from "./abort-deadline";
 import { invalidateAuthorSession } from "./author-session";
 
 export type AuthorTask = { id: string; kind: "video" | "film"; label: string; state: string; progress: number | null };
@@ -64,7 +65,7 @@ export function useAuthorTasks(author: boolean) {
       busy = true;
       try {
         const response = await fetch("/api/author/tasks", { cache: "no-store", credentials: "same-origin",
-          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) });
+          signal: withDeadline(controller.signal, 15_000) });
         if (response.status === 401) { invalidateAuthorSession(); return; }
         if (!response.ok) throw new Error("暂时无法读取任务进度。");
         const dismissed = dismissedTasks();

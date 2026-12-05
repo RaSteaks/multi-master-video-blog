@@ -123,6 +123,9 @@ function hlsAttributesFromProbe(probe, contract = {}, additionalAudio = []) {
   if (Number(dovi?.dv_profile) === 8 && dovi.rpu_present_flag && dovi.dv_level > 0) {
     const brand = { 1: "db1p", 4: "db4h" }[dovi.dv_bl_signal_compatibility_id];
     if (brand) {
+      if (/^dv(?:h1|he)\./.test(attributes.CODECS)) {
+        throw metadataError("Compatible Dolby Vision Profile 8 HLS requires an HEVC base-layer sample entry.");
+      }
       const expectedRange = Number(dovi.dv_bl_signal_compatibility_id) === 4 ? "HLG" : "PQ";
       if (videoRange !== expectedRange) throw metadataError(`Dolby Vision base-layer compatibility requires VIDEO-RANGE=${expectedRange}.`);
       const tag = probe.codec_tag_string === "hev1" ? "dvhe" : "dvh1";

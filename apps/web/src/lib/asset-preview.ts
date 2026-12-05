@@ -1,4 +1,4 @@
-import { authorHeaders, observeAuthorResponse } from "./author-session";
+import { AuthorSessionError, authorHeaders, observeAuthorResponse } from "./author-session";
 
 /** Only this fixed same-origin API may receive a publishing credential. */
 export function isAssetPreviewUrl(src: unknown): src is string {
@@ -29,6 +29,7 @@ export function createAssetPreviewLoader({
       const promise = (async () => {
         const response = await request(src, { headers, cache: "no-store", redirect: "error", signal: controller.signal });
         observeResponse(response.status, token);
+        if ([401, 403].includes(response.status)) throw new AuthorSessionError(response.status, "Asset preview unavailable.");
         if (!response.ok) throw new Error("Asset preview unavailable.");
         return response.blob();
       })();

@@ -38,7 +38,7 @@ export const siteConfig = {
     ),
     profileInitials: envText("SITE_HOME_PROFILE_INITIALS", "MM"),
     avatarUrl: envText("SITE_HOME_AVATAR_URL", ""),
-    githubUrl: envText("SITE_GITHUB_URL", "https://github.com/"),
+    githubUrl: envText("SITE_GITHUB_URL", "https://github.com/RaSteaks"),
     bilibiliUrl: envText("SITE_BILIBILI_URL", "https://space.bilibili.com/"),
     collectionTitle: envText("SITE_HOME_COLLECTION_TITLE", "站内栏目"),
     collectionSummary: envText(

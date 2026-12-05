@@ -1,4 +1,6 @@
+import { withDeadline } from "./abort-deadline";
 import { authorHeaders, observeAuthorResponse } from "./author-session";
+import { IMAGE_LIBRARY_UPDATED } from "./image-library";
 
 export type ManagedPhoto = {
   id: number;
@@ -96,7 +98,9 @@ export function pairAlbumFileSelections<T extends NamedFile>(
     errors.push("请至少选择一张 SDR 照片。");
   }
 
-  return { pairs, errors };
+  const pairedFiles = new Set(pairs.flatMap(pair => pair.hdr ? [pair.sdr, pair.hdr] : [pair.sdr]));
+  const unpairedFiles = [...sdrFiles, ...hdrFiles].filter(file => !pairedFiles.has(file));
+  return { pairs, errors, unpairedFiles };
 }
 
 function indexFiles<T extends NamedFile>(
@@ -128,7 +132,7 @@ export async function albumApiRequest<T>(
   const response = await fetch(pathname, {
     ...init,
     // A caller can cancel navigation/polling without losing the network deadline.
-    signal: init.signal ? AbortSignal.any([init.signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+    signal: withDeadline(init.signal, 15_000),
     redirect: "error",
     headers: {
       ...authorHeaders(token),
@@ -185,6 +189,7 @@ export function uploadAlbumFormData<T>(
         })();
       if (xhr.status >= 200 && xhr.status < 300 && payload) {
         onProgress(100);
+        if (payload.imageUsage) window.dispatchEvent(new Event(IMAGE_LIBRARY_UPDATED));
         resolve(payload as T);
         return;
       }

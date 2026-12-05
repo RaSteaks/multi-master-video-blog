@@ -57,7 +57,7 @@ const {
   validateFilmScanUpload
 } = require("./film-scan-utils.cjs");
 const { createDirectusClient } = require("./directus-client.cjs");
-const { createTaskLimiter, createKeyedQueue } = require("./task-limiter.cjs");
+const { createTaskLimiter, createKeyedQueue, waitForShared } = require("./task-limiter.cjs");
 const { createVideoUploadStore } = require("./video-upload-store.cjs");
 const { createVideoStorage } = require("./video-storage.cjs");
 const { createContentArchive } = require("./content-archive.cjs");
@@ -65,6 +65,7 @@ const { createCachedProbe } = require("./cached-probe.cjs");
 const { createAssetAuthorizer } = require("./asset-access.cjs");
 const { createAssetCache } = require("./asset-cache.cjs");
 const { createImageLibrary } = require("./image-library.cjs");
+const { parseGalleryCursor } = require("./image-gallery.cjs");
 const { createExternalProjects, EXTERNAL_PROJECT_FIELDS } = require("./external-projects.cjs");
 const { createContentOrder } = require("./content-order.cjs");
 const { canReadMedia } = require("./media-access.cjs");
@@ -81,6 +82,7 @@ const {
   validateSdrDerivative
 } = require("./video-sdr.cjs");
 const { hashDolbyRpu, compareHdrMetadata } = require("./video-integrity.cjs");
+const { readVideoSampleEntries, videoBitDepth, probeElementaryColor, colorEvidence } = require("./video-color-evidence.cjs");
 const { audioCodecFromProbe, hlsAttributesFromProbe, videoCodecFromProbe } = require("./hls-metadata.cjs");
 const { inspectImfPackage, imfPackageRelativePath, hashImfPackage, applyImfColor, buildImfEncode, validateImfOutput } = require("./imf.cjs");
 const { sanitizeSourceFormat, sourceFormatFromProbe, sourceFormatForPlayback } = require("../../../shared/video-source-format.cjs");
@@ -212,6 +214,7 @@ const ARTICLE_IMAGE_MIME_EXTENSIONS = new Map([
   ["image/gif", new Set([".gif"])],
   ["image/avif", new Set([".avif"])]
 ]);
+const LIBRARY_IMAGE_TYPES = [...new Set([...ARTICLE_IMAGE_MIME_EXTENSIONS.keys(), ...SDR_IMAGE_MIME_EXTENSIONS.keys()])];
 // Accept exactly the named presets installed by the schema setup script.
 const ASSET_PRESETS = new Set(
   require("../../../config/directus-asset-presets.json").map((preset) => preset.key)
@@ -272,7 +275,8 @@ const analyticsRecorder = createAnalyticsRecorder({
 const PUBLIC_MEDIA_FILES = new Set(String(env.PUBLIC_MEDIA_FILES || "").split(",").map(v => v.trim()).filter(Boolean));
 const authorizeAsset = createAssetAuthorizer({
   publicAssetIds: PUBLIC_ASSET_IDS,
-  request: async route => directusRequest(route, await directusLogin())
+  request: async (route, signal) => directusRequest(route, await directusLogin(),
+    { signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) })
 });
 const externalProjects = createExternalProjects({
   request: async (route, options) => directusRequest(route, await directusLogin(), options),
@@ -1814,10 +1818,6 @@ function defaultTransferFunction(masterType) {
   return masterType === "sdr" ? "BT.709" : "PQ / ST2084";
 }
 
-function defaultBitDepth(masterType) {
-  return masterType === "sdr" ? 8 : 10;
-}
-
 async function moveSourceFile(file, metadata) {
   if (!file) {
     throw httpError(400, "Missing source video file.");
@@ -1983,10 +1983,11 @@ async function probeMediaStreams(sourcePath) {
   return withLocalHlsInput(sourcePath, async inputPath => {
     const localHls = path.extname(inputPath).toLowerCase() === ".m3u8";
     const { stdout } = await runProcess(FFPROBE_PATH, [
-      "-v", "error", "-show_streams", "-show_data", "-of", "json",
+      "-v", "error", "-show_streams", "-show_data", "-show_entries", "stream:format=format_name", "-of", "json",
       localHls ? path.basename(inputPath) : inputPath
     ], localHls ? { cwd: path.dirname(inputPath) } : {});
-    return JSON.parse(stdout).streams || [];
+    const result = JSON.parse(stdout);
+    return (result.streams || []).map(stream => ({ ...stream, container_format: result.format?.format_name }));
   });
 }
 
@@ -2029,22 +2030,74 @@ async function withLocalHlsInput(sourcePath, processInput) {
   }
 }
 
-async function probeVideo(sourcePath) {
+async function probeContainerColor(sourcePath, video) {
+  if (path.extname(sourcePath).toLowerCase() !== ".m3u8") {
+    if (!video.container_format?.split(",").includes("mov")) return [];
+    return readVideoSampleEntries(sourcePath, Number(video.id));
+  }
+  const playlist = await primaryMediaPlaylistPath(sourcePath, MEDIA_ROOT);
+  const text = await fsp.readFile(playlist, "utf8");
+  if (!text.includes("#EXT-X-MAP:")) return [];
+  const lines = text.split(/\r?\n/);
+  const descriptions = [];
+  const inspected = new Set();
+  let previousSegmentRange;
+  let segmentRange;
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (line.startsWith("#EXT-X-BYTERANGE:")) segmentRange = line.slice(17);
+    const map = line.startsWith("#EXT-X-MAP:") ? parseHlsAttributeList(line.slice(11)) : null;
+    if (!line || (!map && line.startsWith("#"))) continue;
+    if (map && !map.URI) throw httpError(422, "HLS initialization map is missing its URI.");
+    const file = localHlsPath(playlist, map ? map.URI : line, MEDIA_ROOT);
+    const bounds = map ? map.BYTERANGE : segmentRange;
+    let range;
+    if (bounds) {
+      const [count, offset] = bounds.split("@");
+      const start = offset === undefined && previousSegmentRange?.file === file ? previousSegmentRange.end : Number(offset);
+      const length = Number(count);
+      if (!Number.isSafeInteger(start) || start < 0 || !Number.isSafeInteger(length) || length <= 0) {
+        throw httpError(422, "Invalid HLS byte range while reading video color metadata.");
+      }
+      range = { start, length };
+    }
+    if (!map) {
+      // An implicit offset follows the previous media segment, even across an EXT-X-MAP.
+      previousSegmentRange = range ? { file, end: range.start + range.length } : undefined;
+      segmentRange = undefined;
+      continue;
+    }
+    const key = JSON.stringify([file, range]);
+    if (inspected.has(key)) continue;
+    inspected.add(key);
+    for (const entry of await readVideoSampleEntries(file, 0, range)) {
+      descriptions.push({ ...entry, initialization: map.URI, byteRange: range ?? null });
+    }
+  }
+  return descriptions;
+}
+
+async function probeVideo(sourcePath, masterType) {
   const streams = await probeMediaStreams(sourcePath);
   const video = streams.find((stream) => stream.codec_type === "video");
   if (!video) return {};
   // HDR SEI is commonly attached to decoded frames rather than stream metadata.
   const dovi = extractDolbyVisionMetadata(video);
-  if (dovi.profile || ["smpte2084", "arib-std-b67"].includes(video.color_transfer)) {
-    const frameData = await withLocalHlsInput(sourcePath, async inputPath => {
+  if (HDR_MASTER_TYPES.has(masterType) || dovi.profile || ["smpte2084", "arib-std-b67"].includes(video.color_transfer)) {
+    const { frames: frameData, elementary } = await withLocalHlsInput(sourcePath, async inputPath => {
       const localHls = path.extname(inputPath).toLowerCase() === ".m3u8";
+      const input = localHls ? path.basename(inputPath) : inputPath;
+      const options = localHls ? { cwd: path.dirname(inputPath) } : {};
       const { stdout } = await runProcess(FFPROBE_PATH, [
         "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#32",
-        "-show_frames", "-show_entries", "frame=side_data_list", "-of", "json",
-        localHls ? path.basename(inputPath) : inputPath
-      ], localHls ? { cwd: path.dirname(inputPath) } : {});
-      return JSON.parse(stdout).frames || [];
+        "-show_frames", "-show_entries", "frame=side_data_list,color_primaries,color_transfer,color_space,color_range,chroma_location,pix_fmt", "-of", "json",
+        input
+      ], options);
+      return { frames: JSON.parse(stdout).frames || [],
+        elementary: await probeElementaryColor(input, video.codec_name, runProcess, FFMPEG_PATH, FFPROBE_PATH, options) };
     });
+    const container = await probeContainerColor(sourcePath, video);
+    video.color_evidence = colorEvidence(video, frameData, container, elementary);
     const sideData = [...(video.side_data_list || [])];
     video.dovi_frame_metadata_present = frameData.some(frame => (frame.side_data_list || [])
       .some(item => item.side_data_type === "Dolby Vision Metadata"));
@@ -2089,9 +2142,18 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
       "copy"
     ];
 
+    const dovi = extractDolbyVisionMetadata(probe);
     if (isHevcCodec(probe.codec_name)) {
-      const dovi = extractDolbyVisionMetadata(probe);
       args.push("-tag:v", Number(dovi.profile) === 5 && dovi.rpuPresent ? "dvh1" : "hvc1");
+    }
+
+    if (HDR_MASTER_TYPES.has(metadata.masterType) || dovi.profile || ["arib-std-b67", "smpte2084"].includes(probe.color_transfer)) {
+      // HLS indexes these standalone fragments via the playlist. A local DASH
+      // sidx makes movenc rewrite the first PTS of open-GOP fragments. Keep the
+      // source presentation timeline, including the initial B-frame preroll.
+      // movenc otherwise omits an explicit P5 colr when its CICP values are all 2.
+      const movflags = probe.color_evidence?.container.some(entry => entry.colr) ? "+skip_sidx+write_colr" : "+skip_sidx";
+      args.push("-hls_segment_options", `movflags=${movflags}`, "-avoid_negative_ts", "disabled");
     }
 
     args.push(
@@ -2528,7 +2590,7 @@ async function inspectHlsPackage(packageInfo, metadata, sidecar = {}) {
     }
 
     const variantPath = localHlsPath(playlistPath, variant.uri, packageInfo.packageDir);
-    const probe = await probeVideo(variantPath);
+    const probe = await probeVideo(variantPath, metadata.masterType);
     const contract = buildColorContract(probe, metadata, sidecar, {
       hlsVideoRange: videoRange
     });
@@ -2622,7 +2684,7 @@ async function stampHlsPlaylist(playlistPath) {
 }
 
 async function finalizeHlsOutput(output, metadata, sourceContract, sidecar = {}, sourceProbe = {}) {
-  const outputProbe = await probeVideo(output.mediaPlaylistPath);
+  const outputProbe = await probeVideo(output.mediaPlaylistPath, metadata.masterType);
   const outputContract = buildColorContract(outputProbe, metadata, sidecar, {
     hlsVideoRange: metadata.mode === "transcode" ? "SDR" : sourceContract.hlsVideoRange
   });
@@ -2648,6 +2710,8 @@ async function finalizeHlsOutput(output, metadata, sourceContract, sidecar = {},
     status: "ready",
     errors: [],
     verifiedAt: new Date().toISOString(),
+    playlistUrl: mediaUrlFromPath(output.masterPlaylistPath),
+    playlistSha256: await sha256File(output.masterPlaylistPath),
     sourceProbeSummary: summarizeProbe(sourceProbe),
     outputProbeSummary: summarizeProbe(outputProbe),
     hlsVariants
@@ -2726,8 +2790,8 @@ async function writeMultivariantPlaylist(masterPlaylistPath, mediaPlaylistPath, 
     const variantProbe = path.resolve(variantPath) === path.resolve(mediaPlaylistPath) ? probe : await probeVideo(variantPath);
     if (variant.sourceContract) {
       const actual = buildColorContract(variantProbe, {}, {}, { hlsVideoRange: contract.hlsVideoRange });
-      const errors = compareColorContracts(variant.sourceContract, actual);
-      if (errors.length) throwColorContractError(errors);
+      const errors = [...(actual.colorEvidence?.conflicts || []), ...compareColorContracts(variant.sourceContract, actual)];
+      if (errors.length) throwColorContractError(errors.map(message => `${variant.uri}: ${message}`));
     }
     const media = await inspectHlsMediaFiles(variantPath, rootDir);
     const additionalAudio = [];
@@ -2783,7 +2847,8 @@ async function writeMultivariantPlaylist(masterPlaylistPath, mediaPlaylistPath, 
     attributes.BANDWIDTH = Math.max(Number(attributes.BANDWIDTH) || 0, measuredPeak, 1);
     attributes["AVERAGE-BANDWIDTH"] = measuredAverage;
     lines.push(`#EXT-X-STREAM-INF:${serializeHlsAttributeList(attributes)}`, variant.uri);
-    inspections.push({ uri: variant.uri, attributes, segmentCount: media.segmentCount });
+    inspections.push({ uri: variant.uri, attributes, segmentCount: media.segmentCount,
+      ...(variantProbe.color_evidence ? { colorEvidence: variantProbe.color_evidence } : {}) });
   }
   await fsp.writeFile(masterPlaylistPath, [...lines, ""].join("\n"), "utf8");
   return inspections;
@@ -2956,6 +3021,8 @@ function normalizeMatrix(value) {
     return null;
   }
 
+  if (token === "iptc2" || token === "iptpqc2") return "ipt-pq-c2";
+
   if (token === "bt2020nc" || token === "bt2020ncl") {
     return "bt2020nc";
   }
@@ -3009,16 +3076,20 @@ function expectedVideoRange(metadata, contract = null) {
 }
 
 function buildColorContract(probe, metadata, sidecar = {}, options = {}) {
-  const primaries = normalizePrimaries(probe.color_primaries);
-  const transfer = normalizeTransfer(probe.color_transfer);
   const hdrStaticMetadata = extractHdrStaticMetadata(probe);
   const dovi = extractDolbyVisionMetadata(probe);
+  // In P5/CCID 0 the HEVC VUI can explicitly say "unspecified". Only a
+  // verified BL+RPU supplies the corresponding Dolby signal interpretation.
+  const p5 = Number(dovi.profile) === 5 && Number(dovi.compatibilityId) === 0 && dovi.blPresent &&
+    !dovi.elPresent && dovi.rpuPresent && probe.dovi_frame_metadata_present && probe.dovi_rpu_integrity?.count > 0;
+  const primaries = normalizePrimaries(p5 && !normalizeColorToken(probe.color_primaries) ? "bt2020" : probe.color_primaries);
+  const transfer = normalizeTransfer(p5 && !normalizeColorToken(probe.color_transfer) ? "smpte2084" : probe.color_transfer);
   const dolbyCompatibilityId = stringOrNull(dovi.compatibilityId);
   const dolbyProfile = normalizeDolbyProfileVersion(
     stringOrNull(dovi.profile),
     dolbyCompatibilityId
   );
-  const bitDepth = inferBitDepth(probe, metadata.masterType);
+  const bitDepth = videoBitDepth(probe);
   const hlsVideoRange =
     normalizeHlsVideoRange(options.hlsVideoRange) ||
     expectedVideoRange(metadata, { transferVideoRange: transfer.hlsVideoRange });
@@ -3031,6 +3102,7 @@ function buildColorContract(probe, metadata, sidecar = {}, options = {}) {
     bitRate: probe.bit_rate ? Number(probe.bit_rate) : null,
     pixelFormat: stringOrNull(probe.pix_fmt),
     bitDepth,
+    colorEvidence: probe.color_evidence ?? null,
     colorPrimaries: primaries.code,
     colorPrimariesLabel: primaries.label,
     displayGamut: primaries.displayGamut,
@@ -3038,13 +3110,14 @@ function buildColorContract(probe, metadata, sidecar = {}, options = {}) {
     colorTransfer: transfer.code,
     transferFunctionLabel: transfer.label,
     transferVideoRange: transfer.hlsVideoRange,
-    matrixCoefficients: normalizeMatrix(probe.color_space),
-    colorRange: normalizeRange(probe.color_range),
+    matrixCoefficients: normalizeMatrix(probe.color_space) ?? (p5 ? "ipt-pq-c2" : null),
+    colorRange: normalizeRange(probe.color_range) ?? (p5 ? "full" : null),
     chromaLocation: stringOrNull(probe.chroma_location),
     hlsVideoRange,
     hdrStaticMetadata,
     dolbyMetadata: {
       profile: dolbyProfile,
+      signalModel: p5 ? "IPT-PQ-C2" : null,
       level: stringOrNull(dovi.level),
       compatibilityId: dolbyCompatibilityId,
       rpuPresent: booleanOrFalse(dovi.rpuPresent),
@@ -3093,7 +3166,11 @@ function validateProcessingPolicy(metadata) {
 }
 
 function validateColorContract(metadata, contract, context = "source") {
-  const errors = [];
+  const errors = (contract.colorEvidence?.conflicts || []).map(message => `${context}: ${message}`);
+  const embeddedDolby = Boolean(contract.dolbyMetadata?.profile);
+  if (metadata.masterType && !["custom", "dolby_vision"].includes(metadata.masterType) && embeddedDolby) {
+    errors.push(`${context}: embedded Dolby Vision configuration requires the Dolby Vision master type. A custom label may still be used.`);
+  }
 
   for (const field of COLOR_REQUIRED_FIELDS) {
     // RGB has no subsampled Cb/Cr location. Range must still be explicit; an RGB
@@ -3148,7 +3225,7 @@ function validateColorContract(metadata, contract, context = "source") {
     }
   }
 
-  if (metadata.masterType === "dolby_vision") {
+  if (metadata.masterType === "dolby_vision" || (metadata.masterType === "custom" && embeddedDolby)) {
     validateHdrGamut(contract, context, errors);
     if (!contract.bitDepth || contract.bitDepth < 10) {
       errors.push(`${context}: Dolby Vision masters must be 10-bit or higher.`);
@@ -3220,7 +3297,23 @@ function validateDolbyContract(contract) {
     errors.push("Dolby Vision requires embedded configuration, decodable RPU metadata and a verified RPU bitstream; sidecars alone are not playable Dolby Vision.");
   }
   const compatibility = Number(d.compatibilityId);
-  if (profile === 5 && compatibility !== 0) errors.push("Dolby Vision Profile 5 must have compatibility ID 0.");
+  if (profile === 5) {
+    const evidence = contract.colorEvidence;
+    if (compatibility !== 0) errors.push("Dolby Vision Profile 5 must have compatibility ID 0.");
+    if (evidence?.container.some(entry => !["dvh1", "dvhe"].includes(entry.sampleEntry))) {
+      errors.push("Dolby Vision Profile 5 requires a Dolby video sample entry.");
+    }
+    if (contract.colorTransfer !== "smpte2084" || contract.colorRange !== "full") {
+      errors.push("Dolby Vision Profile 5 requires a full-range Dolby PQ signal.");
+    }
+    // P5 permits unspecified matrices, but any explicit declaration must agree with IPT-PQ-C2.
+    const wrongColr = evidence?.container.find(entry => entry.colr && ![2, 15].includes(entry.colr.matrix));
+    const wrongMatrix = [contract.matrixCoefficients, evidence?.elementary?.matrix,
+      ...(evidence?.decodedFrames ?? []).map(frame => frame.matrix)].map(normalizeMatrix)
+      .find(matrix => matrix && matrix !== "ipt-pq-c2");
+    const conflictingMatrix = wrongColr ? `colr matrix=${wrongColr.colr.matrix}` : wrongMatrix;
+    if (conflictingMatrix) errors.push(`Dolby Vision Profile 5 requires an IPT-PQ-C2 matrix (found ${conflictingMatrix}).`);
+  }
   if (profile === 8 && !([1, 4].includes(compatibility) &&
       contract.colorTransfer === (compatibility === 4 ? "arib-std-b67" : "smpte2084"))) {
     errors.push("Dolby Vision Profile 8 requires matching PQ/ID 1 or HLG/ID 4 base-layer signaling.");
@@ -3472,21 +3565,6 @@ function prettyTransferFunction(probe, masterType) {
   return transfer.label || defaultTransferFunction(masterType);
 }
 
-function inferBitDepth(probe, masterType) {
-  const explicit = parseInteger(probe.bits_per_raw_sample);
-  if (explicit) {
-    return explicit;
-  }
-
-  const pixFmt = String(probe.pix_fmt || "");
-  const match = pixFmt.match(/(?:p|le|be)(10|12|16)/);
-  if (match) {
-    return Number(match[1]);
-  }
-
-  return defaultBitDepth(masterType);
-}
-
 async function findPostBySlug(token, slug) {
   const params = new URLSearchParams({
     "filter[slug][_eq]": slug,
@@ -3615,10 +3693,7 @@ async function rollbackDirectusFiles(token, fileIds, remove = imageLibrary.remov
   }
 }
 
-async function handleImageCheck(req, res, forArticle) {
-  res.setHeader("Cache-Control", "private, no-store");
-  if (forArticle) requireArticleAuth(req);
-  else requireAlbumAuth(req);
+async function readImageCheck(req, forArticle, types) {
   if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw httpError(415, "图片核对请求需要 JSON。");
   }
@@ -3628,9 +3703,23 @@ async function handleImageCheck(req, res, forArticle) {
     throw httpError(400, "图片大小或 SHA-256 无效。");
   }
   if (file.size > (forArticle ? MAX_ARTICLE_IMAGE_BYTES : MAX_ALBUM_IMAGE_BYTES)) throw httpError(413, "图片超过上传大小限制。");
-  if (!(forArticle ? ARTICLE_IMAGE_MIME_EXTENSIONS : SDR_IMAGE_MIME_EXTENSIONS).has(file.mimeType)) {
+  if (!types.has(file.mimeType)) {
     throw httpError(415, "此上传入口不支持该图片格式。");
   }
+  if (file.preview !== undefined && typeof file.preview !== "boolean") throw httpError(400, "预览参数无效。");
+  return file;
+}
+
+async function handleImageLibrary(req, res, url) {
+  res.setHeader("Cache-Control", "private, no-store");
+  const forArticle = url.pathname.startsWith("/articles/");
+  if (forArticle) requireArticleAuth(req);
+  else requireAlbumAuth(req);
+  const access = assetAccess(req);
+  const types = forArticle ? ARTICLE_IMAGE_MIME_EXTENSIONS : SDR_IMAGE_MIME_EXTENSIONS;
+  const file = req.method === "POST" ? await readImageCheck(req, forArticle, types) : null;
+  if (!file && url.searchParams.has("offset")) throw httpError(400, "请使用图库游标翻页。");
+  const cursor = file ? null : parseGalleryCursor(url.searchParams.get("cursor"));
   const controller = new AbortController();
   const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(60_000)]);
   const disconnect = () => controller.abort();
@@ -3638,7 +3727,14 @@ async function handleImageCheck(req, res, forArticle) {
   let release;
   try {
     release = await imageCheckSlots.acquire({ signal });
-    sendJson(res, 200, await imageLibrary.check(await directusLogin(), file, signal));
+    const token = await waitForShared(directusLogin(), signal);
+    // Browsing can encounter private duplicates just before saving grants the author access.
+    // Keep those incidental denials out of the thumbnail endpoint's negative cache.
+    const canPreview = id => authorizeAsset(id, access, { cacheMiss: false, signal });
+    const result = file
+      ? await imageLibrary.check(token, file, signal, file.preview ? canPreview : undefined)
+      : await imageLibrary.browse(token, cursor, LIBRARY_IMAGE_TYPES, access, signal);
+    sendJson(res, 200, result);
   } catch (error) {
     // The author was already verified. A denied CMS field, e.g. during schema
     // rollout, is a service failure and must not invalidate their session.
@@ -3646,6 +3742,7 @@ async function handleImageCheck(req, res, forArticle) {
     throw error;
   } finally {
     res.off("close", disconnect);
+    controller.abort();
     release?.();
   }
 }
@@ -7650,7 +7747,7 @@ async function createOrUpdateDirectusRecords(
     resolution_height: metadata.resolutionHeight || outputContract.height || probe.height,
     color_space: outputContract.displayGamutLabel || prettyColorSpace(probe, metadata.masterType),
     transfer_function: outputContract.transferFunctionLabel || prettyTransferFunction(probe, metadata.masterType),
-    bit_depth: outputContract.bitDepth || inferBitDepth(probe, metadata.masterType),
+    bit_depth: outputContract.bitDepth ?? videoBitDepth(probe),
     bitrate_mbps: metadata.bitrateMbps,
     dolby_profile: dolbyProfileVersion,
     dolby_level: stringOrNull(dovi.level),
@@ -7989,7 +8086,7 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
       metadata.sourceKind === "hls_package"
         ? await inspectHlsPackage(packageInfo, metadata, dolbySidecar)
         : null;
-    const rawProbe = hlsInspection?.probe || await probeVideo(sourcePath);
+    const rawProbe = hlsInspection?.probe || await probeVideo(sourcePath, metadata.masterType);
     const audioProbe = imf?.audio ? (await probeMediaStreams(imf.audio.path)).find(stream => stream.codec_type === "audio") : null;
     const probe = imf ? applyImfColor(imf, rawProbe, audioProbe) : rawProbe;
     validateDolbyVisionUpload(metadata, probe, dolbySidecar);
@@ -8369,8 +8466,9 @@ async function handleRequest(req, res) {
     return;
   }
 
-  if (req.method === "POST" && ["/articles/image-check", "/albums/image-check"].includes(url.pathname)) {
-    await handleImageCheck(req, res, url.pathname === "/articles/image-check");
+  if ((req.method === "POST" && ["/articles/image-check", "/albums/image-check"].includes(url.pathname)) ||
+      (req.method === "GET" && ["/articles/image-library", "/albums/image-library"].includes(url.pathname))) {
+    await handleImageLibrary(req, res, url);
     return;
   }
 
@@ -8441,7 +8539,9 @@ verifyApiSchema().then(() => prepareFilmScanStorage(MEDIA_ROOT, FILM_SCAN_ROOT))
   });
 }).catch(error => {
   if (error.code === "ELOCKED") console.error(`API upload storage is locked: ${error.message}`);
-  else console.error(`API storage/schema is not ready; run setup:cms-schema and verify service permissions: ${error.message}`);
+  else if (error.directusLicenseLocked || error.cause?.directusLicenseLocked) {
+    console.error("Directus license status is locked. Sign in to Directus as an administrator, open Settings > License, resolve the lock, and restart the API.");
+  } else console.error(`API storage/schema is not ready; run npm run setup:cms-schema from the repository root and verify service permissions: ${error.message}`);
   process.exitCode = 1;
 });
 
@@ -8590,7 +8690,8 @@ async function handleAsset(req, url, res) {
     assetBudget.consume(requestAddress(req, TRUST_PROXY));
     release = await assetSlots.acquire({ signal: controller.signal });
     const token = await directusLogin();
-    if (!await authorizeAsset(fileId, access)) {
+    // A publishing operation may have just granted access to a previously private image.
+    if (!await authorizeAsset(fileId, access, { cacheMiss: !access.media && !access.article, signal: controller.signal })) {
       throw httpError(404, "Asset not found.");
     }
     // Cache bytes only after current ownership is authorized. The cache separately

@@ -27,9 +27,8 @@ export type HomeWidgetLayout = {
 // Tablet/mobile ignore absolute coordinates and fall back to the flow layout in globals.css.
 export const homeLayout = {
   stage: {
-    // Minimum height of the desktop canvas holding the profile and collection
-    // cards. The action dock sits below it in normal flow, and the canvas grows
-    // if the profile card needs more room, so widgets cannot overlap the dock.
+    // Preferred desktop canvas height. The intrinsic minimum fits the stacked
+    // profile and contribution calendar before the action dock.
     minHeight: "clamp(520px, 66dvh, 640px)",
   },
   widgets: {

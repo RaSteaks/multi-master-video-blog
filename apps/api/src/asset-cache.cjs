@@ -1,5 +1,6 @@
 const { createHash } = require("node:crypto");
 const { requestIsFresh } = require("./http-utils.cjs");
+const { waitForShared } = require("./task-limiter.cjs");
 
 const FILE_FIELDS = "modified_on,uploaded_on,filename_disk,storage,type,filesize,focal_point_x,focal_point_y";
 const IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"]);
@@ -90,7 +91,7 @@ function createAssetCache({ request, fetchAsset, presets, maxBytes = 16 * 1024 *
     while (pending.has(key)) {
       // Waiting for another client's streaming fill must not occupy admission slots.
       onWait();
-      const shared = await waitForFill(pending.get(key).promise, signal);
+      const shared = await waitForShared(pending.get(key).promise, signal);
       if (shared) return cachedResponse(shared, method, "COALESCED");
     }
     // HEAD does not warm an empty cache. Bound both retained bytes and active captures.
@@ -170,16 +171,6 @@ function createAssetCache({ request, fetchAsset, presets, maxBytes = 16 * 1024 *
   }
 
   return { get };
-}
-
-function waitForFill(promise, signal) {
-  if (!signal) return promise;
-  signal.throwIfAborted();
-  return new Promise((resolve, reject) => {
-    const abort = () => { signal.removeEventListener("abort", abort); reject(signal.reason); };
-    signal.addEventListener("abort", abort, { once: true });
-    promise.then(value => { signal.removeEventListener("abort", abort); resolve(value); });
-  });
 }
 
 module.exports = { createAssetCache };

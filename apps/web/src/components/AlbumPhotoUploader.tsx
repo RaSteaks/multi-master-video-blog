@@ -1,6 +1,7 @@
 "use client";
 import Image from "next/image";
 import { ImageLibraryStatus } from "./ImageLibraryStatus";
+import { ImageLibraryProvider, RemoteImageGallery } from "./RemoteImageGallery";
 import { imageUsageText, type ImageUsage } from "@/lib/image-library";
 import { useDroppedFiles } from "@/lib/dropped-files";
 
@@ -100,13 +101,19 @@ export function FileDropZone({
   );
 }
 
+// Match every selection, including files that cannot yet appear in a valid SDR/HDR pair.
+export function UnpairedImageChecks({ files }: { files: File[] }) {
+  return files.map((file, index) => <div key={`${index}-${file.name}`}>
+    <small>{file.name}</small>
+    <ImageLibraryStatus file={file} maxBytes={MAX_FILE_BYTES} />
+  </div>);
+}
+
 export function UploadPairEditor({
   pair,
-  token,
   value,
   onChange,
 }: {
-  token: string;
   pair: {
     key: string;
     sdr: File;
@@ -133,9 +140,9 @@ export function UploadPairEditor({
       </div>
       <div className="album-pair-copy">
         <strong>{pair.sdr.name}</strong>
-        <ImageLibraryStatus file={pair.sdr} scope="album" token={token} maxBytes={MAX_FILE_BYTES} />
+        <ImageLibraryStatus file={pair.sdr} maxBytes={MAX_FILE_BYTES} />
         <small>{pair.hdr?.name ?? "无 HDR 文件"}</small>
-        {pair.hdr && <ImageLibraryStatus file={pair.hdr} scope="album" token={token} maxBytes={MAX_FILE_BYTES} />}
+        {pair.hdr && <ImageLibraryStatus file={pair.hdr} maxBytes={MAX_FILE_BYTES} />}
       </div>
       <label className="album-field">
         <span>说明</span>
@@ -292,6 +299,7 @@ export function AlbumPhotoUploader({
   }
 
   return (
+    <ImageLibraryProvider scope="album" token={token}>
     <form className="album-photo-uploader" onSubmit={submit} noValidate>
       <header className="album-photo-uploader-header">
         <div>
@@ -323,7 +331,9 @@ export function AlbumPhotoUploader({
           files={hdrFiles}
           onFiles={setHdrFiles}
         />
+        <RemoteImageGallery />
       </div>
+      <UnpairedImageChecks files={pairing.unpairedFiles} />
 
       {hasSelection && selectionErrors.length ? (
         <div className="album-error-list" role="alert">
@@ -353,7 +363,6 @@ export function AlbumPhotoUploader({
               <UploadPairEditor
                 key={pair.key}
                 pair={pair}
-                token={token}
                 value={
                   metadata[pair.key] ?? {
                     caption: "",
@@ -392,5 +401,6 @@ export function AlbumPhotoUploader({
         {busy ? "正在上传…" : "验证并上传"}
       </button>
     </form>
+    </ImageLibraryProvider>
   );
 }

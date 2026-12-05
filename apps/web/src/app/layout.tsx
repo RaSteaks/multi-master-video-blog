@@ -5,6 +5,7 @@ import { LiquidBackground } from "@/components/LiquidBackground";
 import { PageTools } from "@/components/PageTools";
 import { AuthorControl } from "@/components/AuthorControl";
 import { NavBar } from "@/components/NavBar";
+import { SiteHeader } from "@/components/SiteHeader";
 import { PageTransition } from "@/components/PageTransition";
 import { getSiteSettings, siteBackgroundImages } from "@/lib/directus";
 import { siteConfig } from "@/lib/site-config";
@@ -79,7 +80,7 @@ export default async function RootLayout({
           跳到主要内容
         </a>
 
-        <header className="site-header" role="banner">
+        <SiteHeader>
           <IntentLink className="brand" href="/" eager={eagerPrefetch} aria-label={`${siteConfig.title} - 首页`}>
             {siteConfig.title}
           </IntentLink>
@@ -92,7 +93,7 @@ export default async function RootLayout({
               siteAccentColor={siteTheme.base}
             />
           </div>
-        </header>
+        </SiteHeader>
 
         <div id="main-content" tabIndex={-1}>
           <PageTransition>{children}</PageTransition>

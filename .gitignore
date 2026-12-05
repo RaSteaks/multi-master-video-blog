@@ -15,7 +15,8 @@ next-env.d.ts
 # Astro or other optional frontend caches
 .astro/
 
-# Tests and non-secret fixtures belong in Git; .dockerignore excludes them from images.
+# Keep locally supplied Dolby Vision test videos out of Git.
+/apps/api/test/fixtures/*.mp4
 
 # Generated test reports and caches.
 coverage/

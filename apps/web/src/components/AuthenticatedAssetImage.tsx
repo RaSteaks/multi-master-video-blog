@@ -2,11 +2,11 @@
 
 import { useEffect, useMemo, useRef, useState, type ComponentPropsWithoutRef } from "react";
 import { fetchAssetPreview, isAssetPreviewUrl } from "@/lib/asset-preview";
-import { useAuthorSession } from "@/lib/author-session";
+import { AuthorSessionError, useAuthorSession } from "@/lib/author-session";
 
 /** Draft images use in-memory blob URLs; credentials never enter img URLs or storage. */
-export function AuthenticatedAssetImage({ token, src, srcSet, loading, ...props }:
-  ComponentPropsWithoutRef<"img"> & { token?: string }) {
+export function AuthenticatedAssetImage({ token, src, srcSet, loading, onAuthorizationDenied, ...props }:
+  ComponentPropsWithoutRef<"img"> & { token?: string; onAuthorizationDenied?: () => void }) {
   const imageRef = useRef<HTMLImageElement>(null);
   const author = useAuthorSession();
   const csrf = author.author ? author.csrf : null;
@@ -45,15 +45,17 @@ export function AuthenticatedAssetImage({ token, src, srcSet, loading, ...props 
       if (controller.signal.aborted) return;
       objectUrl = URL.createObjectURL(blob);
       setPreview({ key: requestKey, url: objectUrl });
-    }).catch(() => {
+    }).catch(error => {
       // Preserve the caller's img onError/HDR fallback without retrying anonymously.
-      if (!controller.signal.aborted) setPreview({ key: requestKey, url: "data:," });
+      if (controller.signal.aborted) return;
+      if (error instanceof AuthorSessionError) onAuthorizationDenied?.();
+      setPreview({ key: requestKey, url: "data:," });
     });
     return () => {
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [previewSrc, requestKey, shouldLoad]);
+  }, [previewSrc, requestKey, shouldLoad, onAuthorizationDenied]);
 
   const current = preview?.key === requestKey ? preview.url : undefined;
   // A protected srcset would cause unauthenticated browser requests; public srcsets stay intact.

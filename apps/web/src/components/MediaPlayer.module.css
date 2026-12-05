@@ -74,3 +74,14 @@
   clip-path: inset(50%);
   white-space: nowrap;
 }
+
+.rangeSelect {
+  max-width: 100%;
+  min-height: 44px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding-inline-start: 12px;
+  color: var(--text);
+  font: inherit;
+}

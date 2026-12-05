@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import { applicationLabel, dolbyPlaybackLabel, dolbySourceLabel, masterButtonDetail, masterFormatLabels, playbackFormat, resolveSourceFormat, sourceFormatLabel } from "./video-format";
 import { sanitizeSourceFormat, sourceFormatFromProbe, sourceFormatForPlayback } from "../../../../shared/video-source-format.cjs";
-import { getVideoProject, type VideoMaster } from "./directus";
+import { getVideoProject, getVideoProjects, type VideoMaster } from "./directus";
 
 const source = sanitizeSourceFormat({ version: 1, container: "imf", colorModel: "rgb", bitDepth: 12,
   primaries: "smpte432", transfer: "smpte2084", dynamicRange: "pq", range: "full",
@@ -51,6 +51,18 @@ describe("source vs playback display", () => {
 });
 
 describe("master format labels for cards and the video header", () => {
+  it("loads the Dolby fields needed to label a custom P8.4 master on a list card", async () => {
+    const custom = master(1, "custom", { hls_video_range: "HLG", dolby_profile: "8.4", dolby_rpu_present: true });
+    vi.stubEnv("DIRECTUS_STATIC_TOKEN", "fixture");
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const fields = new URL(url).searchParams.get("fields")?.split(",") ?? [];
+      const projected = Object.fromEntries(Object.entries(custom).filter(([key]) => fields.includes(`masters.${key}`)));
+      return Response.json({ data: [{ id: 7, masters: [projected] }] });
+    }));
+    const [project] = await getVideoProjects();
+    expect(masterFormatLabels(project.masters)).toEqual(["Dolby Vision"]);
+  });
+
   it("lists each playback format once, SDR first, whatever order the masters arrive in", () => {
     const masters = [master(1, "dolby_vision"), master(2, "hdr10"), master(3, "sdr"), master(4, "hdr10"), master(5, "hlg")];
     expect(masterFormatLabels(masters)).toEqual(["SDR", "HDR10", "HLG", "Dolby Vision"]);

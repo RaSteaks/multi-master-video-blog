@@ -1,9 +1,12 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs/promises");
 const path = require("node:path");
-const { execFileSync } = require("node:child_process");
+const { execFile, execFileSync } = require("node:child_process");
+const runFile = require("node:util").promisify(execFile);
+const { createHash } = require("node:crypto");
 const { webkit, firefox } = require("playwright");
 const { startFixture } = require("./helpers/create-menu-fixture.cjs");
+const { loadServer } = require("../apps/api/test/helpers/imf-server.cjs");
 
 // Pointer activity anywhere restarts the player's 2.5 s timer, as a real tap would.
 const wake = p => p.evaluate(() => document.dispatchEvent(new PointerEvent("pointermove", { bubbles: true })));
@@ -95,14 +98,238 @@ async function checkPhoneContents(page, fixture) {
   return layouts;
 }
 
+async function prepareHdrPresentation(fixture) {
+  const root = path.join(fixture.temp, "media");
+  const cameraFile = process.env.HDR_P84_CAMERA_FILE;
+  const sourceFile = cameraFile ? "source/camera.mov" : "source/clip.mp4";
+  const source = path.join(root, "phase6-hdr", sourceFile);
+  const dir = path.join(root, "phase6-hdr/dolby/v1");
+  await fs.mkdir(path.dirname(source), { recursive: true });
+  await fs.mkdir(dir, { recursive: true });
+  const ffmpeg = process.env.FFMPEG_PATH || "ffmpeg";
+  const ffprobe = process.env.FFPROBE_PATH || "ffprobe";
+  const api = loadServer(root, ffmpeg, ffprobe);
+  // The clip carries real P8.4 RPUs and amve. Add an audible track so the
+  // comparison also exercises track continuity on the actual player.
+  if (cameraFile) await fs.copyFile(cameraFile, source);
+  else execFileSync(ffmpeg, ["-v", "error", "-stream_loop", "7", "-i", path.join(__dirname, "../apps/api/test/fixtures/dolby-p84-amve.mp4"),
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "4", "-map", "0:v:0", "-map", "1:a:0",
+    "-c:v", "copy", "-tag:v", "hvc1", "-strict", "unofficial", "-c:a", "aac", source]);
+  const metadata = { masterType: "dolby_vision", mode: "copy" };
+  const probe = await api.probeVideo(source, metadata.masterType);
+  const contract = api.buildColorContract(probe, metadata);
+  assert.equal(contract.dolbyMetadata.profile, "8.4");
+  assert.deepEqual([...api.validateColorContract(metadata, contract)], []);
+  const packaged = await api.generateHls(source, dir, metadata, probe);
+  const final = await api.finalizeHlsOutput(packaged, metadata, contract, {}, probe);
+  await fs.copyFile(path.join(dir, "color-verification.json"), path.join(fixture.output, "p84-color-verification.json"));
+  async function signals(file) {
+    const options = { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 };
+    const packetData = await runFile(ffprobe, ["-v", "error", "-select_streams", "v:0", "-show_packets",
+      "-show_entries", "packet=pts_time,data_hash", "-show_data_hash", "sha256", "-of", "json", file], options);
+    // Decode without a display transform, at a common time base. Compare the
+    // samples separately from PTS so a temporal mismatch is distinguishable.
+    const frameData = await runFile(ffmpeg, ["-v", "error", "-xerror", "-noautorotate", "-copyts", "-i", file, "-map", "0:v:0",
+      "-vf", "select=not(mod(n\\,30))", "-fps_mode", "passthrough", "-enc_time_base", "1:1000000",
+      "-pix_fmt", "yuv420p10le", "-f", "framehash", "-"], options);
+    const frames = frameData.stdout.split("\n").filter(line => line.startsWith("0,"))
+      .map(line => { const fields = line.split(","); return { ptsUs: Number(fields[2]), sha256: fields[5].trim() }; });
+    return { packets: JSON.parse(packetData.stdout).packets, frames };
+  }
+  const url = "/media/phase6-hdr/dolby/v1/master.m3u8";
+  const master = { id: 53, project_id: 53, type: "dolby_vision", label: "P8.4", verification_status: "ready", status: "ready",
+    hls_url: url, file_url: "/media/phase6-hdr/" + sourceFile, codec: "HEVC", bit_depth: contract.bitDepth, color_primaries: contract.colorPrimaries,
+    resolution_width: contract.width, resolution_height: contract.height, color_transfer: contract.colorTransfer, hls_video_range: contract.hlsVideoRange,
+    matrix_coefficients: contract.matrixCoefficients, color_range: contract.colorRange, pixel_format: contract.pixelFormat,
+    chroma_location: contract.chromaLocation, display_gamut: contract.displayGamut, color_space: contract.colorPrimariesLabel, processing_mode: "copy",
+    dolby_profile: contract.dolbyMetadata.profile, dolby_level: contract.dolbyMetadata.level, dolby_compatibility_id: "4",
+    dolby_rpu_present: contract.dolbyMetadata.rpuPresent, dolby_bl_present: contract.dolbyMetadata.blPresent, dolby_el_present: contract.dolbyMetadata.elPresent };
+  fixture.collections.video_masters.push(master);
+  fixture.collections.video_projects.push({ id: 53, slug: "phase6-hdr", title: "HDR 呈现", published: true, masters: [master] });
+  // Native HLS can fetch outside Playwright. Decode the served master and all
+  // its fragments before attributing any browser failure to decoder support.
+  const original = await signals(source);
+  const delivery = await signals(fixture.url + url);
+  assert.ok(original.frames.length && original.packets.length);
+  assert.deepEqual(delivery.packets.map(p => p.data_hash), original.packets.map(p => p.data_hash));
+  assert.deepEqual(delivery.frames.map(f => f.sha256), original.frames.map(f => f.sha256));
+  const packetDeltaUs = delivery.packets.reduce((max, p, i) =>
+    Math.max(max, Math.abs(Math.round((Number(p.pts_time) - Number(original.packets[i].pts_time)) * 1e6))), 0);
+  const frameDeltaUs = delivery.frames.reduce((max, f, i) => Math.max(max, Math.abs(f.ptsUs - original.frames[i].ptsUs)), 0);
+  const signalReport = { sourceSha256: createHash("sha256").update(await fs.readFile(source)).digest("hex"),
+    videoPackets: original.packets.length, sampledFrames: original.frames.length, packetHashesMatch: true, frameHashesMatch: true,
+    maxPacketPtsDifferenceUs: packetDeltaUs, maxSampledFramePtsDifferenceUs: frameDeltaUs,
+    sourceRpuCount: contract.dolbyMetadata.rpuCount, outputRpuCount: final.outputContract.dolbyMetadata.rpuCount,
+    rpuSha256: final.outputContract.dolbyMetadata.rpuSha256, source: contract.colorEvidence.container, output: final.outputContract.colorEvidence.container };
+  await fs.writeFile(path.join(fixture.output, "p84-signal-check.json"), JSON.stringify(signalReport, null, 2));
+  assert.ok(packetDeltaUs <= 1 && frameDeltaUs <= 1, "The test clips' video presentation timestamps are preserved to printable microsecond precision.");
+  const packageUrl = new URL(".", fixture.url + url).href;
+  for (const file of ["master.m3u8", "media.m3u8", "init.mp4"]) {
+    const whole = await fetch(new URL(file, packageUrl));
+    assert.equal(whole.status, 200, file);
+    assert.deepEqual(Buffer.from(await whole.arrayBuffer()), await fs.readFile(path.join(dir, file)), file);
+  }
+  const range = await fetch(new URL("init.mp4", packageUrl), { headers: { Range: "bytes=0-15" } });
+  assert.equal(range.status, 206);
+  assert.deepEqual(Buffer.from(await range.arrayBuffer()), (await fs.readFile(path.join(dir, "init.mp4"))).subarray(0, 16));
+  const attributes = final.verification.hlsVariants[0].attributes;
+  const baseCodec = attributes.CODECS.split(",")[0];
+  assert.match(baseCodec, /^(?:hvc1|hev1)\./);
+  return { output: final.outputContract, original: fixture.url + master.file_url, player: fixture.url + "/videos/phase6-hdr?t=1",
+    packageUrl, codecs: [baseCodec, attributes["SUPPLEMENTAL-CODECS"].split("/")[0]] };
+}
+
+async function checkHdrPresentation(fixture, page, clip) {
+  const loadFailures = [];
+  const onResponse = response => {
+    if (response.url().startsWith(clip.packageUrl) && response.status() >= 400) {
+      loadFailures.push({ url: response.url(), status: response.status() });
+    }
+  };
+  const onRequestFailed = request => {
+    if (!request.url().startsWith(clip.packageUrl)) return;
+    const error = request.failure()?.errorText ?? "request failed";
+    loadFailures.push({ url: request.url(), error, cancelled: /^(?:cancelled|canceled|NS_BINDING_ABORTED|net::ERR_ABORTED)$/i.test(error) });
+  };
+  page.on("response", onResponse);
+  page.on("requestfailed", onRequestFailed);
+  try {
+    await page.goto(clip.player, { waitUntil: "networkidle" });
+    await page.waitForFunction(() => document.querySelector("video")?.readyState >= 2 || document.querySelector(".player-error"));
+  } finally {
+    page.off("response", onResponse);
+    page.off("requestfailed", onRequestFailed);
+  }
+  const playerFailed = await page.locator(".player-error").count() > 0;
+  // Seeking a native HLS picture cancels superseded range reads. They are
+  // expected only when the player actually obtained the picture.
+  assert.deepEqual(loadFailures.filter(failure => playerFailed || !failure.cancelled), [], "HLS delivery failed during playback.");
+  const video = page.locator("video");
+  assert.ok(await video.count(), "A single verified HDR master is loaded even without confirmed HDR capabilities.");
+  if (playerFailed) {
+    const details = (await page.locator(".player-error-detail").innerText()).trim();
+    const decoder = await video.evaluate((v, codecs) => ({
+      mediaError: v.error?.code,
+      advertised: codecs.filter(codec => {
+        const type = `video/mp4; codecs="${codec}"`;
+        return (v.canPlayType("application/vnd.apple.mpegurl") && v.canPlayType(type)) ||
+          window.MediaSource?.isTypeSupported(type) || window.ManagedMediaSource?.isTypeSupported(type);
+      })
+    }), clip.codecs);
+    // Shaka 4032 identifies unsupported content. 3016 wraps the native
+    // MediaError, whose decode (3) and unsupported-source (4) codes apply here.
+    const shakaCode = details.match(/Shaka (?:Error|错误) (\d+)/)?.[1];
+    const nativeDecodeError = [3, 4].includes(decoder.mediaError);
+    const codecFailure = shakaCode === "4032" && (!decoder.mediaError || nativeDecodeError);
+    assert.ok(details && (codecFailure || (nativeDecodeError && (!shakaCode || shakaCode === "3016"))),
+      `Unexpected HLS playback error: ${details} (MediaError ${decoder.mediaError ?? "absent"}).`);
+    assert.deepEqual(decoder.advertised, [], `A device advertising the HEVC base layer or Dolby decoder should play the fixture: ${details}`);
+    return { path: "device decode error", details, codecs: clip.codecs };
+  }
+  async function openInfoAtTarget(p) {
+    await p.waitForFunction(() => {
+      const v = document.querySelector("video");
+      return v && v.paused && !v.seeking && Math.abs(v.currentTime - 1) < 0.15 && document.querySelector(".player-frame").dataset.state === "ready";
+    });
+    await p.getByRole("button", { name: "播放信息", exact: true }).click();
+  }
+  await openInfoAtTarget(page);
+  const mode = await page.getByText("加载路径", { exact: true }).locator("..").locator("dd").innerText();
+  assert.ok(["原生 HLS", "Shaka / MSE"].includes(mode));
+  const pictureSize = v => [v.videoWidth, v.videoHeight];
+  const displayedSize = await video.evaluate(pictureSize);
+  const reference = await page.context().newPage();
+  try {
+    // Embed the original in the same browser and origin; some hosts download
+    // a top-level QuickTime MOV instead of opening their standalone viewer.
+    await reference.goto(fixture.url + "/server/hdr-reference");
+    await reference.waitForFunction(() => document.querySelector("video")?.readyState >= 1);
+    await reference.locator("video").evaluate(v => { v.currentTime = 1; });
+    await reference.waitForFunction(() => {
+      const v = document.querySelector("video");
+      return v && v.readyState >= 2 && !v.seeking && Math.abs(v.currentTime - 1) < 0.15;
+    });
+    assert.deepEqual(await reference.locator("video").evaluate(pictureSize), displayedSize);
+  } finally { await reference.close(); }
+  const supported = await page.evaluate(() => CSS.supports("dynamic-range-limit", "standard") && CSS.supports("dynamic-range-limit", "no-limit"));
+  let comparison = page;
+  if (!supported) {
+    assert.equal(await page.getByRole("combobox", { name: "页面显示上限" }).count(), 0);
+    await page.getByText("系统动态范围（同片对照不可用）", { exact: true }).waitFor();
+    // Some headless builds disable the WebKit HDR display feature. Exercise just the
+    // control's lifecycle in a fresh page, keeping the real media pipeline and CSS engine.
+    comparison = await page.context().newPage();
+    await comparison.addInitScript(() => {
+      const supports = CSS.supports.bind(CSS);
+      CSS.supports = (...args) => (args[0] === "dynamic-range-limit" && ["standard", "no-limit"].includes(args[1])) || supports(...args);
+    });
+    await comparison.goto(page.url(), { waitUntil: "networkidle" });
+    await openInfoAtTarget(comparison);
+  }
+  const sample = await comparison.locator("video").elementHandle();
+  const before = await sample.evaluate(v => {
+    v.dataset.presentationReloads = "0";
+    // Count native media lifecycle events, including reloading the very same URL.
+    for (const name of ["emptied", "loadstart", "seeking", "play"]) v.addEventListener(name, () => {
+      v.dataset.presentationReloads = String(Number(v.dataset.presentationReloads) + 1);
+    });
+    return { url: v.currentSrc, time: v.currentTime, audio: v.audioTracks?.length ?? null,
+      enabledAudio: v.audioTracks ? Array.from(v.audioTracks, t => t.enabled) : null };
+  });
+  const select = comparison.getByRole("combobox", { name: "页面显示上限" });
+  try {
+    for (const limit of ["standard", "no-limit"]) {
+      await select.selectOption(limit);
+      await comparison.waitForFunction(expected => document.querySelector("video").dataset.rangeLimit === expected, limit);
+      if (supported) await comparison.waitForFunction(expected => getComputedStyle(document.querySelector("video")).getPropertyValue("dynamic-range-limit").trim() === expected, limit);
+      const observed = await sample.evaluate(v => ({ same: document.querySelector("video") === v, paused: v.paused,
+        reloads: v.dataset.presentationReloads, url: v.currentSrc, time: v.currentTime, audio: v.audioTracks?.length ?? null,
+        enabledAudio: v.audioTracks ? Array.from(v.audioTracks, t => t.enabled) : null }));
+      assert.deepEqual(observed, { ...before, same: true, paused: true, reloads: "0" });
+    }
+    await comparison.screenshot({ path: path.join(fixture.output, "hdr-presentation.png") });
+    await sample.evaluate(async v => { v.muted = true; await v.play(); });
+    await select.selectOption("standard");
+    await comparison.waitForFunction(() => document.querySelector("video").dataset.rangeLimit === "standard");
+    assert.ok(await sample.evaluate(v => !v.paused && v === document.querySelector("video") && v.dataset.presentationReloads === "1"),
+      "A running picture keeps playing across a display-limit change.");
+    await sample.evaluate(v => v.pause());
+  } finally {
+    await sample.dispose();
+    if (comparison !== page) await comparison.close();
+  }
+  return { path: mode, rangeControl: supported, comparison: supported ? "native computed CSS" : "controlled capability, playback continuity only",
+    time: before.time, audioTracks: before.audio, sourceAndHlsDisplaySize: displayedSize,
+    rpuCount: clip.output.dolbyMetadata.rpuCount, amve: clip.output.colorEvidence.container[0].amve };
+}
+
 async function main() {
   const engine = process.env.PHASE6_BROWSER === "firefox" ? firefox : webkit;
-  const fixture = await startFixture({ name: `phase6-${engine.name()}`, cmsPort: 18058, apiPort: 18063, webPort: 13003 });
+  const preview = process.argv.includes("--hdr-preview");
+  const suite = preview ? "hdr-preview" : `phase6-${engine.name()}${process.env.HDR_P84_CAMERA_FILE ? "-camera" : ""}`;
+  let originalPath;
+  const fixture = await startFixture({ name: suite, cmsPort: 18058, apiPort: 18063, webPort: 13003,
+    beforeCmsRead(url, res) {
+      if (url.pathname !== "/server/hdr-reference" || !originalPath) return;
+      // The Next /server rewrite keeps the reference player and the HLS page
+      // on the same origin, including during manual front-of-screen checks.
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(`<!doctype html><html lang="zh"><meta name="viewport" content="width=device-width, initial-scale=1"><title>P8.4 原片</title>
+        <body style="background:black;margin:0"><video aria-label="P8.4 原片" style="width:100%;height:100vh;object-fit:contain"
+        controls playsinline preload="auto" src="${originalPath}#t=1"></video></body></html>`);
+    } });
   const report = { browser: `headless ${engine.name()}`, checks: [], errors: [], passed: false };
   const pass = name => { report.checks.push(name); console.log(`PASS ${name}`); };
   let browser;
   let page;
   try {
+    const clip = await prepareHdrPresentation(fixture);
+    originalPath = new URL(clip.original).pathname;
+    if (preview) {
+      console.log(`HDR player: ${clip.player}\nOriginal player: ${fixture.url}/server/hdr-reference\nPress Ctrl+C to close the isolated preview.`);
+      await new Promise(resolve => { process.once("SIGINT", resolve); process.once("SIGTERM", resolve); });
+      return;
+    }
     const media = path.join(fixture.temp, "playback");
     await fs.mkdir(media);
     execFileSync(process.env.FFMPEG_PATH || "/opt/homebrew/bin/ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24", "-t", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24", "-hls_time", "1", "-hls_list_size", "0", path.join(media, "master.m3u8")]);
@@ -110,7 +337,8 @@ async function main() {
       hls_url: `/media/phase6/master.m3u8?master=${id}`, resolution_width: 320, resolution_height: 180, codec: "H.264 / AVC", hls_video_range: "SDR", status: "published" }));
     fixture.collections.video_projects.push({ id: 50, title: "观看体验验收", slug: "phase6-video", published: true, description: "母版切换与时间点链接。", masters });
     fixture.collections.video_projects.push(
-      { id: 51, title: "手动恢复", slug: "phase6-manual", published: true, masters: [{ ...masters[0], label: "手动母版", type: "hdr10", hls_video_range: "PQ" }] },
+      { id: 51, title: "手动恢复", slug: "phase6-manual", published: true, masters: masters.map((master, i) => ({
+        ...master, label: i ? "另一母版" : "手动母版", type: "hdr10", hls_video_range: "PQ" })) },
       { id: 52, title: "加载重试", slug: "phase6-retry", published: true, masters: [{ ...masters[0], hls_url: "/media/phase6/master.m3u8?retry=1" }] },
     );
     for (const slug of ["phase6-video", "phase6-manual", "phase6-retry"]) await fetch(`${fixture.url}/videos/${slug}`);
@@ -124,6 +352,8 @@ async function main() {
     });
     page = await context.newPage();
     page.on("pageerror", error => report.errors.push(error.message));
+    report.hdrPresentation = await checkHdrPresentation(fixture, page, clip);
+    pass("single P8.4 package preserves color metadata and serves identical full/range bytes; actual device presentation recorded");
     await page.goto(`${fixture.url}/posts/fixture-post`, { waitUntil: "networkidle" });
     const tools = page.getByRole("button", { name: "页面工具", exact: true });
     await tools.click();
@@ -378,7 +608,7 @@ async function main() {
     await page?.screenshot({ path: path.join(fixture.output, "failure.png"), fullPage: true }).catch(() => {});
     throw error;
   } finally {
-    await fs.writeFile(path.join(fixture.output, "report.json"), JSON.stringify(report, null, 2));
+    if (!preview || report.error) await fs.writeFile(path.join(fixture.output, "report.json"), JSON.stringify(report, null, 2));
     await browser?.close(); await fixture.close();
   }
 }

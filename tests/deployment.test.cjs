@@ -7,6 +7,37 @@ const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const exec = promisify(execFile);
 
+test("Directus License management routes reach the CMS through Next.js", async t => {
+  const cms = "https://cms.example";
+  const previous = process.env.DIRECTUS_URL;
+  process.env.DIRECTUS_URL = cms;
+  t.after(() => {
+    if (previous === undefined) delete process.env.DIRECTUS_URL;
+    else process.env.DIRECTUS_URL = previous;
+  });
+  const { default: nextConfig } = await import("../apps/web/next.config.mjs");
+  const { unstable_getResponseFromNextConfig, getRewrittenUrl } = require("next/experimental/testing/server");
+  for (const pathname of ["/license", "/license/pending-resolution", "/license-notes"]) {
+    const response = await unstable_getResponseFromNextConfig({ url: "https://blog.example" + pathname, nextConfig });
+    assert.equal(getRewrittenUrl(response), pathname === "/license-notes" ? null : cms + pathname);
+  }
+});
+
+test("Directus License management routes reach the CMS in both Nginx templates", async () => {
+  for (const [file, upstream] of [
+    ["windows-nginx.example.conf", "http://127.0.0.1:8055"],
+    ["blog-routes.conf", "http://blog_cms"]
+  ]) {
+    const config = await fs.readFile(path.join(__dirname, "../deployment/nginx", file), "utf8");
+    const locations = [...config.matchAll(/location ~ (\S+) \{\s*proxy_pass (\S+);/g)];
+    const destination = pathname => locations.find(match => new RegExp(match[1]).test(pathname))?.[2];
+    for (const pathname of ["/license", "/license/pending-resolution"]) {
+      assert.equal(destination(pathname), upstream, `${file} ${pathname}`);
+    }
+    assert.notEqual(destination("/license-notes"), upstream);
+  }
+});
+
 // Fault injection exercises the actual deployment script without Docker or host services.
 for (const mode of ["success", "build-failure", "restart-failure", "homepage-failure", "stop-failure", "legacy-helper"]) {
   test(`Docker maintenance update: ${mode}`, async t => {

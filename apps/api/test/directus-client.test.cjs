@@ -68,6 +68,26 @@ test("JSON requests retry a 401 once, release its body, and retain the request p
   assert.equal(logins, 1);
 });
 
+test("Directus instance locks are identifiable separately from collection and feature denials", async () => {
+  for (const [code, category, locked] of [
+    ["RESOURCE_RESTRICTED", "items", true],
+    ["RESOURCE_RESTRICTED", "login", true],
+    ["RESOURCE_RESTRICTED", "custom_permission_rules_enabled", false],
+    ["FORBIDDEN", "items", false]
+  ]) {
+    const api = client(async () => Response.json({
+      errors: [{ message: "Access denied", extensions: { code, category } }]
+    }, { status: 403 }));
+    const login = category === "login";
+    await assert.rejects(login ? api.directusLogin() : api.directusRequest("/items/analytics_events", "token"), error => {
+      const rejection = login ? error.cause : error;
+      assert.equal(rejection.directusHttpStatus, 403);
+      assert.equal(rejection.directusLicenseLocked === true, locked);
+      return true;
+    });
+  }
+});
+
 test("file-backed multipart content survives an authentication retry", async t => {
   const { file, bytes } = await uploadFile(t);
   let attempts = 0, logins = 0;

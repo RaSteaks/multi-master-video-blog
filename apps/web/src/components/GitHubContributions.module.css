@@ -1,0 +1,85 @@
+.calendar {
+  --gap: 1.25px;
+  --month-height: 12px;
+  container-type: inline-size;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--line-light);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.heading, .footer, .legend { display: flex; align-items: baseline; }
+.heading, .footer { flex-wrap: wrap; gap: 3px 10px; }
+.heading { margin-bottom: 5px; }
+.heading h2, .summary { margin: 0; }
+.heading h2 { font-size: .87rem; line-height: 1.2; letter-spacing: -.02em; }
+.heading a, .asOf time, .footer time { font-family: var(--font-mono); }
+.heading a { margin-inline-start: auto; color: var(--text-secondary); font-size: .7rem; }
+.heading a:hover, .heading a:focus-visible { color: var(--text); text-decoration: underline; }
+.asOf, .footer, .months, .axis { color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.asOf { font-size: .65rem; }
+.summary strong { color: var(--text); font-family: var(--font-mono); font-weight: 600; }
+
+.chart {
+  /* Leave 14px for weekday labels and 4px for focus rings. Fit all weeks across the profile card. */
+  --cell: clamp(6px, calc((100cqi - 18px - (var(--weeks) - 1) * var(--gap)) / var(--weeks)), 11px);
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr);
+  column-gap: 4px;
+}
+.axis {
+  display: grid;
+  padding-top: 2px;
+  grid-template-rows: var(--month-height) repeat(7, var(--cell));
+  gap: var(--gap);
+  font-size: .65rem;
+  line-height: var(--cell);
+  text-align: center;
+}
+.axis span:first-child { grid-row: 1; line-height: 1; }
+.axis span:nth-child(2) { grid-row: 3; }
+.axis span:nth-child(3) { grid-row: 5; }
+.axis span:nth-child(4) { grid-row: 7; }
+/* Start narrow screens at the newest week, including before hydration. The grid itself reads left to right. */
+.scroll { overflow-x: auto; direction: rtl; scrollbar-width: thin; scrollbar-color: var(--line-light) transparent; }
+.sheet { direction: ltr; width: max-content; padding: 2px; }
+.months, .days { display: grid; grid-template-columns: repeat(var(--weeks), var(--cell)); gap: var(--gap); }
+.months { height: var(--month-height); margin-bottom: var(--gap); font-size: .625rem; line-height: 1; white-space: nowrap; }
+.months span { justify-self: center; }
+.months span:first-child { justify-self: start; }
+.days { grid-auto-flow: column; grid-template-rows: repeat(7, var(--cell)); }
+.days button, .legend i { display: block; border: 0; border-radius: 2px; padding: 0; }
+.days button { appearance: none; width: var(--cell); height: var(--cell); cursor: pointer; }
+.days button:hover, .days button:focus-visible { outline: 1px solid var(--text); outline-offset: 1px; }
+
+/* Eight steps along GitHub Primer's contribution.halloween ramp, with the default calendar
+   neutral for zero. Even steps are Primer's four colours; odd steps are the lower half of
+   each GitHub level, an OKLab midpoint toward the previous colour. The first keeps peach's
+   hue and chroma at lower lightness instead of greying toward the empty cell. */
+.calendar [data-shade="0"] { background: #151b23; background: light-dark(#eff2f5, #151b23); box-shadow: inset 0 0 0 1px rgb(128 128 128 / .12); }
+.calendar [data-shade="1"] { background: #ac835a; background: light-dark(#efe7a0, #ac835a); }
+.calendar [data-shade="2"] { background: #fac68f; background: light-dark(#f0db3d, #fac68f); }
+.calendar [data-shade="3"] { background: #e09458; background: light-dark(#f8d940, #e09458); }
+.calendar [data-shade="4"] { background: #c46212; background: light-dark(#ffd642, #c46212); }
+.calendar [data-shade="5"] { background: #ae5611; background: light-dark(#fcb242, #ae5611); }
+.calendar [data-shade="6"] { background: #984b10; background: light-dark(#f68c41, #984b10); }
+.calendar [data-shade="7"] { background: #bf8d2f; background: light-dark(#84563b, #bf8d2f); }
+.calendar [data-shade="8"] { background: #e3d04f; background: light-dark(#1f2328, #e3d04f); }
+.footer { justify-content: space-between; margin-top: 4px; font-size: .65rem; line-height: 1.35; }
+.legend { align-items: center; gap: 2px; }
+.legend i { width: 6px; height: 6px; }
+.legend i:first-of-type { margin-inline-start: 1px; }
+.legend i:last-of-type { margin-inline-end: 1px; }
+/* Keep the summary and legend on one row in the narrowest cards. */
+@container (max-width: 290px) {
+  .period { display: none; }
+}
+/* Phones scroll the year from the newest week. Compact rows keep the film strip on the first screen. */
+@media (max-width: 640px), (max-width: 960px) and (max-height: 500px) and (orientation: landscape) {
+  .calendar { padding-block: 6px; }
+  .heading { margin-bottom: 4px; }
+  .chart { --cell: 10px; --gap: 2px; --month-height: 12px; }
+  .footer { margin-top: 3px; font-size: .7rem; }
+}

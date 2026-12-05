@@ -126,9 +126,15 @@ Use `article-image://<key>` as an inline image destination or in a reference def
 
 ### Reusing existing images
 
+Opening an authenticated article or album uploader shows remote thumbnails. `GET /articles/image-library` and `GET /albums/image-library` return `{ ids, nextCursor }` in newest-upload order. Pass the returned cursor as `?cursor=…` to continue after the last visible original. A null cursor marks the last page. The API merges distinct files from the owning collections the service account can read. Each thumbnail is separately authorized when fetched with the `album-thumb-sm` preset.
+
 When an author selects an article cover, Markdown attachment or album SDR/HDR file, the editor shows its library status beside the selection. It sends `size`, `mimeType` and a full-file `sha256` to `POST /articles/image-check` or `POST /albums/image-check` using the editor's credentials. The read-only response reports `exists`. For files of 8 MiB or more the browser can first send only size and type. The server returns `{ "exists": false }` when the index rules out a match, or `{ "needsHash": true }` to request the streamed SHA-256 comparison. Only a verified digest produces a positive result. Legacy originals participate in the same lookup.
 
 Saving still sends the original file for validation. The successful response includes `imageUsage` with the number of originals created and the number of supplied files that reused an original. This includes reuse within one submission. Authors can continue saving while a check is pending or unavailable.
+
+A digest check with `preview: true` also returns `previewId` if the current credentials can read a matching original. The gallery places these matches first, including matches outside the current page. A size-only probe never returns a preview ID.
+
+Album selections can match before SDR/HDR pairing is complete. A successful image save refreshes open uploaders on the same page and rechecks their selections using cached file digests. An authorization denial clears the affected previews. Saving a text edit with an existing cover preserves the current gallery page.
 
 Article covers, Markdown images, album photos, manual HDR replacements and published film-scan renditions share the same original when their bytes match. Each photo keeps its own caption, alternative text, order and publication state. An article may use the same file for both its cover and several Markdown images.
 

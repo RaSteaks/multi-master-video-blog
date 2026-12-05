@@ -75,6 +75,32 @@ test("asset authorization shares simultaneous checks and keeps credentials separ
   await authorize("same", { media: true }); assert.equal(calls, 10);
 });
 
+test("canceling an asset check releases its caller while other consumers can finish the shared read", async () => {
+  const reads = [];
+  const authorize = createAssetAuthorizer({ request: async (_route, signal) => new Promise((resolve, reject) => {
+    reads.push({ signal, resolve });
+    signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+  }) });
+  const first = new AbortController(), second = new AbortController(), third = new AbortController();
+  const a = authorize("photo", {}, { signal: first.signal });
+  const b = authorize("photo", {}, { signal: second.signal });
+  const c = authorize("another", {}, { signal: third.signal });
+  assert.equal(reads.length, 1);
+  first.abort();
+  await assert.rejects(a, { name: "AbortError" });
+  second.abort();
+  await assert.rejects(b, { name: "AbortError" });
+  assert.equal(reads[0].signal.aborted, false);
+  reads[0].resolve({ data: { background_image: "another" } });
+  assert.equal(await c, true);
+
+  const last = new AbortController();
+  const alone = authorize("photo", {}, { signal: last.signal });
+  last.abort();
+  await assert.rejects(alone, { name: "AbortError" });
+  assert.equal(reads[1].signal.aborted, true);
+});
+
 test("inline images reuse an indexed current owner and share its snapshot without stale grants", async () => {
   const calls = []; let published = true;
   const authorize = createAssetAuthorizer({ request: async route => {
