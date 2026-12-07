@@ -44,7 +44,7 @@ export default async function VideoPage({ params }: VideoPageProps) {
   const date = calendarDate(video.created_at);
 
   return (
-    <main className="shell page-stack video-detail">
+    <main className="shell shell-with-back-link page-stack video-detail">
       <BackLink href="/videos" label="返回视频" />
       <AnalyticsTracker itemType="video" itemId={video.id} />
       <header className="page-header video-title">

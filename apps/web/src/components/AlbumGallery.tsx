@@ -406,7 +406,7 @@ export function AlbumGallery({
       ref={(element: HTMLElement | null) => {
         galleryRef.current = element;
       }}
-      className={`${embedded ? "album-manager-workspace " : "shell page-stack "}album-detail`}
+      className={`${embedded ? "album-manager-workspace " : "shell shell-with-back-link page-stack "}album-detail`}
     >
       {!embedded ? <Suspense fallback={null}><AlbumUploadRequest onRequest={openUpload} /></Suspense> : null}
       {!embedded ? <BackLink href="/albums" label="返回相簿" /> : null}

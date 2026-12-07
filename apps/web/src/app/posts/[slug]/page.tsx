@@ -99,7 +99,7 @@ export default async function PostPage({ params }: PostPageProps) {
           aria-hidden="true"
         />
       ) : null}
-    <main className={`${hasToc ? "shell article-shell article-shell-with-toc" : "shell article-shell"} ${readingStyles.scope}`}>
+    <main className={`shell shell-with-back-link article-shell${hasToc ? " article-shell-with-toc" : ""} ${readingStyles.scope}`}>
       {/* A sibling of the glass surface keeps the fixed line outside its backdrop-filter containing block. */}
       <div className={readingStyles.progress} aria-hidden="true" />
       <ArticleAnchors />

@@ -263,7 +263,8 @@ export function SortableGrid({ section, items, label, className, listRef, listPr
   return <>
     {error ? <p className="sortable-error" role="alert">{error}</p> : null}
     {sortable ? <p className="visually-hidden" role="status">{announcement}</p> : null}
-    <ol {...listProps} ref={list} className={className} aria-label={label} data-sorting={dragging !== null ? "" : undefined}>
+    <ol {...listProps} ref={list} className={className} aria-label={label}
+      data-sortable={sortable ? "" : undefined} data-sorting={dragging !== null ? "" : undefined}>
       {order.map(id => {
         const item = byId.get(id);
         if (!item) return null;

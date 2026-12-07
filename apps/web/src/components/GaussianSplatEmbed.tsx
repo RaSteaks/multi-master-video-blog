@@ -75,6 +75,11 @@ export function GaussianSplatEmbed({ config }: GaussianSplatEmbedProps) {
     }
   };
 
+  // The toolbar only mounts after activation; iPhone and policy-restricted embeds
+  // can render the scene even when ordinary elements cannot enter fullscreen.
+  const canFullscreen = active && document.fullscreenEnabled &&
+    typeof document.documentElement.requestFullscreen === "function";
+
   const progressPercent = Math.round(
     Math.min(1, Math.max(0, renderState.progress || 0)) * 100,
   );
@@ -167,14 +172,16 @@ export function GaussianSplatEmbed({ config }: GaussianSplatEmbedProps) {
         {active && renderState.phase !== "error" ? (
           <div className="gaussian-splat-toolbar">
             <span>拖动旋转 · 右键拖动平移 · 滚轮缩放</span>
-            <button
-              type="button"
-              onClick={toggleFullscreen}
-              aria-label={isFullscreen ? "退出全屏" : "全屏查看"}
-            >
-              <FullscreenIcon active={isFullscreen} />
-              <span>{isFullscreen ? "退出全屏" : "全屏"}</span>
-            </button>
+            {canFullscreen && (
+              <button
+                type="button"
+                onClick={toggleFullscreen}
+                aria-label={isFullscreen ? "退出全屏" : "全屏查看"}
+              >
+                <FullscreenIcon active={isFullscreen} />
+                <span>{isFullscreen ? "退出全屏" : "全屏"}</span>
+              </button>
+            )}
           </div>
         ) : null}
       </div>

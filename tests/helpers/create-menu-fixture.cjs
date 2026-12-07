@@ -9,11 +9,11 @@ const { startS3Fixture } = require("./s3-fixture.cjs");
 const { createOssObjects } = require("../../apps/api/src/object-storage.cjs");
 const busboy = require("busboy");
 const sharp = require("sharp");
-const root = path.resolve(__dirname, "../..");
+const repoRoot = path.resolve(__dirname, "../..");
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /** Real Next rewrites/API with a disposable CMS, ports and media tree. */
-async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 18062, webPort = 13002, production = false, turbopack = false, showDrafts = false, oss = false, beforeCmsRead } = {}) {
+async function startFixture({ root = repoRoot, name = "create-menu", cmsPort = 18057, apiPort = 18062, webPort = 13002, production = false, turbopack = false, showDrafts = false, oss = false, beforeCmsRead } = {}) {
   const output = path.join(root, "test-results", name);
   const cmsUrl = `http://127.0.0.1:${cmsPort}`;
   const apiUrl = `http://127.0.0.1:${apiPort}`;
@@ -275,7 +275,7 @@ async function startFixture({ name = "create-menu", cmsPort = 18057, apiPort = 1
       DIRECTUS_EMAIL: "", DIRECTUS_PASSWORD: "", CMS_RUNTIME_ONLY: "true", RESOURCE_PROFILE: "low-2gb",
     };
     if (production) {
-      const build = start("build", [require.resolve("next/dist/bin/next"), "build", "apps/web"], webEnv);
+      const build = start("build", ["node_modules/next/dist/bin/next", "build", "apps/web"], webEnv);
       const code = await new Promise(resolve => build.once("exit", resolve));
       if (code !== 0) throw new Error(`Production fixture build failed (${code}); see ${path.join(output, "build.log")}`);
     }

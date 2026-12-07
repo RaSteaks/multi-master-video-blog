@@ -31,6 +31,7 @@ export default async function PostsPage({
             return { id: post.id, title: post.title, content: (
               <Link
                 className="content-card content-card--whole-cover"
+                data-coverless={cover ? undefined : ""}
                 href={`/posts/${post.slug}`}
                 aria-label={[post.title, post.category, date].filter(Boolean).join("，")}
               >

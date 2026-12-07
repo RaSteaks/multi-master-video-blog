@@ -25,13 +25,15 @@ describe("capability-based initial master selection", () => {
     const env = environment({ canPlayType: type => type.includes("dvh1") ? "" : "probably" });
     expect(await selectAutomaticMaster([sdr, hdr, dv], env, new AbortController().signal)).toBe(hdr);
   });
-  it("uses SDR for SDR displays, unknown support, decode errors, or unsmooth decoding", async () => {
-    for (const env of [environment({ hdrDisplay: false }), environment({ decodingInfo: undefined }),
-      environment({ decodingInfo: async () => { throw new Error("unsupported"); } }),
-      environment({ decodingInfo: async () => ({ supported: true, smooth: false }) }),
-      environment({ manifest: async () => { throw new Error("offline"); } })]) {
-      expect(await selectAutomaticMaster([hdr, sdr], env, new AbortController().signal)).toBe(sdr);
-    }
+  it.each([
+    ["the display is SDR", { hdrDisplay: false }],
+    ["the decoding API is absent", { decodingInfo: undefined }],
+    ["the decoding API rejects", { decodingInfo: async () => { throw new Error("unsupported"); } }],
+    ["the codec is unsupported", { decodingInfo: async () => ({ supported: false, smooth: true }) }],
+    ["decoding would stutter", { decodingInfo: async () => ({ supported: true, smooth: false }) }],
+    ["the manifest is unavailable", { manifest: async () => { throw new Error("offline"); } }],
+  ] satisfies [string, Partial<PlaybackEnvironment>][])("selects SDR when %s", async (_reason, patch) => {
+    expect(await selectAutomaticMaster([hdr, sdr], environment(patch), new AbortController().signal)).toBe(sdr);
   });
   it("never treats generic HEVC as Dolby and uses the same native/MSE path as playback", () => {
     expect(hdrConfiguration(dv, manifest.replace(/,SUPPLEMENTAL-CODECS="[^"]*"/, ""), environment())).toBeNull();
@@ -66,27 +68,23 @@ describe("capability-based initial master selection", () => {
     expect(await selectAutomaticMaster([quarantined], env, new AbortController().signal)).toBeUndefined();
     expect(manifest).not.toHaveBeenCalled();
   });
-  it("still falls back to SDR on cancellation when several masters exist", async () => {
-    const controller = new AbortController(); controller.abort();
-    expect(await selectAutomaticMaster([hdr, sdr], environment(), controller.signal)).toBe(sdr);
-  });
-  it("times out a hung capability query instead of blocking fallback", async () => {
-    vi.useFakeTimers();
-    try {
-      const selection = selectAutomaticMaster([hdr, sdr], environment({ decodingInfo: () => new Promise(() => {}) }), new AbortController().signal);
-      await vi.advanceTimersByTimeAsync(1600);
-      expect(await selection).toBe(sdr);
-    } finally { vi.useRealTimers(); }
-  });
-  it("retains custom SDR fallback when capability detection times out or is cancelled", async () => {
-    const custom = { ...master(4, "custom"), is_default: true, hls_video_range: "SDR" };
-    const controller = new AbortController(); controller.abort();
-    expect(await selectAutomaticMaster([hdr, custom], environment(), controller.signal)).toBe(custom);
-    vi.useFakeTimers();
-    try {
-      const selection = selectAutomaticMaster([hdr, custom], environment({ decodingInfo: () => new Promise(() => {}) }), new AbortController().signal);
-      await vi.advanceTimersByTimeAsync(1600);
-      expect(await selection).toBe(custom);
-    } finally { vi.useRealTimers(); }
+  describe.each([
+    { name: "standard SDR", fallback: sdr },
+    { name: "custom SDR", fallback: { ...master(4, "custom"), is_default: true, hls_video_range: "SDR" } },
+  ])("$name fallback", ({ fallback }) => {
+    it("selects the fallback when detection is cancelled", async () => {
+      const signal = AbortSignal.abort();
+      expect(await selectAutomaticMaster([hdr, fallback], environment(), signal)).toBe(fallback);
+    });
+
+    it("selects the fallback when the decoding API never settles", async () => {
+      vi.useFakeTimers();
+      try {
+        const env = environment({ decodingInfo: () => new Promise(() => {}) });
+        const selection = selectAutomaticMaster([hdr, fallback], env, new AbortController().signal);
+        await vi.advanceTimersByTimeAsync(1600);
+        expect(await selection).toBe(fallback);
+      } finally { vi.useRealTimers(); }
+    });
   });
 });

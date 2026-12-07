@@ -889,21 +889,21 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
 }
 
 /* No gutter: reserve a row above the content so the button never overlaps the TOC or lists.
-   :has() outranks the later .shell padding overrides, so every breakpoint is restated here. */
+   Keep the modifier more specific than the later responsive .shell padding rules. */
 @media (max-width: 1399px) {
-  .shell:has(> .back-link) {
+  .shell.shell-with-back-link {
     padding-top: 86px;
   }
 }
 
 @media (max-width: 960px) {
-  .shell:has(> .back-link) {
+  .shell.shell-with-back-link {
     padding-top: 74px;
   }
 }
 
 @media (max-width: 640px) {
-  .shell:has(> .back-link) {
+  .shell.shell-with-back-link {
     padding-top: 62px;
   }
 
@@ -7458,11 +7458,11 @@ body:has(main[data-route-status]) .create-menu {
   }
 
   /* A coverless article or video already has its full title in the link. */
-  .content-card-media:has(> .media-placeholder) {
+  .content-card[data-coverless] > .content-card-media {
     display: none;
   }
 
-  .content-grid li:has(> .sort-handle) .content-card:has(.media-placeholder) .content-card-copy {
+  .content-grid[data-sortable] .content-card[data-coverless] > .content-card-copy {
     padding-inline-end: 64px;
   }
 

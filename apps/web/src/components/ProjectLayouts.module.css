@@ -31,9 +31,9 @@
 .layoutOption small { overflow: hidden; color: var(--text-secondary); font-size: .75rem; line-height: 1.45; text-overflow: ellipsis; white-space: nowrap; }
 /* Only the chosen layout explains itself, which keeps seven options short. */
 .layoutOption small { display: none; }
-.layoutOption:has(input:checked) small { display: block; white-space: normal; }
+.layoutOption[data-selected] small { display: block; white-space: normal; }
 .layoutOption:hover { background: var(--surface-overlay); }
-.layoutOption:has(input:checked) { border-color: var(--accent-readable); background: var(--surface-raised); }
+.layoutOption[data-selected] { border-color: var(--accent-readable); background: var(--surface-raised); }
 .layoutOption:has(input:focus-visible) { outline: 2px solid var(--accent-readable); outline-offset: 2px; }
 .layoutOptions:disabled .layoutOption { cursor: not-allowed; opacity: .55; }
 .layoutSavedTag { padding: 2px 6px; border: 1px solid var(--line-light); border-radius: var(--radius-sm); color: var(--text-secondary); font-size: .75rem; white-space: nowrap; }

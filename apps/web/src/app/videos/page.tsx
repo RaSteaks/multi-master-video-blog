@@ -36,6 +36,7 @@ export default async function VideosPage({
             return { id: video.id, title: video.title, content: (
               <Link
                 className="content-card"
+                data-coverless={cover ? undefined : ""}
                 href={`/videos/${video.slug}`}
                 aria-label={`${video.title}，${masterCount ? `${masterCount} 个母版：${formats.join("、")}` : video.masters?.length ? "母版处理中" : "还没有母版"}`}
               >

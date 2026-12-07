@@ -75,7 +75,7 @@ export function ProjectLayoutPanel({ layout, saved, unavailable, onChange, onSav
     </p>
     <fieldset className={styles.layoutOptions} disabled={busy}>
       <legend className="visually-hidden">选择展示布局</legend>
-      {PROJECT_LAYOUTS.map(option => <label key={option.value} className={styles.layoutOption}>
+      {PROJECT_LAYOUTS.map(option => <label key={option.value} className={styles.layoutOption} data-selected={layout === option.value ? "" : undefined}>
         <input type="radio" name="project-layout" value={option.value} checked={layout === option.value}
           onChange={() => choose(option.value)} />
         <span><strong>{option.label}</strong><small>{option.description}</small></span>
