@@ -28,7 +28,7 @@ function useModal(ref: RefObject<HTMLDialogElement | null>) {
 
 /** Shared native modal: browser focus containment, scroll ownership and an explicit exit. */
 export function SiteDialog({ title, children, onRequestClose, className = "", actions, closeLabel = "关闭", wide = false }: {
-  title: string; children: ReactNode; onRequestClose: () => void; className?: string;
+  title: string; children?: ReactNode; onRequestClose: () => void; className?: string;
   actions?: ReactNode; closeLabel?: string; wide?: boolean;
 }) {
   const ref = useRef<HTMLDialogElement>(null);

@@ -15,6 +15,7 @@ export type AssetPreset =
   | "content-card"
   | "content-hero"
   | "post-card"
+  | "portfolio-screen"
   | "site-background"
   | "site-background-thumb";
 

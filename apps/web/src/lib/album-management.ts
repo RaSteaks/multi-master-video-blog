@@ -23,7 +23,9 @@ export type ManagedPhoto = {
   filmFrameFormat: string | null;
   renditions: Array<{
     id: number;
-    kind: "sdr" | "pq" | "hlg";
+    kind: "sdr" | "pq" | "hlg" | "custom";
+    versionName?: string | null;
+    tags?: string[] | null;
     file: string;
     transfer: string | null;
     primaries: string | null;
@@ -124,6 +126,11 @@ function indexFiles<T extends NamedFile>(
   return result;
 }
 
+/** A response the API sent back; anything else (offline, timeout) is a plain Error. */
+export class AlbumRequestError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) { super(message); }
+}
+
 export async function albumApiRequest<T>(
   pathname: string,
   token: string,
@@ -144,14 +151,16 @@ export async function albumApiRequest<T>(
     cache: "no-store",
   });
   const payload = (await response.json().catch(() => null)) as
-    | (T & { error?: string; message?: string })
+    | (T & { error?: string; message?: string; code?: string })
     | null;
   if (!response.ok) {
     observeAuthorResponse(response.status, token);
-    throw new Error(
+    throw new AlbumRequestError(
       payload?.error ||
         payload?.message ||
         `相簿接口请求失败（${response.status}）。`,
+      response.status,
+      payload?.code,
     );
   }
   if (!payload) {
@@ -220,4 +229,15 @@ export async function fetchManagedAlbums(token: string) {
 export async function fetchManagedAlbum(token: string, id: number, signal?: AbortSignal) {
   const response = await albumApiRequest<{ album: ManagedAlbum }>(`/api/albums/${id}/manage`, token, { signal });
   return response.album;
+}
+
+export type ManagedAlbumResponse = { album: ManagedAlbum; home: number[] | null; homeError?: string };
+
+/** The workspace's one read: the album with drafts, plus its homepage choice.
+ * A draft album has no public page, so it is found by its address instead. */
+export function fetchAlbumWorkspace(token: string, album: { id: number } | { slug: string }, signal?: AbortSignal) {
+  const path = "id" in album
+    ? `/api/albums/${album.id}/manage`
+    : `/api/albums/manage?slug=${encodeURIComponent(album.slug)}`;
+  return albumApiRequest<ManagedAlbumResponse>(path, token, { signal });
 }

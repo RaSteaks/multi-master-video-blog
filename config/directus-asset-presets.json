@@ -81,6 +81,15 @@
     "format": "webp"
   },
   {
+    "key": "portfolio-screen",
+    "fit": "inside",
+    "width": 2560,
+    "height": 2560,
+    "quality": 86,
+    "withoutEnlargement": true,
+    "format": "webp"
+  },
+  {
     "key": "site-background",
     "fit": "cover",
     "width": 1920,

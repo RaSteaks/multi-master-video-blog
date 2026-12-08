@@ -1,10 +1,12 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useDroppedFiles } from "@/lib/dropped-files";
-import { canAuthorize, useAuthorSession } from "@/lib/author-session";
+import { canAuthorize, signIn, useAuthorSession } from "@/lib/author-session";
 import { AuthorCredential } from "@/components/AuthorCredential";
+import { DraftAlbumLinks } from "@/components/DraftAlbumLinks";
 import { ImageLibraryProvider, RemoteImageGallery } from "./RemoteImageGallery";
 import { imageUsageText, type ImageUsage } from "@/lib/image-library";
 import {
@@ -21,12 +23,10 @@ import {
 import {
   albumApiRequest,
   fetchManagedAlbums,
-  fetchManagedAlbum,
   pairAlbumFileSelections,
   uploadAlbumFormData,
   type ManagedAlbum,
 } from "@/lib/album-management";
-import { ManagedAlbumGallery } from "@/components/AlbumGallery";
 import {
   FileDropZone,
   MAX_FILE_BYTES,
@@ -54,7 +54,7 @@ type AlbumOption = {
   published: boolean;
 };
 
-type AlbumDialogName = "create" | "upload" | "film" | "manage" | null;
+type AlbumDialogName = "create" | "upload" | "film" | null;
 
 const FILM_SCAN_ENABLED = process.env.NODE_ENV !== "production";
 
@@ -82,10 +82,6 @@ export function AlbumsToolbar({
   );
   const [loadingAlbums, setLoadingAlbums] = useState(false);
   const [notice, setNotice] = useState("");
-  const [managerError, setManagerError] = useState("");
-  const [managedAlbumId, setManagedAlbumId] = useState<number | null>(null);
-  const managerLoad = useRef<AbortController | null>(null);
-  useEffect(() => () => managerLoad.current?.abort(), []);
 
   async function loadManaged() {
     if (!canAuthorize(token)) {
@@ -119,28 +115,17 @@ export function AlbumsToolbar({
   }
 
   function closeDialog() {
-    managerLoad.current?.abort();
     setLoadingAlbums(false);
     setDialog(null);
     if (!clearDialogQuery()) router.refresh();
   }
-
-  function updateManagedAlbum(updated: ManagedAlbum) {
-    setManagedAlbums((current) =>
-      current?.map((album) => (album.id === updated.id ? updated : album)) ?? [
-        updated,
-      ],
-    );
-  }
-
-  const managedAlbum =
-    managedAlbums?.find((album) => album.id === managedAlbumId) ?? null;
 
   return (
     <div className="album-toolbar">
       <p className="album-toolbar-status" aria-live="polite">
         {notice}
       </p>
+      <DraftAlbumLinks />
 
       {dialog === "create" ? (
         <AlbumModal title="新建相簿" onClose={closeDialog}>
@@ -151,10 +136,10 @@ export function AlbumsToolbar({
               setManagedAlbums((current) =>
                 current ? [album, ...current] : current,
               );
-              // Clearing ?dialog= already navigates to the refreshed list. A
-              // simultaneous refresh can replay the old query and reopen it.
-              setNotice(`相簿“${album.title}”已创建。`);
-              closeDialog();
+              // Continue in the new album's workspace, where its first photos
+              // are uploaded. Replacing keeps Back from reopening this dialog.
+              setDialog(null);
+              router.replace(`/albums/${encodeURIComponent(album.slug)}?manage`);
             }}
           />
         </AlbumModal>
@@ -166,7 +151,6 @@ export function AlbumsToolbar({
           onClose={closeDialog}
           wide
         >
-          <FormFeedback error={managerError} />
           <UploadAlbumPhotosForm
             publicAlbums={albums}
             managedAlbums={managedAlbums}
@@ -176,22 +160,6 @@ export function AlbumsToolbar({
             loadManaged={loadManaged}
             onManagedAlbums={setManagedAlbums}
             onCompleted={completed}
-            onOpenManager={async (albumId) => {
-              // Keep the current dialog and its values until selected details arrive.
-              managerLoad.current?.abort();
-              const controller = new AbortController();
-              managerLoad.current = controller;
-              setManagerError("");
-              setLoadingAlbums(true);
-              try {
-                const album = await fetchManagedAlbum(token, albumId, controller.signal);
-                if (controller.signal.aborted) return;
-                updateManagedAlbum(album);
-                clearDialogQuery(); setManagedAlbumId(albumId); setDialog("manage");
-              } catch (cause) {
-                if (!controller.signal.aborted) setManagerError(cause instanceof Error ? cause.message : "相簿载入失败，请重试。");
-              } finally { if (managerLoad.current === controller) setLoadingAlbums(false); }
-            }}
           />
         </AlbumModal>
       ) : null}
@@ -211,26 +179,6 @@ export function AlbumsToolbar({
         </AlbumModal>
       ) : null}
 
-      {dialog === "manage" ? (
-        <AlbumModal
-          title="管理相簿"
-          onClose={closeDialog}
-          wide
-        >
-          {managedAlbum ? (
-            <ManagedAlbumGallery
-              key={managedAlbum.id}
-              album={managedAlbum}
-              token={token}
-              onAlbumChange={updateManagedAlbum}
-            />
-          ) : (
-            <p className="album-inline-note" role="status">
-              管理相簿尚未载入，请返回“上传照片”并先验证管理员令牌。
-            </p>
-          )}
-        </AlbumModal>
-      ) : null}
     </div>
   );
 }
@@ -293,10 +241,12 @@ function TokenField({
   token,
   setToken,
   errorId,
+  hint = "仅保存在当前页面组件内，不会写入浏览器存储。",
 }: {
   token: string;
   setToken: (value: string) => void;
   errorId?: string;
+  hint?: string;
 }) {
   const author = useAuthorSession();
   return (
@@ -312,7 +262,7 @@ function TokenField({
         aria-invalid={Boolean(errorId) || undefined}
         aria-describedby={errorId}
       />
-      <small>仅保存在当前页面组件内，不会写入浏览器存储。</small>
+      <small>{hint}</small>
     </label></AuthorCredential>
   );
 }
@@ -362,10 +312,16 @@ function CreateAlbumForm({
     }
     setBusy(true);
     try {
+      // Both public and draft creations continue on a session-backed workspace.
+      // Establish that session before creating a record the next page needs to read.
+      if (token.trim()) {
+        await signIn(token.trim());
+        setToken("");
+      }
       const response = await albumApiRequest<{
         status: string;
         album: ManagedAlbum;
-      }>("/api/albums", token, {
+      }>("/api/albums", "", {
         method: "POST",
         body: JSON.stringify({ title, slug: slug || undefined, description, published }),
       });
@@ -379,7 +335,8 @@ function CreateAlbumForm({
 
   return (
     <form className="album-form" onSubmit={submit} noValidate>
-      <TokenField token={token} errorId={error?.field === "token" ? errorId : undefined} setToken={(value) => {
+      <TokenField token={token} hint="手动输入的令牌用于登录作者工作区，随后创建相簿。"
+        errorId={error?.field === "token" ? errorId : undefined} setToken={(value) => {
         setToken(value);
         clearError("token");
       }} />
@@ -460,7 +417,6 @@ function UploadAlbumPhotosForm({
   loadManaged,
   onManagedAlbums,
   onCompleted,
-  onOpenManager,
 }: {
   publicAlbums: AlbumOption[];
   managedAlbums: ManagedAlbum[] | null;
@@ -470,10 +426,11 @@ function UploadAlbumPhotosForm({
   loadManaged: () => Promise<ManagedAlbum[]>;
   onManagedAlbums: (albums: ManagedAlbum[]) => void;
   onCompleted: (message: string) => void;
-  onOpenManager: (albumId: number) => void;
 }) {
   const options = managedAlbums ?? publicAlbums;
-  useAuthorSession();
+  // Render from the subscribed snapshot, not the module value: a session that
+  // resolves before this dialog hydrates must not leave the server's disabled state.
+  const author = useAuthorSession();
   const [albumId, setAlbumId] = useState(
     options[0] ? String(options[0].id) : "",
   );
@@ -526,9 +483,7 @@ function UploadAlbumPhotosForm({
     return errors;
   }, [hdrFiles, pairing.errors, pairing.pairs.length, sdrFiles]);
 
-  const selectedManagedAlbum = managedAlbums?.find(
-    (album) => String(album.id) === albumId,
-  );
+  const selectedAlbum = options.find((album) => String(album.id) === albumId);
 
   async function revealManagedAlbums() {
     setError("");
@@ -638,7 +593,7 @@ function UploadAlbumPhotosForm({
           <button
             className="album-text-button"
             type="button"
-            disabled={loadingAlbums || !canAuthorize(token)}
+            disabled={loadingAlbums || !canAuthorize(token, "upload", author)}
             onClick={revealManagedAlbums}
           >
             {loadingAlbums ? "正在验证…" : "验证令牌并加载草稿"}
@@ -649,27 +604,14 @@ function UploadAlbumPhotosForm({
         ) : null}
       </section>
 
-      {selectedManagedAlbum ? (
-        <div className="album-managed-selection">
-          <AlbumSettings
-            key={selectedManagedAlbum.id}
-            album={selectedManagedAlbum}
-            token={token}
-            onSaved={async () => {
-              onManagedAlbums(await loadManaged());
-              onCompleted("相簿设置已更新。");
-            }}
-          />
-          <button
-            className="album-action-button"
-            type="button"
-            onClick={() => onOpenManager(selectedManagedAlbum.id)}
-            disabled={loadingAlbums}
-            aria-busy={loadingAlbums}
-          >
-            管理照片、封面与顺序
-          </button>
-        </div>
+      {selectedAlbum ? (
+        <p className="album-inline-note">
+          要改标题、封面、顺序或首页展示，请到
+          <Link href={`/albums/${encodeURIComponent(selectedAlbum.slug)}?manage`}>
+            “{selectedAlbum.title}”的管理页面
+          </Link>
+          。
+        </p>
       ) : null}
 
       <div className="album-drop-grid">
@@ -757,95 +699,6 @@ function UploadAlbumPhotosForm({
       </button>
     </form>
     </ImageLibraryProvider>
-  );
-}
-
-function AlbumSettings({
-  album,
-  token,
-  onSaved,
-}: {
-  album: ManagedAlbum;
-  token: string;
-  onSaved: () => Promise<void>;
-}) {
-  const [title, setTitle] = useState(album.title);
-  const [description, setDescription] = useState(album.description);
-  const [published, setPublished] = useState(album.published);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-
-  async function save() {
-    setBusy(true);
-    setMessage("");
-    try {
-      await albumApiRequest(`/api/albums/${album.id}`, token, {
-        method: "PATCH",
-        body: JSON.stringify({ title, description, published }),
-      });
-      await onSaved();
-      setMessage("设置已保存。");
-    } catch (cause) {
-      setMessage(cause instanceof Error ? cause.message : "保存失败。");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <details className="album-settings">
-      <summary>编辑所选相簿设置</summary>
-      <div className="album-settings-body">
-        <div className="album-form-grid">
-          <label className="album-field">
-            <span>标题</span>
-            <input
-              value={title}
-              onChange={(event) => setTitle(event.target.value)}
-              maxLength={200}
-              required
-            />
-          </label>
-          <label className="album-field">
-            <span>Slug（创建后只读）</span>
-            <input value={album.slug} readOnly />
-          </label>
-        </div>
-        <label className="album-field">
-          <span>说明</span>
-          <textarea
-            className="resize-none"
-            value={description}
-            onChange={(event) => setDescription(event.target.value)}
-            maxLength={5000}
-            rows={3}
-          />
-        </label>
-        <div className="album-settings-footer">
-          <label className="album-switch album-switch--compact">
-            <input
-              type="checkbox"
-              checked={published}
-              onChange={(event) => setPublished(event.target.checked)}
-            />
-            <span>
-              <strong>{published ? "已发布" : "草稿"}</strong>
-            </span>
-          </label>
-          <button
-            className="album-text-button"
-            type="button"
-            disabled={busy || !title.trim()}
-            onClick={save}
-          >
-            {busy ? "保存中…" : "保存相簿设置"}
-          </button>
-        </div>
-        <p className="album-inline-note" aria-live="polite">
-          {message}
-        </p>
-      </div>
-    </details>
   );
 }
 

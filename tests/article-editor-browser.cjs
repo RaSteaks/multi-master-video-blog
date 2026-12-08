@@ -236,9 +236,14 @@ async function main(fixture) {
       // Reverse direction in the same production fixture: the other original
       // now exists only through the draft article, under its original filename.
       const album = fixture.collections.albums[0];
+      // Album management uses the author sign-in; the album page no longer asks for a token.
+      await page.goto(`${fixture.url}/albums/${album.slug}`, { waitUntil: "networkidle" });
+      await page.keyboard.press("Control+Alt+Shift+L");
+      const signIn = page.getByRole("dialog", { name: "作者登录", exact: true });
+      await signIn.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
+      await signIn.getByRole("button", { name: "登录", exact: true }).click();
+      await signIn.waitFor({ state: "hidden" });
       await page.goto(`${fixture.url}/albums/${album.slug}?action=upload`, { waitUntil: "networkidle" });
-      await page.getByLabel("管理员令牌", { exact: true }).fill(fixture.token);
-      await page.getByRole("button", { name: "进入管理模式", exact: true }).click();
       const uploader = page.locator(".album-photo-uploader");
       const albumGallery = uploader.getByRole("region", { name: "远程图库" });
       await albumGallery.getByRole("img").first().waitFor();

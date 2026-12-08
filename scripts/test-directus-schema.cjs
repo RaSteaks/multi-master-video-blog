@@ -8,6 +8,7 @@ const { assertManagedAssetPresets } = require("./directus-asset-presets.cjs");
 const expectedTables = {
   directus_files: ["id", "image_fingerprint", "article_upload", "article_origin"],
   site_settings: [
+    "home_portfolio",
     "id",
     "background_image",
     "background_blur",
@@ -151,7 +152,7 @@ const expectedTables = {
     "recommended_process", "parameters", "built_in", "created_at", "updated_at"
   ],
   album_photo_renditions: [
-    "id", "photo_id", "film_scan_frame_id", "kind", "file", "transfer",
+    "id", "photo_id", "film_scan_frame_id", "kind", "file", "version_name", "tags", "transfer",
     "primaries", "bit_depth", "is_default", "created_at"
   ],
   analytics_events: [

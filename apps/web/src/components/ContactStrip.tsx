@@ -78,8 +78,11 @@ export function ContactStrip({ frames }: { frames: ContactFrame[] }) {
 
   useEffect(() => {
     const visible = new Set<string>();
-    const budget = observeBudget(limit => frames.filter(frame => visible.has(frame.key))
-      .slice(-limit).map(frame => frame.key));
+    // Live previews stay as they are while the strip slides away; they stop once
+    // the works cover the page and start again after the strip has settled back.
+    const budget = observeBudget(limit => ["showing", "returning"].includes(document.documentElement.dataset.portfolio ?? "")
+      ? [] : frames.filter(frame => visible.has(frame.key)).slice(-limit).map(frame => frame.key));
+    document.addEventListener("portfolio-mode", budget.apply);
     const observer = new IntersectionObserver(entries => {
       for (const entry of entries) {
         const key = (entry.target as HTMLElement).dataset.previewKey ?? "";
@@ -90,6 +93,7 @@ export function ContactStrip({ frames }: { frames: ContactFrame[] }) {
     trackRef.current?.querySelectorAll("[data-preview-key]").forEach(frame => observer.observe(frame));
     return () => {
       observer.disconnect();
+      document.removeEventListener("portfolio-mode", budget.apply);
       budget.disconnect();
     };
   }, [frames, observeBudget]);

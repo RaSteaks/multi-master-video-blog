@@ -170,14 +170,15 @@ async function main() {
 
     await page.goto(`${fixture.url}/albums/fixture-album`, { waitUntil: "networkidle" });
     await tools.click();
-    assert.equal(await menu.locator(".action-menu-item").first().getAttribute("aria-label"), "上传到此相簿");
+    assert.deepEqual(await menu.locator(".action-menu-item").evaluateAll(items => items.slice(0, 2).map(item => item.getAttribute("aria-label"))),
+      ["管理此相簿", "上传到此相簿"]);
     await menu.getByRole("link", { name: "上传到此相簿", exact: true }).click();
-    await page.getByLabel("相簿管理模式", { exact: true }).waitFor();
-    await page.waitForURL(`${fixture.url}/albums/fixture-album`);
+    // Signed in, the album opens straight into its workspace; no second credential step.
+    await page.getByRole("region", { name: "相簿管理", exact: true }).waitFor();
+    await page.waitForURL(`${fixture.url}/albums/fixture-album?manage`);
     await page.waitForLoadState("networkidle");
-    pass("album-specific first action opens its upload/verification panel and clears action query");
+    pass("album-specific upload opens the workspace with its uploader and rewrites the action to ?manage");
 
-    await page.getByRole("button", { name: "进入管理模式", exact: true }).click();
     const uploader = page.locator(".album-photo-uploader");
     await uploader.waitFor();
     for (const [index, file] of [
@@ -195,7 +196,7 @@ async function main() {
       await zone.getByText("已选择 1 个文件", { exact: true }).waitFor();
       await uploader.getByText(file.name, { exact: true }).waitFor();
       await page.waitForLoadState("networkidle");
-      assert.equal(page.url(), `${fixture.url}/albums/fixture-album`);
+      assert.equal(page.url(), `${fixture.url}/albums/fixture-album?manage`);
       assert.equal(await page.locator(".author-drop-layer").count(), 0);
     }
     await uploader.getByRole("heading", { name: "1 张 SDR · 1 组 HDR", exact: true }).waitFor();
@@ -306,7 +307,10 @@ async function main() {
       createAlbum.click(),
     ]);
     assert.equal(created.status(), 201, await created.text());
-    await createDialog.waitFor({ state: "hidden" }); await page.waitForURL(`${fixture.url}/albums`); await page.waitForLoadState("networkidle");
+    // A new album continues in its own workspace, ready for its first photos.
+    const createdSlug = (await created.json()).album.slug;
+    await createDialog.waitFor({ state: "hidden" }); await page.waitForURL(`${fixture.url}/albums/${createdSlug}?manage`);
+    await page.getByRole("region", { name: "相簿管理", exact: true }).waitFor(); await page.waitForLoadState("networkidle");
 
     await page.goto(`${fixture.url}/albums?dialog=film`, { waitUntil: "networkidle" });
     const filmDialog = page.getByRole("dialog", { name: "导入胶片扫描", exact: true });
@@ -356,7 +360,7 @@ async function main() {
 
     const uploadedAlbum = fixture.collections.albums.find(album => album.id === fixture.collections.album_photos[0].album_id);
     await page.goto(`${fixture.url}/albums/${uploadedAlbum.slug}?action=upload`, { waitUntil: "networkidle" });
-    await page.getByRole("button", { name: "进入管理模式", exact: true }).click();
+    await uploader.waitFor();
     await uploader.locator('.album-drop-zone input[type="file"]').first().setInputFiles({ name: "renamed-photo.png", mimeType: "image/png", buffer: png });
     await uploader.getByRole("status", { name: "renamed-photo.png 的图库核对结果" }).filter({ hasText: "图库已有相同原图" }).waitFor();
     assert.equal(fixture.collections.album_photos.length, 1);

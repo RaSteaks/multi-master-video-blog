@@ -1,0 +1,104 @@
+/* Touch browsers: no grey tap flash, no long-press image menu, no double-tap zoom delay. */
+.trigger, .floating {
+  -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none;
+  touch-action: manipulation;
+}
+/* The loading arc sits outside the circle, so the avatar clips its own image instead. */
+.trigger { padding: 0; cursor: pointer; position: relative; font-family: inherit; }
+.trigger:global(.profile-avatar) { overflow: visible; }
+.trigger > * { border-radius: 50%; }
+.trigger:active > * { scale: .96; }
+.trigger > * { transition: scale var(--motion-control-duration) var(--motion-ease); }
+.trigger[aria-busy=true]::after {
+  content: ""; position: absolute; inset: -4px; border-radius: 50%; border: 2px solid transparent; pointer-events: none;
+  border-top-color: currentColor; animation: spin 1s linear infinite, loadingIn 180ms ease-out;
+}
+/* The ring follows the last input: none after a click, always after a key press. */
+.trigger[data-input=pointer]:focus-visible { outline: none; }
+.trigger[data-input=keyboard]:focus { outline: 2px solid var(--accent); outline-offset: 3px; }
+@keyframes loadingIn { from { opacity: 0; } to { opacity: 1; } }
+@keyframes spin { to { rotate: 1turn; } }
+.notice { position: absolute; left: 50%; top: 8px; transform: translateX(-50%); width: max-content;
+  max-width: 94%; font-size: .8rem; background: var(--surface-raised); border-radius: 12px; padding: .2em .8em; }
+.notice:empty { display: none; }
+.srOnly { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
+/* 100vw also covers a classic scrollbar gutter kept by scrollbar-gutter: stable;
+   100lvh covers the tallest mobile viewport, so toolbars never uncover an edge. */
+.artwork { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; height: 100lvh; z-index: -1; opacity: 0;
+  overflow: hidden; pointer-events: none; background: var(--background); }
+/* A work fills the screen when that hides at most a sixth of it; otherwise it is
+   shown whole over a blurred, darker copy of itself (lib/home-portfolio.ts). */
+.artwork > [data-slide] { position: absolute; inset: 0; overflow: hidden; }
+.artwork img { position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: cover; }
+/* Shown whole, the work stays inside the visible area even with mobile toolbars out. */
+.artwork [data-fit=whole] > [data-work] { height: 100vh; height: 100dvh; object-fit: contain; }
+.artwork [data-fill] { display: none; transform: scale(1.12); filter: blur(32px) brightness(.55) saturate(1.1); }
+.artwork [data-fit=whole] > [data-fill] { display: block; }
+.dialog { position: fixed; inset: 0; margin: 0; padding: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+  border: 0; overflow: hidden; background: transparent; color: inherit; overscroll-behavior: contain; touch-action: pinch-zoom; }
+.dialog::backdrop { background: transparent; }
+/* Docked: after the entry the glass waits in the lower-left corner, clear of the
+   work's subject, with the avatar faintly inside so it reads as the way home. */
+/* --dock-size must stay a plain px length: lib/portfolio-motion.ts reads it as a number
+   to work out --dock-scale. */
+.dialog { --dock-gap: 24px; --dock-size: 56px; --dock-left: max(var(--dock-gap), env(safe-area-inset-left));
+  --dock-bottom: max(var(--dock-gap), env(safe-area-inset-bottom)); }
+/* The box keeps the avatar's size and is scaled down from its lower-left corner, so the
+   avatar's letters, ring and photo shrink with it instead of spilling out of a smaller box. */
+.dialog[data-docked] .floating { top: auto !important; left: var(--dock-left) !important; bottom: var(--dock-bottom) !important;
+  transform-origin: 0 100%; transform: scale(var(--dock-scale, 1)); --ring: calc(1 / var(--dock-scale, 1));
+  --hit-x: 0px !important; --hit-y: 0px !important; }
+/* A drop shadow under a faded avatar reads as a smudge inside the glass. */
+.dialog[data-docked] .floating .face { opacity: .6 !important; box-shadow: none !important; }
+/* The work's caption and album sit beside the docked glass on a small dark glass pill,
+   legible on light and dark works without darkening the work itself. */
+.caption { position: absolute; left: calc(var(--dock-left) + var(--dock-size) + 12px); bottom: var(--dock-bottom);
+  display: grid; align-content: center; gap: 2px; box-sizing: border-box; min-height: var(--dock-size);
+  max-width: min(360px, calc(100vw - var(--dock-left) - var(--dock-size) - 12px - var(--dock-gap)));
+  padding: 8px 14px; border-radius: 16px; color: #fff; background: rgb(12 13 15 / .55);
+  -webkit-backdrop-filter: blur(14px) saturate(1.2); backdrop-filter: blur(14px) saturate(1.2);
+  opacity: 0; translate: -8px 0; pointer-events: none;
+  transition: opacity var(--motion-panel-duration, 260ms) var(--motion-ease), translate var(--motion-panel-duration, 260ms) cubic-bezier(.22,1,.36,1); }
+.dialog[data-docked] .caption { opacity: 1; translate: 0 0; }
+/* A work with neither title nor album has nothing to say, so no empty pill. */
+.dialog[data-docked] .caption[data-untitled] { opacity: 0; }
+.captionTitle, .captionAlbum { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; transition: opacity 200ms linear; }
+.captionTitle { font-size: .92rem; font-weight: 600; line-height: 1.3; }
+.captionAlbum { font-size: .75rem; line-height: 1.3; color: rgb(255 255 255 / .72); }
+.captionTitle:empty, .captionAlbum:empty { display: none; }
+.caption[data-changing] .captionTitle, .caption[data-changing] .captionAlbum { opacity: 0; }
+/* A hairline along the top edge, shown while the glass is docked. The faint dark track and
+   shadow keep the white line visible on a light work. */
+.countdown { position: absolute; top: 0; left: 0; right: 0; height: 2px; background: rgb(0 0 0 / .12); pointer-events: none;
+  opacity: 0; transition: opacity var(--motion-panel-duration, 260ms) var(--motion-ease); }
+.dialog[data-docked] .countdown { opacity: 1; }
+.countdown[hidden] { display: none; }
+.countdown > span { display: block; height: 100%; background: rgb(255 255 255 / .9); box-shadow: 0 0 3px rgb(0 0 0 / .4);
+  transform: scaleX(0); transform-origin: left center; }
+@media (max-width: 640px) { .dialog { --dock-gap: 16px; } }
+.floating { position: absolute; border-radius: 50%; border: 0; background: transparent; padding: 0; color: inherit; cursor: pointer; }
+.floating::after { content: ""; position: absolute; left: var(--hit-x, 0); top: var(--hit-y, 0); width: 44px; height: 44px; border-radius: 50%; }
+.floating:active > span { scale: .96; }
+.floating > span { transition: scale var(--motion-control-duration) var(--motion-ease); }
+/* --ring undoes the dock's scale so the keyboard ring keeps its width. */
+.floating:focus-visible, .dialog[data-input=keyboard] .floating:focus {
+  outline: calc(2px * var(--ring, 1)) solid white; box-shadow: 0 0 0 calc(4px * var(--ring, 1)) #232323; }
+.dialog[data-input=pointer] .floating:focus-visible { outline: none; box-shadow: none; }
+.floating .face, .glass { position: absolute; inset: 0; margin: 0; width: 100%; height: 100%; border-radius: 50%; pointer-events: none; }
+.floating .face { font-family: var(--font-sans); }
+.glass { --rim: .60; --rim-low: .20; --sheen: .35;
+  opacity: 0; border: 1px solid rgb(0 0 0 / .35);
+  background: radial-gradient(ellipse 46% 20% at 33% 13%, rgb(255 255 255 / var(--sheen)), transparent 92%), rgb(255 255 255 / .08);
+  -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px);
+  box-shadow: inset 1px 1px 1px rgb(255 255 255 / var(--rim)), inset -1px -1px 1px rgb(255 255 255 / var(--rim-low)), inset 0 -4px 10px rgb(0 0 0 / .12);
+  transition: box-shadow var(--motion-control-duration) var(--motion-ease); }
+/* Hover brightens the rim and highlight by about a fifth; touch screens keep no sticky hover. */
+@media (hover: hover) { .floating:hover .glass { --rim: .72; --rim-low: .24; --sheen: .42; } }
+:global(html[data-portfolio]) .trigger { visibility: hidden; }
+@media (max-width: 640px) { .glass { -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); } }
+@media (prefers-reduced-motion: reduce) {
+  /* A still half ring replaces the spinning arc. */
+  .trigger[aria-busy=true]::after { animation: loadingIn 100ms ease-out; border-right-color: currentColor; }
+  .trigger:active > *, .floating:active > span { scale: 1; }
+  .caption { translate: none; transition: opacity 100ms linear; }
+}

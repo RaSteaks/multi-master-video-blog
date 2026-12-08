@@ -176,7 +176,9 @@ export type AlbumPhoto = {
   film_frame_format: string | null;
   renditions?: Array<{
     id: number;
-    kind: "sdr" | "pq" | "hlg";
+    kind: "sdr" | "pq" | "hlg" | "custom";
+    version_name?: string | null;
+    tags?: string[] | null;
     file: DirectusFileId;
     transfer: string | null;
     primaries: string | null;
@@ -249,7 +251,7 @@ const ALBUM_DETAIL_FIELDS =
   "photos.alt_text,photos.hdr_transfer,photos.hdr_primaries,photos.hdr_bit_depth," +
   "photos.film_scan_frame_id,photos.film_stock,photos.film_process,photos.film_scanner," +
   "photos.film_frame_format,photos.renditions.id,photos.renditions.kind," +
-  "photos.renditions.file,photos.renditions.transfer,photos.renditions.primaries," +
+  "photos.renditions.file,photos.renditions.version_name,photos.renditions.tags,photos.renditions.transfer,photos.renditions.primaries," +
   "photos.renditions.bit_depth,photos.renditions.is_default," +
   "photos.published,photos.sort_order,photos.created_at,photos.updated_at";
 
@@ -647,6 +649,7 @@ export const getAlbum = cache(async (slug: string) => {
   const photos: AlbumPhoto[] = [];
   const photoParams = new URLSearchParams({ "filter[album_id][_eq]": String(records[0].id),
     "filter[published][_eq]": "true", "filter[album_id][published][_eq]": "true",
+    "deep[renditions][_limit]": "-1",
     fields: ALBUM_DETAIL_FIELDS.split(",").filter(f => f.startsWith("photos.")).map(f => f.slice(7)).join(","),
     sort: "sort_order,id", limit: "100" });
   for (let offset = 0; ; offset += 100) {

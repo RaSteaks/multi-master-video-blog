@@ -64,7 +64,8 @@
   transform-origin: center;
 }
 
-.layer img {
+/* A visitor's desktop drag must reach dragstart so the viewer can cancel it and show the notice. */
+.layer img[draggable="false"] {
   -webkit-user-drag: none;
 }
 
@@ -105,4 +106,386 @@
   .loading {
     transition-duration: var(--motion-reduced-duration);
   }
+}
+
+/* ---- Still compare (A/B wipe) ----
+   The frame never tints, dims or blurs the photos: labels and the divider are
+   opaque chrome drawn on top, and fade away from whichever side is nearly gone. */
+
+/* Both originals are contained by exactly the same box, even at different resolutions. */
+.wipeViewport {
+  grid-area: 1 / 1;
+  container-type: size;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  display: grid;
+  place-items: center;
+}
+
+.wipeFrame {
+  position: relative;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  touch-action: pinch-zoom;
+  cursor: ew-resize;
+  box-shadow: 0 18px 80px rgba(0, 0, 0, 0.46);
+}
+
+.wipeFrame[data-axis="y"] { cursor: ns-resize; }
+
+.wipeFrame img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  dynamic-range-limit: no-limit;
+}
+
+.wipeRange {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  pointer-events: none;
+}
+
+.wipeLine {
+  position: absolute;
+  z-index: 2;
+  background: rgb(var(--white-rgb) / 0.92);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.28);
+  pointer-events: none;
+}
+
+.wipeFrame[data-axis="x"] .wipeLine { top: 0; bottom: 0; width: 1px; transform: translateX(-0.5px); }
+.wipeFrame[data-axis="y"] .wipeLine { left: 0; right: 0; height: 1px; transform: translateY(-0.5px); }
+
+.wipeKnob {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: grid;
+  width: 38px;
+  height: 38px;
+  place-items: center;
+  border: 1px solid rgb(var(--white-rgb) / 0.9);
+  border-radius: 50%;
+  background: rgba(3, 4, 5, 0.78);
+  color: #fff;
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45);
+  transform: translate(-50%, -50%);
+  transition:
+    transform var(--motion-control-duration) var(--motion-ease),
+    background-color var(--motion-control-duration) var(--motion-ease),
+    border-color var(--motion-control-duration) var(--motion-ease);
+}
+
+.wipeFrame[data-axis="y"] .wipeKnob svg { transform: rotate(90deg); }
+
+.wipeFrame[data-dragging] .wipeKnob {
+  transform: translate(-50%, -50%) scale(1.08);
+  border-color: rgb(var(--darkroom-amber-rgb));
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .wipeFrame:hover .wipeKnob { border-color: rgb(var(--darkroom-amber-rgb)); }
+}
+
+.wipeRange:focus-visible ~ .wipeLine .wipeKnob {
+  outline: 2px solid rgb(var(--darkroom-amber-rgb));
+  outline-offset: 3px;
+}
+
+@media (pointer: coarse) {
+  .wipeKnob { width: 44px; height: 44px; }
+}
+
+.wipeLabel {
+  position: absolute;
+  z-index: 1;
+  display: flex;
+  max-width: calc(50% - 32px);
+  align-items: center;
+  gap: 7px;
+  margin: 12px;
+  border: 1px solid rgb(var(--white-rgb) / 0.14);
+  border-radius: 999px;
+  background: rgba(3, 4, 5, 0.74);
+  padding: 4px 11px 4px 4px;
+  color: var(--text);
+  font-size: 0.76rem;
+  line-height: 1.2;
+  white-space: nowrap;
+  pointer-events: none;
+  transition: opacity var(--motion-control-duration) var(--motion-ease);
+}
+
+/* The name keeps its room; the tags give way first. */
+.wipeLabel > span { flex: 0 1 auto; min-width: 2.5em; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+.wipeLabel small {
+  flex: 0 100 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.03em;
+  text-overflow: ellipsis;
+}
+
+.wipeLabel[data-side="a"] { top: 0; left: 0; }
+.wipeFrame[data-axis="x"] .wipeLabel[data-side="b"] { top: 0; right: 0; }
+.wipeFrame[data-axis="y"] .wipeLabel { max-width: calc(100% - 24px); }
+.wipeFrame[data-axis="y"] .wipeLabel[data-side="b"] { bottom: 0; left: 0; }
+.wipeLabel[data-hidden] { opacity: 0; }
+
+@container (max-width: 560px) {
+  .wipeLabel { margin: 8px; }
+  .wipeLabel small { display: none; }
+}
+
+/* Both the toolbar fields and the photo labels name each side with the same badge. */
+.wipeLabel > b,
+.sideBadge {
+  display: inline-grid;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 auto;
+  place-items: center;
+  border-radius: 50%;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+
+.wipeLabel[data-side="a"] > b,
+.sideBadge,
+[data-side="a"] > .sideBadge {
+  background: rgb(var(--darkroom-amber-rgb));
+  color: #120d05;
+}
+
+.wipeLabel[data-side="b"] > b,
+.sideBadge[data-side="b"],
+[data-side="b"] > .sideBadge {
+  background: #e2e8ee;
+  color: #0b0d10;
+}
+
+.wipeStatus {
+  z-index: 1;
+  border: 1px solid rgb(var(--white-rgb) / 0.13);
+  border-radius: 999px;
+  background: rgba(3, 4, 5, 0.78);
+  padding: 6px 12px;
+  color: var(--text-secondary);
+  font-size: 0.75rem;
+}
+
+.compareHint {
+  z-index: 1;
+  grid-area: 1 / 1;
+  align-self: end;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin: 0 12px 16px;
+  border: 1px solid rgb(var(--white-rgb) / 0.14);
+  border-radius: 999px;
+  background: rgba(3, 4, 5, 0.8);
+  padding: 5px 14px;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+  pointer-events: none;
+}
+
+
+/* ---- Toolbar version dock: one bar, one control height ---- */
+.versionControls {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  justify-content: center;
+}
+
+.versionDock {
+  --dock-control: 34px;
+  display: flex;
+  min-width: 0;
+  max-width: 100%;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid rgb(var(--white-rgb) / 0.12);
+  border-radius: 12px;
+  background: rgb(var(--white-rgb) / 0.045);
+  padding: 3px;
+  font-family: var(--font-sans);
+  letter-spacing: 0;
+}
+
+/* The field is a DockSelect root; its trigger button carries the padding and hover. */
+.dockField {
+  border-radius: 9px;
+  transition:
+    background-color var(--motion-control-duration) var(--motion-ease),
+    box-shadow var(--motion-control-duration) var(--motion-ease);
+}
+
+.dockField[data-side] > button { padding-inline-start: 6px; }
+
+/* The empty B field waits for a choice. */
+.dockField[data-empty] {
+  box-shadow: inset 0 0 0 1px rgb(var(--darkroom-amber-rgb) / 0.6);
+  background-color: rgb(var(--darkroom-amber-rgb) / 0.08);
+}
+
+.dockTags {
+  overflow: hidden;
+  max-width: 12rem;
+  padding-inline: 4px;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.03em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dockAction,
+.swapButton,
+.segmented button {
+  display: inline-flex;
+  min-height: var(--dock-control);
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  padding: 0 11px;
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 0.78rem;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--motion-control-duration) var(--motion-ease),
+    color var(--motion-control-duration) var(--motion-ease);
+}
+
+.dockAction {
+  border: 1px solid rgb(var(--white-rgb) / 0.12);
+  background: rgb(var(--white-rgb) / 0.06);
+  color: var(--text);
+}
+
+.versionDock > .dockAction { margin-inline-start: 2px; }
+
+.dockAction kbd {
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+}
+
+.swapButton { width: var(--dock-control); padding: 0; }
+
+.dockAction:disabled,
+.swapButton:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .dockAction:hover:not(:disabled),
+  .swapButton:hover:not(:disabled),
+  .segmented button:hover:not([aria-pressed="true"]) {
+    background-color: rgb(var(--white-rgb) / 0.09);
+    color: var(--text);
+  }
+  .dockAction:hover:not(:disabled) { border-color: rgb(var(--darkroom-amber-rgb) / 0.45); }
+}
+
+.compareSides,
+.compareActions {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 4px;
+}
+
+.compareActions {
+  border-inline-start: 1px solid rgb(var(--white-rgb) / 0.1);
+  padding-inline-start: 5px;
+}
+
+.segmented {
+  display: flex;
+  gap: 2px;
+  border-radius: 9px;
+  background: rgba(0, 0, 0, 0.32);
+  padding: 2px;
+}
+
+.segmented button {
+  min-height: calc(var(--dock-control) - 4px);
+  border-radius: 7px;
+  padding: 0 9px;
+}
+
+.segmented button[aria-pressed="true"] {
+  background: rgb(var(--white-rgb) / 0.14);
+  color: var(--text);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wipeKnob,
+  .wipeLabel,
+  .dockField,
+  .dockAction,
+  .swapButton,
+  .segmented button {
+    transition-duration: var(--motion-reduced-duration);
+  }
+}
+
+@media (pointer: coarse) {
+  .versionDock { --dock-control: 40px; }
+  .dockAction kbd { display: none; }
+}
+
+/* Below 900px the dock gets a row of its own under the counter and the close button.
+   (The SDR/HDR button bar keeps the global toolbar layout.) */
+@media (max-width: 900px) {
+  header.hasDock { grid-template-columns: 1fr auto; row-gap: 10px; }
+  header.hasDock > button { grid-column: 2; grid-row: 1; }
+  .hasDock .versionControls { grid-column: 1 / -1; grid-row: 2; }
+}
+
+/* Phones: the dock fills that row; compare splits into A⇄B and actions. */
+@media (max-width: 640px) {
+  .versionControls { grid-column: 1 / -1; grid-row: 2; }
+  .versionDock { width: 100%; }
+  .versionDock > .dockField { flex: 1; }
+  .dockTags { max-width: 30vw; }
+  .compareDock { flex-direction: column; align-items: stretch; }
+  .compareSides > .dockField { flex: 1 1 0; }
+  .compareActions {
+    justify-content: space-between;
+    border-inline-start: 0;
+    border-top: 1px solid rgb(var(--white-rgb) / 0.1);
+    padding: 4px 0 0;
+  }
+  .segmented { flex: 1; }
+  .segmented button { flex: 1; }
+  .compareActions > .dockAction:only-child { flex: 1; }
+  .dockTags, .dockAction kbd, .wipeLabel small { font-size: 12px; }
 }

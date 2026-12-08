@@ -103,6 +103,14 @@ async function port() {
       return json.data;
     }
     token = (await request("/auth/login", "POST", { email: env.ADMIN_EMAIL, password: env.ADMIN_PASSWORD })).access_token;
+    // Start the narrow upgrade with the pre-version shape on this empty, disposable database.
+    for (const field of ["version_name", "tags"]) {
+      const removed = await fetch(cms + "/fields/album_photo_renditions/" + field, {
+        method: "DELETE", headers: { Authorization: `Bearer ${token}` },
+      });
+      assert.ok(removed.ok, await removed.text());
+    }
+    await command("homepage-portfolio-upgrade", [path.join(root, "scripts/setup-directus-schema.cjs"), "--home-portfolio-only"]);
     const album = await request("/items/albums", "POST", { title: "隔离测试相簿", slug: "fixture-album", published: true });
     const image = await require("sharp")({ create: { width: 48, height: 64, channels: 3, background: "#79838a" } }).png().toBuffer();
     const uploadedFiles = {};
@@ -169,6 +177,43 @@ async function port() {
     assert.equal(detail.album.photos[0].width, 48); assert.equal(detail.album.photos[0].height, 64);
     checks.push("Album summaries use real CMS aggregation; selected detail retains image geometry");
     await request("/items/album_photos", "POST", { album_id: album.id, sdr_image: scanFile.id, published: true, sort_order: 1 });
+    const photoPath = `/albums/${album.id}/photos/${detail.album.photos[0].id}`;
+    const patch = body => ({ method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const named = await authorRequest(photoPath + "/versions", patch({ fileId: file.id, name: "Original", tags: ["SDR"] }));
+    const edited = await authorRequest(photoPath, patch({ caption: "Edited caption" }));
+    assert.equal(edited.photo.renditions[0].kind, "custom");
+    assert.deepEqual(edited.photo.renditions, named.photo.renditions);
+    assert.deepEqual([edited.photo.width, edited.photo.height, edited.coverImage], [48, 64, file.id]);
+    assert.equal((await authorRequest(photoPath, patch({ published: false }))).coverImage, scanFile.id);
+    await authorRequest(photoPath, patch({ published: true }));
+    checks.push("A narrow upgrade supports versioned photo edits with expanded renditions, geometry and the effective cover");
+    const portfolioSettings = { albumIds: [album.id], minSeconds: 8, maxSeconds: 15, focus: {} };
+    const savedPortfolio = await fetch(api + "/home-portfolio/settings", {
+      method: "PATCH", headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify(portfolioSettings),
+    });
+    assert.equal(savedPortfolio.status, 200, await savedPortfolio.text());
+    const portfolio = await (await fetch(api + "/home-portfolio")).json();
+    assert.equal(portfolio.frames.length, 2);
+    assert.ok(portfolio.frames.every(frame => frame.albumId === album.id));
+    assert.equal((await fetch(api + "/home-portfolio/settings")).status, 401);
+    checks.push("Homepage portfolio settings round-trip and filter published photos through real Directus");
+    const selectionUrl = api + `/albums/${album.id}/home-portfolio`;
+    const savePicks = photoIds => fetch(selectionUrl, {
+      method: "PUT", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify({ photoIds }),
+    });
+    assert.equal((await fetch(selectionUrl)).status, 401);
+    assert.deepEqual(await (await fetch(selectionUrl, { headers })).json(), { photoIds: null });
+    const picked = portfolio.frames[1].id;
+    const savedPicks = await savePicks([picked, picked]);
+    assert.equal(savedPicks.status, 200);
+    assert.deepEqual(await savedPicks.json(), { photoIds: [picked] });
+    assert.deepEqual((await (await fetch(api + "/home-portfolio")).json()).frames.map(frame => frame.id), [picked]);
+    assert.deepEqual(await (await fetch(selectionUrl, { headers })).json(), { photoIds: [picked] });
+    assert.equal((await savePicks([])).status, 200);
+    assert.deepEqual((await (await fetch(api + "/home-portfolio")).json()).frames, []);
+    assert.equal((await savePicks(null)).status, 200);
+    checks.push("Album author picks persist, deduplicate and filter the home feed; a saved empty list overrides old whole-album enrollment");
     const contactFrameSizes = {};
     const transforms = require("../config/directus-asset-presets.json").map(async preset => {
       const response = await fetch(api + `/assets/${scanFile.id}?key=${preset.key}`);
@@ -465,12 +510,21 @@ async function port() {
     checks.push(`Restricted CMS gallery fills its first page in ${reads} reads across 40 private images, and continues through insertions, deletions and legacy files`);
     if (process.env.HOLD_FIXTURE === "1") {
       const web = `http://127.0.0.1:${webPort}`;
+      // Its own build folder and tsconfig keep a developer's running next dev untouched.
+      const webDir = path.join(output, "../web");
+      await fsp.mkdir(webDir, { recursive: true });
+      await fsp.writeFile(path.join(webDir, "tsconfig.json"), JSON.stringify({
+        extends: path.relative(webDir, path.join(root, "apps/web/tsconfig.json")),
+        include: ["src/**/*.ts", "src/**/*.tsx", "next-env.d.ts"].map(glob => path.relative(webDir, path.join(root, "apps/web", glob))),
+      }));
       const child = start("web", [path.join(root, "node_modules/next/dist/bin/next"), "dev", "-H", "127.0.0.1", "-p", String(webPort)], {
         NODE_ENV: "development", PORT: String(webPort), DIRECTUS_EMAIL: env.ADMIN_EMAIL, DIRECTUS_PASSWORD: env.ADMIN_PASSWORD,
-        DIRECTUS_SHOW_DRAFTS: "false", DIRECTUS_REVALIDATE: "0", API_INTERNAL_URL: api, NEXT_TELEMETRY_DISABLED: "1"
+        DIRECTUS_SHOW_DRAFTS: "false", DIRECTUS_REVALIDATE: "0", API_INTERNAL_URL: api, NEXT_TELEMETRY_DISABLED: "1",
+        NEXT_DIST_DIR: path.relative(path.join(root, "apps/web"), path.join(webDir, "next")),
+        NEXT_TSCONFIG_PATH: path.relative(path.join(root, "apps/web"), path.join(webDir, "tsconfig.json")),
       }, path.join(root, "apps/web"));
       await ready(web, child);
-      await fsp.writeFile(path.join(output, "fixture.json"), JSON.stringify({ cms, api, web, albumId: album.id, token: "fixture-upload" }, null, 2));
+      await fsp.writeFile(path.join(output, "fixture.json"), JSON.stringify({ cms, api, web, albumId: album.id, albumSlug: album.slug, token: "fixture-upload" }, null, 2));
       console.log("Fixture ready for browser checks:", web);
       await stopped;
     }

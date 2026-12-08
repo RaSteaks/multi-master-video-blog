@@ -226,8 +226,10 @@ test("schema upgrade adds the blocked choice once without replacing custom optio
     if (init.method === "PATCH") { options = init.body.meta.options; writes++; return {}; }
     return { data: { meta: { options } } };
   } });
-  vm.runInContext(functions(source, ["ensureFilmResourceBlockedStatus"]), api);
-  await api.ensureFilmResourceBlockedStatus("fixture"); await api.ensureFilmResourceBlockedStatus("fixture");
+  vm.runInContext(functions(source, ["ensureSelectChoice"]), api);
+  const blocked = { value: "resource_blocked", text: "Resource blocked" };
+  await api.ensureSelectChoice("fixture", "/fields/film_scan_jobs/status", blocked);
+  await api.ensureSelectChoice("fixture", "/fields/film_scan_jobs/status", blocked);
   assert.equal(writes, 1); assert.equal(options.allowOther, true);
   assert.equal(options.choices[0].value, "custom"); assert.equal(options.choices[1].value, "resource_blocked");
 });

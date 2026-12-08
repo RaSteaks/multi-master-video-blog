@@ -58,10 +58,12 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 | 支持页、静态加载与导航 | `support-browser.cjs`（包含生产构建） |
 | 图片浏览器缓存与权限撤销 | `asset-cache-browser.cjs`（包含生产构建；缓存算法由 API 单元测试负责） |
 | 首页、列表一致性、路由切换、排序 | `home-browser.cjs`、`list-pages-browser.cjs`、`route-wipe-browser.cjs`、`sort-browser.cjs` |
+| 相簿工作区的保存、会话恢复、草稿创建与返回导航 | `album-workspace-browser.cjs`（无头 WebKit、Firefox） |
+| 首页选片、头像切换、轮播、撤展、断网恢复、转屏与减少动态效果 | `home-portfolio-browser.cjs`（无头 Firefox、WebKit） |
 | 作者登录、任务托盘、创建菜单 | `author-session-browser.cjs`、`author-tray-browser.cjs`、`create-menu-browser.cjs` |
 | 旧浏览器详情页、列表卡片、布局说明及 3D 场景全屏 | `browser-compatibility.cjs`（无头 Firefox 和 WebKit，桌面和触屏窄视口；在系统临时目录构建并自动清理，失败日志输出到终端，无截图） |
 | 相簿首屏、水合及站内跳转的照片布局一致性 | `album-initial-layout-browser.cjs`（无头 WebKit、Firefox，各测桌面和触屏窄视口，以几何断言验证，不生成截图） |
-| 相簿、文章目录、视频上传与播放 | `album-lightbox-browser.cjs`、`article-toc-follow-browser.cjs`、`video-upload-browser.cjs`、`media-player-browser.cjs` |
+| 相簿（含管理工作区的拖动即存与撤销）、文章目录、视频上传与播放 | `album-lightbox-browser.cjs`、`article-toc-follow-browser.cjs`、`video-upload-browser.cjs`、`media-player-browser.cjs` |
 | 文章阅读时长与阅读量：信息行顺序、每会话计数一次、失败重试 | `article-views-browser.cjs`；加 `--preview` 验证草稿预览站不计数，加 `--production` 使用生产构建 |
 | 页面工具、沉浸播放、HDR/SDR 切换 | `phase6-browser.cjs`（需 FFmpeg） |
 | 首页生产缓存、失效重验证与非安全来源剪贴板 | `phase6-cache.cjs`（包含生产构建） |

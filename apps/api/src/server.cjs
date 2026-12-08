@@ -28,6 +28,7 @@ const {
   detectImageMime,
   manifestPhotoPairKey,
   pairAlbumFiles,
+  normalizeHdrTransfer,
   reconcileAlbumBatchResources,
   rollbackAlbumBatch,
   validateAlbumBatchLimits,
@@ -278,6 +279,9 @@ const authorizeAsset = createAssetAuthorizer({
   request: async (route, signal) => directusRequest(route, await directusLogin(),
     { signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) })
 });
+const homePortfolio = require("./home-portfolio.cjs").createHomePortfolio(
+  async (route, options) => directusRequest(route, await directusLogin(), options)
+);
 const externalProjects = createExternalProjects({
   request: async (route, options) => directusRequest(route, await directusLogin(), options),
   uploadCover: async (file, title) => directusUploadFile(await directusLogin(), file, title),
@@ -547,6 +551,20 @@ function assertInside(parent, target) {
 function httpError(statusCode, message) {
   const error = new Error(message);
   error.statusCode = statusCode;
+  return error;
+}
+
+// Directus answers 403 both for a missing field and for a denied one. Tell the
+// author which repair applies instead of a generic authorization failure.
+const CMS_SCHEMA_MESSAGE = "CMS 缺少所需字段或服务账号无权访问。请在仓库根目录运行 npm run setup:cms-schema，并核对 Directus 服务账号权限。";
+function isCmsSchemaError(error) {
+  return error?.directusHttpStatus === 403 && /does not exist/i.test(error.message || "");
+}
+function cmsAccessError(error) {
+  if (isCmsSchemaError(error)) return Object.assign(httpError(503, CMS_SCHEMA_MESSAGE), { code: "cms_schema" });
+  if ([401, 403].includes(error?.directusHttpStatus || 0)) {
+    return Object.assign(httpError(502, "CMS 服务账号无权执行此操作，请核对 Directus 权限配置。"), { code: "cms_auth" });
+  }
   return error;
 }
 
@@ -3911,13 +3929,11 @@ async function handleArticleCreate(req, res) {
     }
 
     if (!res.headersSent) {
-      const clientError =
-        directusToken && [401, 403].includes(error.directusHttpStatus || 0)
-          ? httpError(502, "Directus service authorization failed.")
-          : error;
+      const clientError = directusToken ? cmsAccessError(error) : error;
       sendJson(res, clientError.statusCode || 500, {
         status: "error",
-        error: clientError.message
+        error: clientError.message,
+        ...(clientError.code ? { code: clientError.code } : {})
       });
     }
   } finally {
@@ -3959,6 +3975,8 @@ const ALBUM_PHOTO_FIELDS = [
   "film_frame_format",
   "renditions.id",
   "renditions.kind",
+  "renditions.version_name",
+  "renditions.tags",
   "renditions.file",
   "renditions.transfer",
   "renditions.primaries",
@@ -4048,13 +4066,15 @@ async function getAlbumById(token, albumId) {
   }
 }
 
+// A PATCH must return the same expanded files and renditions as a management read.
+function managedPhotoPath(photoId) {
+  return `/items/album_photos/${encodeURIComponent(photoId)}?fields=${encodeURIComponent(ALBUM_PHOTO_FIELDS)}&deep[renditions][_limit]=-1`;
+}
+
 async function getAlbumPhoto(token, albumId, photoId) {
   let photo;
   try {
-    const data = await directusRequest(
-      `/items/album_photos/${encodeURIComponent(photoId)}?fields=${encodeURIComponent(ALBUM_PHOTO_FIELDS)}`,
-      token
-    );
+    const data = await directusRequest(managedPhotoPath(photoId), token);
     photo = data.data;
   } catch (error) {
     if ((error.directusHttpStatus || error.statusCode) === 404) {
@@ -4072,7 +4092,7 @@ async function getAlbumPhoto(token, albumId, photoId) {
 async function listAlbumPhotos(token, albumId) {
   // Page only the selected album instead of expanding every album's entire gallery.
   const params = new URLSearchParams({ "filter[album_id][_eq]": albumId,
-    fields: ALBUM_PHOTO_FIELDS, sort: "sort_order,id", limit: "100" });
+    fields: ALBUM_PHOTO_FIELDS, "deep[renditions][_limit]": "-1", sort: "sort_order,id", limit: "100" });
   const photos = [];
   for (let offset = 0; ; offset += 100) {
     params.set("offset", String(offset));
@@ -4158,11 +4178,35 @@ async function handleAlbumManageList(res, url) {
   sendJson(res, 200, { status: "ok", albums, hasMore: rows.length > 20 });
 }
 
+// The workspace reads its album, photos and homepage choice in one response. A
+// CMS without the homepage field still manages the album; only that control is off.
+async function sendManagedAlbum(res, token, album) {
+  album.photos = await listAlbumPhotos(token, album.id);
+  // home: null shows the whole album, a list shows those photos, [] shows none.
+  let home = [];
+  let homeError = "";
+  try {
+    home = (await homePortfolio.readSelection(Number(album.id))).photoIds;
+  } catch (error) {
+    if (!isCmsSchemaError(error)) throw error;
+    homeError = CMS_SCHEMA_MESSAGE;
+  }
+  sendJson(res, 200, { status: "ok", album: serializeManagedAlbum(album), home, homeError });
+}
+
 async function handleAlbumManageGet(res, albumId) {
   const token = await directusLogin();
-  const album = await getAlbumById(token, albumId);
-  album.photos = await listAlbumPhotos(token, albumId);
-  sendJson(res, 200, { status: "ok", album: serializeManagedAlbum(album) });
+  await sendManagedAlbum(res, token, await getAlbumById(token, albumId));
+}
+
+/** Draft albums have no public page; the author opens them by their address. */
+async function handleAlbumManageBySlug(res, slug) {
+  const text = String(slug || "").trim().toLowerCase();
+  if (!text || text.length > 200) throw httpError(400, "相簿地址无效。");
+  const token = await directusLogin();
+  const album = await findAlbumBySlug(token, text);
+  if (!album) throw httpError(404, "没有找到这本相簿。");
+  await sendManagedAlbum(res, token, album);
 }
 
 async function createUniqueAlbumSlug(token, title, requestedSlug) {
@@ -4479,6 +4523,8 @@ function serializeManagedPhoto(photo) {
     ? photo.renditions.map((rendition) => ({
         id: Number(rendition.id),
         kind: rendition.kind,
+        versionName: rendition.version_name || null,
+        tags: rendition.tags || [],
         file: directusFileId(rendition.file),
         transfer: rendition.transfer || null,
         primaries: rendition.primaries || null,
@@ -4779,7 +4825,7 @@ async function handleAlbumPhotoPatch(req, res, albumId, photoId) {
       : wasPublished;
 
   const response = await directusRequest(
-    `/items/album_photos/${encodeURIComponent(photoId)}`,
+    managedPhotoPath(photoId),
     token,
     {
       method: "PATCH",
@@ -4787,15 +4833,19 @@ async function handleAlbumPhotoPatch(req, res, albumId, photoId) {
     }
   );
 
+  const currentCover = directusFileId(album.cover_image);
+  let coverImage = currentCover;
   try {
-    const currentCover = directusFileId(album.cover_image);
     const photoSdr = directusFileId(photo.sdr_image);
     if (!nextPublished && currentCover === photoSdr) {
       const photos = await listAlbumPhotos(token, albumId);
-      const replacement = remainingAlbumCover(photos, photoId, currentCover);
-      if (replacement !== currentCover) await setAlbumCoverFile(token, albumId, replacement, currentCover);
+      coverImage = remainingAlbumCover(photos, photoId, currentCover);
     } else if (nextPublished && !currentCover) {
-      await setAlbumCoverFile(token, albumId, photoSdr, null);
+      coverImage = photoSdr;
+    }
+    if (coverImage !== currentCover && !(await setAlbumCoverFile(token, albumId, coverImage, currentCover))) {
+      // A concurrent CMS edit won the conditional write. Return its actual cover.
+      coverImage = directusFileId((await getAlbumById(token, albumId)).cover_image);
     }
   } catch (error) {
     if (
@@ -4823,8 +4873,116 @@ async function handleAlbumPhotoPatch(req, res, albumId, photoId) {
 
   sendJson(res, 200, {
     status: "ok",
-    photo: serializeManagedPhoto({ ...photo, ...response.data })
+    photo: serializeManagedPhoto(response.data),
+    coverImage
   });
+}
+
+function versionMetadata(body) {
+  const name = body?.name;
+  const tags = body?.tags ?? [];
+  if (typeof name !== "string" || !name.trim() || name.trim().length > 160) {
+    throw httpError(400, "请填写不超过 160 个字符的版本名。");
+  }
+  if (!Array.isArray(tags) || tags.some(tag => typeof tag !== "string")) {
+    throw httpError(400, "版本标签应为文本列表。");
+  }
+  return { version_name: name.trim(), tags: [...new Set(tags.map(tag => tag.trim()).filter(Boolean))] };
+}
+
+// A version's rendition row carries its colour encoding, so an HDR version is
+// shown as HDR rather than as an untagged SDR file.
+const SDR_VERSION_COLOR = { transfer: "srgb", primaries: "bt709", bit_depth: 8 };
+function versionColor(hdr) {
+  return hdr ? { transfer: hdr.transfer, primaries: hdr.primaries, bit_depth: hdr.bitDepth } : SDR_VERSION_COLOR;
+}
+
+async function handlePhotoVersion(req, res, albumId, photoId) {
+  const token = await directusLogin();
+  const touchPhoto = () => directusRequest(`/items/album_photos/${photoId}`, token, {
+    // Existing photo update hooks invalidate the public album detail.
+    method: "PATCH", body: { updated_at: new Date().toISOString() }
+  });
+  if (req.method === "PATCH") {
+    const body = await readJsonBody(req);
+    const metadata = versionMetadata(body);
+    await withAlbumMutation(albumId, async () => {
+      const photo = await getAlbumPhoto(token, albumId, photoId);
+      const existing = (photo.renditions || []).find(row => directusFileId(row.file) === body.fileId);
+      if (existing) {
+        await directusRequest(`/items/album_photo_renditions/${existing.id}`, token, { method: "PATCH", body: metadata });
+      } else {
+        // Older photos may point straight to an asset without a rendition row.
+        const sdr = directusFileId(photo.sdr_image);
+        const hdr = directusFileId(photo.hdr_image);
+        if (!body.fileId || ![sdr, hdr].includes(body.fileId)) throw httpError(404, "未找到此照片的版本。");
+        const color = body.fileId === hdr && body.fileId !== sdr
+          ? { transfer: photo.hdr_transfer || null, primaries: photo.hdr_primaries || null, bit_depth: photo.hdr_bit_depth || null }
+          : SDR_VERSION_COLOR;
+        await directusRequest("/items/album_photo_renditions", token, { method: "POST", body: {
+          photo_id: Number(photoId), file: body.fileId, kind: "custom", ...color, ...metadata, created_at: new Date().toISOString()
+        } });
+      }
+      await touchPhoto();
+    });
+  } else {
+    // Parsing, probing and uploading run outside the album's mutation lock,
+    // which only covers the CMS writes, so other edits are not held for minutes.
+    await getAlbumPhoto(token, albumId, photoId);
+    const parsed = await parseAlbumMultipart(req);
+    const images = imageLibrary.batch();
+    let fileId;
+    let keepFile = false;
+    let ambiguousWrite = false;
+    try {
+      const file = parsed.files.sdrFiles[0];
+      if (!file || parsed.files.sdrFiles.length !== 1 || parsed.files.hdrFiles.length) {
+        throw httpError(400, "每次请选择一份版本文件。");
+      }
+      let manifest;
+      try { manifest = JSON.parse(parsed.fields.manifest || "{}"); }
+      catch { throw httpError(400, "版本信息无效。"); }
+      const metadata = versionMetadata(manifest);
+      let color;
+      try {
+        const probe = await probeAlbumImage(file.tempPath);
+        if (normalizeHdrTransfer(probe.color_transfer)) color = versionColor(validateHdrProbe(probe));
+        else {
+          validateSdrProbe(probe);
+          color = versionColor(null);
+        }
+      } catch (error) { throw httpError(422, error.message); }
+      fileId = await images.upload(token, file, metadata.version_name, {
+        reconciliationTag: `album-version:${albumId}:${photoId}:${crypto.randomUUID()}`, storageKind: "album"
+      });
+      await withAlbumMutation(albumId, async () => {
+        const photo = await getAlbumPhoto(token, albumId, photoId);
+        const owned = [photo.sdr_image, photo.hdr_image, ...(photo.renditions || []).map(row => row.file)];
+        if (owned.some(value => directusFileId(value) === fileId)) {
+          throw httpError(409, "这份原图已属于当前照片，请直接编辑它的版本名。");
+        }
+        try {
+          await directusRequest("/items/album_photo_renditions", token, { method: "POST", body: {
+            photo_id: Number(photoId), file: fileId, kind: "custom", ...color, ...metadata, created_at: new Date().toISOString()
+          } });
+          keepFile = true;
+        } catch (error) {
+          // A lost CMS response can follow a successful write; retain its original.
+          ambiguousWrite = Boolean(error.directusAmbiguous);
+          keepFile = ambiguousWrite || Boolean(error.committedRecord);
+          throw error;
+        }
+        await touchPhoto();
+      });
+    } finally {
+      if (fileId && !keepFile && images.created.has(fileId)) {
+        await deleteDirectusFileSafely(token, fileId, "uncommitted album version", images.discard);
+      }
+      await images.release(ambiguousWrite);
+      await fsp.rm(parsed.tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  sendJson(res, 200, { photo: serializeManagedPhoto(await getAlbumPhoto(token, albumId, photoId)) });
 }
 
 async function handleAlbumPhotoHdrUpload(req, res, albumId, photoId) {
@@ -4870,7 +5028,7 @@ async function handleAlbumPhotoHdrUpload(req, res, albumId, photoId) {
     }
 
     token = await directusLogin();
-    const photo = await getAlbumPhoto(token, albumId, photoId);
+    let photo = await getAlbumPhoto(token, albumId, photoId);
     const sdrFileId = directusFileId(photo.sdr_image);
     if (!sdrFileId) {
       throw httpError(422, "The selected photo does not have an SDR image.");
@@ -4898,6 +5056,16 @@ async function handleAlbumPhotoHdrUpload(req, res, albumId, photoId) {
       );
     }
 
+    const assertReplaceable = current => {
+      const replacing = current.renditions?.find(row => row.kind === hdrMetadata.transfer);
+      const replacedFiles = [directusFileId(replacing?.file)];
+      if (hdrMetadata.transfer === "pq") replacedFiles.push(directusFileId(current.hdr_image));
+      if (current.renditions?.some(row => row.version_name && replacedFiles.includes(directusFileId(row.file)))) {
+        throw httpError(409, "原图已有版本名，请使用「新增版本」保留现有版本。");
+      }
+    };
+    assertReplaceable(photo);
+
     const reconciliationTag =
       `album-hdr:${albumId}:${photoId}:${crypto.randomUUID()}`;
     uploadedHdrFileId = await images.upload(
@@ -4907,88 +5075,98 @@ async function handleAlbumPhotoHdrUpload(req, res, albumId, photoId) {
       { reconciliationTag, storageKind: "album" }
     );
 
+    // Validation and the upload above can take minutes; hold the album's
+    // mutation lock only for the CMS writes, on a fresh read of the photo.
     const renditionKind = hdrMetadata.transfer;
-    const existingRendition = Array.isArray(photo.renditions)
-      ? photo.renditions.find((rendition) => rendition.kind === renditionKind)
-      : null;
-    const patch =
-      renditionKind === "pq"
-        ? {
-            hdr_image: uploadedHdrFileId,
-            hdr_transfer: hdrMetadata.transfer,
-            hdr_primaries: hdrMetadata.primaries,
-            hdr_bit_depth: hdrMetadata.bitDepth,
-            updated_at: new Date().toISOString()
-          }
-        : { updated_at: new Date().toISOString() };
     let savedPhoto;
-    try {
-      const response = await directusRequest(
-        `/items/album_photos/${encodeURIComponent(photoId)}`,
-        token,
-        {
-          method: "PATCH",
-          body: patch
-        }
-      );
-      savedPhoto = { ...photo, ...response.data };
-    } catch (error) {
-      if (!error.directusAmbiguous) {
-        throw error;
+    let existingRendition = null;
+    await withAlbumMutation(albumId, async () => {
+      photo = await getAlbumPhoto(token, albumId, photoId);
+      if (directusFileId(photo.sdr_image) !== sdrFileId) {
+        throw httpError(409, "照片的 SDR 原图已被修改，请重新上传 HDR。");
       }
-      preserveUploadedFile = true;
-      const reconciledPhoto = await getAlbumPhoto(token, albumId, photoId);
-      if (
-        renditionKind === "pq" &&
-        String(directusFileId(reconciledPhoto.hdr_image)) !==
-        String(uploadedHdrFileId)
-      ) {
-        throw error;
-      }
-      savedPhoto = reconciledPhoto;
-    }
-    const renditionPayload = {
-      photo_id: Number(photoId),
-      film_scan_frame_id: directusRelationId(photo.film_scan_frame_id),
-      kind: renditionKind,
-      file: uploadedHdrFileId,
-      transfer: hdrMetadata.transfer,
-      primaries: hdrMetadata.primaries,
-      bit_depth: hdrMetadata.bitDepth,
-      is_default: renditionKind === "pq" || !directusFileId(photo.hdr_image),
-      created_at: existingRendition?.created_at || new Date().toISOString()
-    };
-    try {
-      if (existingRendition?.id) {
-        await directusRequest(
-          `/items/album_photo_renditions/${existingRendition.id}`,
+      assertReplaceable(photo);
+      existingRendition = Array.isArray(photo.renditions)
+        ? photo.renditions.find((rendition) => rendition.kind === renditionKind)
+        : null;
+      const patch =
+        renditionKind === "pq"
+          ? {
+              hdr_image: uploadedHdrFileId,
+              hdr_transfer: hdrMetadata.transfer,
+              hdr_primaries: hdrMetadata.primaries,
+              hdr_bit_depth: hdrMetadata.bitDepth,
+              updated_at: new Date().toISOString()
+            }
+          : { updated_at: new Date().toISOString() };
+      try {
+        const response = await directusRequest(
+          `/items/album_photos/${encodeURIComponent(photoId)}`,
           token,
-          { method: "PATCH", body: renditionPayload }
-        );
-      } else {
-        await directusRequest("/items/album_photo_renditions", token, {
-          method: "POST",
-          body: renditionPayload
-        });
-      }
-    } catch (error) {
-      if (error.directusAmbiguous && !error.committedRecord) preserveUploadedFile = true;
-      if (renditionKind === "pq") {
-        await directusRequest(`/items/album_photos/${photoId}`, token, {
-          method: "PATCH",
-          body: {
-            hdr_image: directusFileId(photo.hdr_image),
-            hdr_transfer: photo.hdr_transfer,
-            hdr_primaries: photo.hdr_primaries,
-            hdr_bit_depth: photo.hdr_bit_depth,
-            updated_at: new Date().toISOString()
+          {
+            method: "PATCH",
+            body: patch
           }
-        }).catch(() => {});
+        );
+        savedPhoto = { ...photo, ...response.data };
+      } catch (error) {
+        if (!error.directusAmbiguous) {
+          throw error;
+        }
+        preserveUploadedFile = true;
+        const reconciledPhoto = await getAlbumPhoto(token, albumId, photoId);
+        if (
+          renditionKind === "pq" &&
+          String(directusFileId(reconciledPhoto.hdr_image)) !==
+          String(uploadedHdrFileId)
+        ) {
+          throw error;
+        }
+        savedPhoto = reconciledPhoto;
       }
-      throw error;
-    }
-    savedPhoto = await getAlbumPhoto(token, albumId, photoId);
-    hdrCommitted = true;
+      const renditionPayload = {
+        photo_id: Number(photoId),
+        film_scan_frame_id: directusRelationId(photo.film_scan_frame_id),
+        kind: renditionKind,
+        file: uploadedHdrFileId,
+        transfer: hdrMetadata.transfer,
+        primaries: hdrMetadata.primaries,
+        bit_depth: hdrMetadata.bitDepth,
+        is_default: renditionKind === "pq" || !directusFileId(photo.hdr_image),
+        created_at: existingRendition?.created_at || new Date().toISOString()
+      };
+      try {
+        if (existingRendition?.id) {
+          await directusRequest(
+            `/items/album_photo_renditions/${existingRendition.id}`,
+            token,
+            { method: "PATCH", body: renditionPayload }
+          );
+        } else {
+          await directusRequest("/items/album_photo_renditions", token, {
+            method: "POST",
+            body: renditionPayload
+          });
+        }
+      } catch (error) {
+        if (error.directusAmbiguous && !error.committedRecord) preserveUploadedFile = true;
+        if (renditionKind === "pq") {
+          await directusRequest(`/items/album_photos/${photoId}`, token, {
+            method: "PATCH",
+            body: {
+              hdr_image: directusFileId(photo.hdr_image),
+              hdr_transfer: photo.hdr_transfer,
+              hdr_primaries: photo.hdr_primaries,
+              hdr_bit_depth: photo.hdr_bit_depth,
+              updated_at: new Date().toISOString()
+            }
+          }).catch(() => {});
+        }
+        throw error;
+      }
+      savedPhoto = await getAlbumPhoto(token, albumId, photoId);
+      hdrCommitted = true;
+    });
 
     const previousHdrFileId =
       directusFileId(existingRendition?.file) ||
@@ -5157,6 +5335,8 @@ async function handleAlbumPhotoReorder(req, res, albumId) {
   try {
     for (let index = 0; index < orderedIds.length; index += 1) {
       const photoId = orderedIds[index];
+      // Each drop saves at once, so leave photos that kept their place untouched.
+      if (originalOrder.get(photoId) === index) continue;
       await directusRequest(
         `/items/album_photos/${encodeURIComponent(photoId)}`,
         token,
@@ -7379,7 +7559,18 @@ async function handleAlbumRouteNow(req, res, url) {
     const pathname = url.pathname;
 
     if (req.method === "GET" && pathname === "/albums/manage") {
-      await handleAlbumManageList(res, url);
+      if (url.searchParams.has("slug")) await handleAlbumManageBySlug(res, url.searchParams.get("slug"));
+      else await handleAlbumManageList(res, url);
+      return;
+    }
+    const homeSelection = pathname.match(/^\/albums\/([1-9]\d*)\/home-portfolio$/);
+    if (homeSelection) {
+      res.setHeader("Cache-Control", "no-store");
+      const id = Number(homeSelection[1]);
+      if (!Number.isSafeInteger(id)) throw httpError(400, "相簿编号无效。");
+      if (req.method === "GET") sendJson(res, 200, await homePortfolio.readSelection(id));
+      else if (req.method === "PUT") sendJson(res, 200, await homePortfolio.saveSelection(id, await readJsonBody(req, 256 * 1024)));
+      else throw httpError(405, "不支持此请求方法。");
       return;
     }
     if (req.method === "POST" && pathname === "/albums") {
@@ -7503,11 +7694,16 @@ async function handleAlbumRouteNow(req, res, url) {
 
     match = pathname.match(/^\/albums\/([^/]+)\/photos\/reorder$/);
     if (req.method === "POST" && match) {
-      await handleAlbumPhotoReorder(
-        req,
-        res,
-        normalizeAlbumId(decodeURIComponent(match[1]))
-      );
+      const albumId = normalizeAlbumId(decodeURIComponent(match[1]));
+      await withAlbumMutation(albumId, () => handleAlbumPhotoReorder(req, res, albumId));
+      return;
+    }
+
+    match = pathname.match(/^\/albums\/([^/]+)\/photos\/([^/]+)\/versions$/);
+    if (match && ["POST", "PATCH"].includes(req.method)) {
+      const albumId = normalizeAlbumId(decodeURIComponent(match[1]));
+      const photoId = normalizeAlbumId(decodeURIComponent(match[2]), "photo id");
+      await handlePhotoVersion(req, res, albumId, photoId);
       return;
     }
 
@@ -7515,12 +7711,9 @@ async function handleAlbumRouteNow(req, res, url) {
       /^\/albums\/([^/]+)\/photos\/([^/]+)\/hdr$/
     );
     if (req.method === "POST" && match) {
-      await handleAlbumPhotoHdrUpload(
-        req,
-        res,
-        normalizeAlbumId(decodeURIComponent(match[1])),
-        normalizeAlbumId(decodeURIComponent(match[2]), "photo id")
-      );
+      const albumId = normalizeAlbumId(decodeURIComponent(match[1]));
+      const photoId = normalizeAlbumId(decodeURIComponent(match[2]), "photo id");
+      await handleAlbumPhotoHdrUpload(req, res, albumId, photoId);
       return;
     }
 
@@ -7548,14 +7741,12 @@ async function handleAlbumRouteNow(req, res, url) {
 
     throw httpError(404, "Album management endpoint not found.");
   } catch (error) {
-    const clientError =
-      [401, 403].includes(error.directusHttpStatus || 0)
-        ? httpError(502, "Directus service authorization failed.")
-        : error;
+    const clientError = cmsAccessError(error);
     if (!res.headersSent) {
       sendJson(res, clientError.statusCode || 500, {
         status: "error",
-        error: clientError.message
+        error: clientError.message,
+        ...(clientError.code ? { code: clientError.code } : {})
       });
     }
   }
@@ -8379,6 +8570,29 @@ async function handleRequest(req, res) {
 
   if (["GET", "HEAD"].includes(req.method) && url.pathname.startsWith("/assets/")) {
     await handleAsset(req, url, res);
+    return;
+  }
+
+  if (url.pathname === "/home-portfolio" || url.pathname === "/home-portfolio/settings") {
+    res.setHeader("Cache-Control", "no-store");
+    const manage = url.pathname.endsWith("/settings");
+    if (manage) requireUploadAuth(req);
+    if (req.method === "GET" && !manage) {
+      // Visitors get a plain notice; the CMS route and its error stay in the server log.
+      let feed;
+      try { feed = await homePortfolio.read(false, null); }
+      catch (error) {
+        console.error(`[home-portfolio] ${error.message}`);
+        throw httpError(503, "作品暂时无法加载。");
+      }
+      sendJson(res, 200, feed);
+    } else if (req.method === "GET") {
+      try { sendJson(res, 200, await homePortfolio.read(true, url.searchParams.get("album"))); }
+      catch (error) { throw cmsAccessError(error); }
+    } else if (manage && req.method === "PATCH") {
+      try { sendJson(res, 200, await homePortfolio.save(await readJsonBody(req, 256 * 1024))); }
+      catch (error) { throw cmsAccessError(error); }
+    } else throw httpError(405, "不支持此请求方法。");
     return;
   }
 

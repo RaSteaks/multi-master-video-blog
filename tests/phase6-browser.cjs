@@ -406,7 +406,7 @@ async function main() {
     await page.locator(".author-menu").waitFor({ state: "detached" });
     assert.equal((await context.cookies()).some(cookie => cookie.name === "author_device"), false);
     await page.goto(`${fixture.url}/albums/fixture-album`, { waitUntil: "networkidle" });
-    assert.equal(await page.getByRole("button", { name: "管理此相簿", exact: true }).count(), 0);
+    assert.equal(await page.getByRole("button", { name: "管理", exact: true }).count(), 0);
     pass("studio login/local redirect, external redirects rejected, server HTML excludes author controls, forget-device and guest management");
 
     for (const width of [1440, 1100, 900, 700, 390, 360]) {
@@ -426,6 +426,17 @@ async function main() {
     await page.goto(`${fixture.url}/videos/phase6-video?t=4`, { waitUntil: "networkidle" });
     await page.waitForFunction(() => { const video = document.querySelector("video"); return video && video.readyState >= 2 && Math.abs(video.currentTime - 4) < 0.5; }, null, { timeout: 30000 });
     assert.equal(await page.locator(".master-add").count(), 0);
+    const saveNotice = page.getByRole("dialog", { name: "前面的区域以后再来探索吧", exact: true });
+    await page.locator("video").click({ button: "right" });
+    await saveNotice.waitFor();
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("Escape");
+    await saveNotice.waitFor({ state: "detached" });
+    assert.ok(await page.locator("video").evaluate(video => video.paused && Math.abs(video.currentTime - 4) < 0.5));
+    await page.locator("video").focus();
+    await page.keyboard.press("Control+s");
+    await saveNotice.getByRole("button", { name: "知道了" }).click();
+    pass("guest video save gestures show the notice and preserve playback position");
     await page.locator("video").evaluate(video => { video.muted = true; video.loop = true; });
     await page.locator("video").click();
     await page.waitForFunction(() => !document.querySelector("video").paused);
@@ -450,6 +461,9 @@ async function main() {
     await page.keyboard.press("f");
     await page.waitForFunction(() => document.documentElement.dataset.watching === "fullscreen");
     assert.equal(await page.locator(".liquid-bg").first().getAttribute("data-liquid-speed"), "0");
+    await page.locator("video").click({ button: "right" });
+    await saveNotice.getByRole("button", { name: "知道了" }).click();
+    assert.equal(await page.locator(".player-shell").getAttribute("data-player-fullscreen"), "true");
     await page.mouse.move(700, 500);
     await page.locator(".player-version-trigger").click();
     await page.locator(".master-option").nth(1).click();

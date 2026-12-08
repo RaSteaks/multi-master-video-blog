@@ -31,7 +31,7 @@
 | `apps/web/src/app/posts/page.tsx`、`videos/page.tsx` | 删除了标题右侧的"写文章""上传视频"按钮 |
 | `apps/web/src/components/AlbumsToolbar.tsx` | 删除了三个操作按钮，保留弹窗和状态提示。用 `requestedDialog` 跟随 `initialDialog` 的变化，所以已经停留在 `/albums` 时，点菜单也能打开弹窗 |
 | `apps/web/src/app/albums/page.tsx` | `?dialog=` 支持 `upload`、`create`、`film` |
-| `apps/web/src/components/AlbumGallery.tsx` | 单个相簿页的"上传照片"和"管理模式"合并成一个 `ActionMenu`，触发按钮显示"管理"或"管理中"。嵌入在管理弹窗里时（`embedded`）仍只保留单独的上传按钮 |
+| `apps/web/src/components/AlbumGallery.tsx` | （已更新）单个相簿页只保留一个"管理"按钮，打开 `?manage` 工作区，上传在工作区工具条里；嵌入式管理弹窗已移除，见 [相簿文档](albums.md#管理工作区) |
 
 **展开和收起动效必须与外观面板（`AppearanceControl` 的 `.bg-control-panel`）保持一致，这是已经确认的要求：**
 

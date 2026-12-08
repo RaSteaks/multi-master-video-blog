@@ -16,11 +16,12 @@ import {
   waitForPresentedFrame,
 } from "@/lib/master-switch";
 import styles from "./MediaPlayer.module.css";
+import { MediaSaveNotice } from "./MediaSaveNotice";
 import { PlayGlyph, PlayerControls, useVideoClock } from "./PlayerControls";
 import { playerKeyAction, runPlayerKeyAction, seekTarget, togglePlayback } from "@/lib/player-controls";
 import { usePlayerViewing } from "@/lib/player-viewing";
 import { playbackLinkTime } from "@/lib/viewing";
-import { useAuthorDevice } from "@/lib/author-session";
+import { useAuthorDevice, useAuthorSession } from "@/lib/author-session";
 
 type MediaPlayerProps = {
   masters: VideoMaster[];
@@ -78,6 +79,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const shellRef = useRef<HTMLElement | null>(null);
   const device = useAuthorDevice();
+  const visitor = !useAuthorSession().author;
   const linkTimeConsumed = useRef(false);
   const playerRef = useRef<ShakaPlayer | null>(null);
   const playerVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -713,10 +715,12 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
       tabIndex={-1}
       className={`player-shell${viewing.immersive ? " player-immersive" : ""}`}
       data-player-fullscreen={viewing.fullscreen}
+      data-media-save={visitor ? "viewer" : undefined}
       data-controls-idle={viewing.idle}
       data-playing={viewing.playing}
       aria-label="视频播放器"
       onKeyDown={(event) => {
+        if (event.target instanceof Element && event.target.closest(".media-save-notice")) return;
         setPointerAway(false);
         // 1–3 pick a master while focus is inside the player, and close the menu as a
         // click on an option does (the menu itself returns focus it held to the trigger).
@@ -754,6 +758,9 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
             <video
               ref={videoRef}
               className="video-player"
+              data-media-save={visitor ? "surface" : undefined}
+              draggable={visitor || undefined}
+              controlsList="nodownload"
               data-range-limit={localRangeControl && standardRange ? "standard" : "no-limit"}
               tabIndex={-1}
               x-webkit-airplay="allow"
@@ -985,6 +992,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
         </div>
 
       </div>
+      {visitor && <MediaSaveNotice scopeRef={shellRef} />}
     </section>
   );
 }

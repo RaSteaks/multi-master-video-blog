@@ -36,11 +36,11 @@ export function LiquidBackground({ variant = "gray" }: { variant?: LiquidVariant
       if (event.key === LIQUID_STORAGE_KEY || event.key === null) setPreferences(readStoredPreferences());
     };
     const watching = () => {
-      setFullscreen(document.documentElement.dataset.watching === "fullscreen");
+      setFullscreen(document.documentElement.dataset.watching === "fullscreen" || document.documentElement.hasAttribute("data-portfolio"));
       setEverywhere(document.documentElement.hasAttribute("data-liquid-everywhere"));
     };
     const observer = new MutationObserver(watching);
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-watching", "data-liquid-everywhere"] });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-watching", "data-liquid-everywhere", "data-portfolio"] });
     watching();
     window.addEventListener(LIQUID_PREFERENCES_EVENT, receivePreferences);
     window.addEventListener("storage", receiveStorage);

@@ -8,7 +8,7 @@ function fixture(albums) {
   // Exercise the actual management query and serializers without starting a CMS or uploading files.
   const source = fs.readFileSync(path.join(__dirname, "../src/server.cjs"), "utf8");
   const names = ["parseBoolean", "directusFileId", "directusRelationId", "serializeManagedPhoto",
-    "serializeManagedAlbum", "handleAlbumManageGet", "listAlbumPhotos"];
+    "serializeManagedAlbum", "handleAlbumManageGet", "sendManagedAlbum", "isCmsSchemaError", "listAlbumPhotos"];
   const declarations = names.map((name) => {
     const match = source.match(new RegExp("^(?:async )?function " + name + "\\([\\s\\S]*?^}", "m"));
     assert.ok(match, name);
@@ -24,6 +24,8 @@ function fixture(albums) {
     URLSearchParams,
     directusLogin: async () => "test-token",
     getAlbumById: async () => ({ ...albums[0], photos: undefined }),
+    CMS_SCHEMA_MESSAGE: "schema",
+    homePortfolio: { readSelection: async (id) => ({ photoIds: id === 1 ? [1] : [] }) },
     directusRequest: async (pathname) => {
       const fields = new URL(pathname, "http://localhost").searchParams.get("fields").split(",");
       for (const field of ["sdr_image.id", "sdr_image.width", "sdr_image.height"]) {
@@ -49,6 +51,8 @@ test("management preserves portrait dimensions and file IDs for published and dr
   await api.handleAlbumManageGet({}, 1);
   const result = response();
   assert.equal(result.status, 200);
+  assert.deepEqual(Array.from(result.body.home), [1], "the workspace read carries the homepage choice");
+  assert.equal(result.body.homeError, "");
   const photos = result.body.album.photos;
   assert.deepEqual(Array.from(photos, (photo) => [photo.sdrImage, photo.width, photo.height, photo.published]), [
     ["portrait", 2220, 3106, true],

@@ -213,7 +213,7 @@ function useDiagramPainter(
     let held: { pointer: number; x: number; y: number; at: number } | null = null;
 
     function paint() {
-      if (!inView || document.hidden) return;
+      if (!inView || document.hidden || document.documentElement.hasAttribute("data-portfolio")) return;
       const side = surface.clientWidth;
       if (!side || !context) return;
       const ratio = Math.min(devicePixelRatio || 1, MAX_PIXEL_RATIO);
@@ -249,7 +249,7 @@ function useDiagramPainter(
 
     function start() {
       cancelAnimationFrame(frame);
-      if (!inView || document.hidden) return;
+      if (!inView || document.hidden || document.documentElement.hasAttribute("data-portfolio")) return;
       paint();
       lastPaint = performance.now();
       if ((turnable || timed) && !motion.matches) frame = requestAnimationFrame(tick);
@@ -292,6 +292,7 @@ function useDiagramPainter(
     still.redraw = () => { if (motion.matches) paint(); };
     motion.addEventListener("change", start);
     document.addEventListener("visibilitychange", start);
+    document.addEventListener("portfolio-mode", start);
     if (byHand) {
       surface.addEventListener("pointerdown", grab);
       surface.addEventListener("pointermove", drag);
@@ -305,6 +306,7 @@ function useDiagramPainter(
       visibility.disconnect();
       motion.removeEventListener("change", start);
       document.removeEventListener("visibilitychange", start);
+      document.removeEventListener("portfolio-mode", start);
       surface.removeEventListener("pointerdown", grab);
       surface.removeEventListener("pointermove", drag);
       surface.removeEventListener("pointerup", release);

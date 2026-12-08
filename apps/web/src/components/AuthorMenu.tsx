@@ -133,7 +133,10 @@ export function AuthorMenu() {
     const contextGroups = pathname === "/project" ? [GROUPS[2], GROUPS[0], GROUPS[1]]
       : pathname.startsWith("/albums") ? [GROUPS[1], GROUPS[0], GROUPS[2]] : GROUPS;
     return /^\/albums\/[^/]+$/.test(pathname)
-      ? [{ items: [{ label: "上传到此相簿", href: `${pathname}?action=upload`, icon: <PhotoIcon /> }] }, ...contextGroups] : contextGroups;
+      ? [{ items: [
+        { label: "管理此相簿", href: `${pathname}?manage`, icon: <AlbumIcon /> },
+        { label: "上传到此相簿", href: `${pathname}?action=upload`, icon: <PhotoIcon /> },
+      ] }, ...contextGroups] : contextGroups;
   }, [pathname]);
   const authenticatedGroups = groups.map(group => ({ ...group, items: group.items.map(item => {
     if (!("href" in item) || session.author) return item;
@@ -178,7 +181,7 @@ export function AuthorMenu() {
     {/* Routes can share the same groups object; every route change still revokes a held gesture. */}
     <AuthorTray key={pathname} enabled={session.author} expired={device && !session.author} groups={groups} />
     {pathname === "/" ? createPortal(menu, document.body) : menu}
-    {loginOpen ? <AuthorSignIn onClose={() => setLoginOpen(false)} onSuccess={() => { setLoginOpen(false); const next = continuation.current; continuation.current = undefined; next?.(); }} /> : null}
+    {loginOpen ? createPortal(<AuthorSignIn onClose={() => setLoginOpen(false)} onSuccess={() => { setLoginOpen(false); const next = continuation.current; continuation.current = undefined; next?.(); }} />, document.body) : null}
     {dragging ? createPortal(<div className="author-drop-layer" role="status">松开以上传</div>, document.body) : null}
   </>;
 }

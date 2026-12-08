@@ -9,6 +9,7 @@ import {
   assetUrl,
   getAlbum,
 } from "@/lib/directus";
+import { namedAlbumVersions } from "@/lib/album-versions";
 import { siteConfig } from "@/lib/site-config";
 
 type AlbumPageProps = {
@@ -53,6 +54,9 @@ export default async function AlbumPage({ params }: AlbumPageProps) {
       return {
         id: photo.id,
         sdrImage: photo.sdr_image!,
+        versions: namedAlbumVersions((photo.renditions ?? []).map(row => ({
+          file: row.file, name: row.version_name, tags: row.tags
+        }))),
         hdrImage: photo.hdr_image,
         hlgImage:
           photo.renditions?.find((rendition) => rendition.kind === "hlg")?.file ??

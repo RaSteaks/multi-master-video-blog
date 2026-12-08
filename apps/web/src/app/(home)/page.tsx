@@ -1,6 +1,7 @@
 import { Suspense, type CSSProperties } from "react";
 import Image from "next/image";
 import Link from "next/link";
+import { HomePortfolioAvatar } from "@/components/HomePortfolioAvatar";
 import { ContactStrip } from "@/components/ContactStrip";
 import { GitHubContributions } from "@/components/GitHubContributions";
 import { HomeDiagram } from "@/components/HomeDiagram";
@@ -89,7 +90,7 @@ function ProfileHub({
       style={layout ? homeWidgetStyle(layout) : undefined}
       aria-label="个人介绍"
     >
-      <div className="profile-avatar">
+      <HomePortfolioAvatar>
         {siteConfig.home.avatarUrl ? (
           <Image
             src={siteConfig.home.avatarUrl}
@@ -103,7 +104,7 @@ function ProfileHub({
         ) : (
           <span>{siteConfig.home.profileInitials}</span>
         )}
-      </div>
+      </HomePortfolioAvatar>
 
       <h1 id={titleId}>{siteConfig.home.profileName}</h1>
       <p className="profile-role">{siteConfig.home.profileRole}</p>

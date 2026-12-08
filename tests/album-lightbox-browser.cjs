@@ -81,7 +81,9 @@ export function useSearchParams() { return searchParams; }
   await esbuild.build({
     stdin: {
       contents: `import React from "react"; import { createRoot } from "react-dom/client"; import { AlbumGallery } from "./src/components/AlbumGallery";
+        import { AlbumWorkspaceStore } from "./src/lib/album-workspace-store";
         const config = window.__LIGHTBOX_CONFIG__;
+        if (config.props.workspace) config.props.workspace = AlbumWorkspaceStore.fromResponse(config.props.workspace, config.props.initialToken);
         createRoot(document.getElementById("root")).render(React.createElement(AlbumGallery, config.props));`,
       resolveDir: web, loader: "tsx",
     },
@@ -101,7 +103,7 @@ const server = http.createServer((req, res) => {
   if (asset) {
     const id = asset[1];
     const thumb = url.searchParams.has("key");
-    control.requests.push({ path: `${url.pathname}${url.search}`, auth: req.headers.authorization || null, id, thumb, at: Date.now() });
+    control.requests.push({ path: `${url.pathname}${url.search}`, auth: req.headers.authorization || null, referrer: req.headers.referer, id, thumb, at: Date.now() });
     const delay = thumb ? control.thumbnailDelay : control.delays[id] || 0;
     return setTimeout(() => {
       if (thumb && control.thumbnailFailures.has(id)) return send(res, "missing", "text/plain", 404);
@@ -110,13 +112,21 @@ const server = http.createServer((req, res) => {
     }, delay);
   }
   const managed = url.searchParams.get("mode") === "managed";
-  const props = managed ? { initialAlbum: album, initialManagedAlbum: managedAlbum, initialToken: TOKEN } : { initialAlbum: album };
+  const props = managed ? { initialAlbum: album, workspace: { album: managedAlbum, home: [] }, initialToken: TOKEN } : { initialAlbum: album };
+  if (url.searchParams.has("versions")) {
+    const versions = [
+      { file: "v1", name: "暖调 V1", tags: ["SDR", "Rec.709"] },
+      { file: "v2", name: "暖调 V2", tags: ["SDR", "Rec.709"] },
+      { file: "v3", name: "原始 Log", tags: [] }
+    ].slice(0, Number(url.searchParams.get("versions")));
+    props.initialAlbum = { ...album, photos: [{ ...photos[0], versions }, photos[1]] };
+  }
   if (url.searchParams.has("layout")) {
     const selected = url.searchParams.get("layout") === "drag" ? dragPhotos : layoutPhotos;
     const subset = url.searchParams.get("layout") === "single" ? selected.slice(-1) : selected;
     const items = subset.map(photo => url.searchParams.has("unknown") && photo.id === 13 ? { ...photo, width: null, height: null } : photo);
     props.initialAlbum = { ...album, title: "横竖照片排布验收", photos: items };
-    if (managed) props.initialManagedAlbum = { ...managedAlbum, photoCount: items.length, publishedPhotoCount: items.length, hdrPhotoCount: items.filter(photo => photo.hdrImage).length, photos: items.map(photo => ({
+    if (managed) props.workspace.album = { ...managedAlbum, photoCount: items.length, publishedPhotoCount: items.length, hdrPhotoCount: items.filter(photo => photo.hdrImage).length, photos: items.map(photo => ({
       ...managedAlbum.photos[0], id: photo.id, sdrImage: photo.sdrImage, width: photo.width, height: photo.height,
       hdrImage: photo.hdrImage, hdrTransfer: photo.hdrTransfer, hdrPrimaries: photo.hdrPrimaries, hdrBitDepth: photo.hdrBitDepth,
       caption: photo.caption, altText: photo.altText, sortOrder: photo.sortOrder,
@@ -173,6 +183,7 @@ async function newPage(options = {}) {
   current.on("pageerror", (error) => report.pageErrors.push(error.message));
   const params = new URLSearchParams();
   if (options.managed) params.set("mode", "managed");
+  if (options.versions) params.set("versions", String(options.versions));
   if (options.layout) params.set("layout", options.layout);
   if (options.unknown) params.set("unknown", "true");
   await current.goto(`${base}/?${params}`, { waitUntil: options.beforeImages ? "domcontentloaded" : "load" });
@@ -185,6 +196,20 @@ const counter = (p) => p.locator(".album-lightbox-toolbar > span").innerText();
 const shownAlt = (p) => p.locator('[data-role="shown"] img').getAttribute("alt");
 const animationsSince = (p, mark) => p.evaluate((since) => window.__animations.filter((entry) => entry.at >= since), mark);
 const now = (p) => p.evaluate(() => performance.now());
+
+// The lightbox version pickers are DockSelect comboboxes, not native selects.
+function versionPicker(p, name) {
+  return p.getByRole("combobox", { name, exact: true });
+}
+
+async function pickVersion(p, name, value) {
+  await versionPicker(p, name).click();
+  await p.locator(`[role="listbox"] [role="option"][data-value="${value}"]`).click();
+}
+
+function pickedVersion(p, name) {
+  return versionPicker(p, name).getAttribute("data-value");
+}
 
 async function openFromTile(p, id = 1) {
   const mark = await now(p);
@@ -228,6 +253,75 @@ let base;
   base = `http://127.0.0.1:${server.address().port}`;
   browser = await webkit.launch({ headless: true, ...(process.env.WEBKIT_EXECUTABLE ? { executablePath: process.env.WEBKIT_EXECUTABLE } : {}) });
 
+  const noticeTitle = "前面的区域以后再来探索吧";
+  {
+    const { context, page: p } = await newPage();
+    const notice = p.getByRole("dialog", { name: noticeTitle, exact: true });
+    const downloads = [];
+    p.on("download", download => downloads.push(download.suggestedFilename()));
+    await p.locator(".album-photo-open img").first().click({ button: "right" });
+    await notice.getByRole("button", { name: "知道了" }).click();
+    assert.equal(await p.locator(".album-lightbox[open]").count(), 0);
+    await openFromTile(p);
+    const original = p.locator('[data-role="shown"] img');
+    assert.equal(await original.getAttribute("src"), "/api/assets/p1");
+    const close = p.getByRole("button", { name: "关闭灯箱" });
+    await original.click({ button: "right" });
+    await notice.waitFor();
+    assert.ok(await notice.getByRole("button").evaluate(button => button === document.activeElement));
+    await p.screenshot({ path: path.join(output, "visitor-save-notice.png") });
+    await p.keyboard.press("Escape");
+    await notice.waitFor({ state: "detached" });
+    // A native right-click on the picture focuses the lightbox itself in WebKit.
+    assert.ok(await p.locator(".album-lightbox").evaluate(dialog => dialog.contains(document.activeElement)));
+    assert.equal(await counter(p), "01 / 04");
+    await close.focus();
+    await p.keyboard.press("Meta+s");
+    await notice.getByRole("button", { name: "知道了" }).click();
+    assert.ok(await close.evaluate(button => button === document.activeElement));
+    await original.dragTo(original, { sourcePosition: { x: 60, y: 60 }, targetPosition: { x: 140, y: 110 }, force: true });
+    await notice.getByRole("button", { name: "知道了" }).click();
+    assert.equal(await p.locator(".album-rail-thumb img").first().evaluate(img =>
+      img.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }))), false);
+    await notice.getByRole("button", { name: "知道了" }).click();
+    assert.ok(await p.locator(".album-lightbox figcaption").evaluate(caption =>
+      caption.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }))));
+    await p.keyboard.press("ArrowRight");
+    await p.waitForFunction(() => document.querySelector('[data-role="shown"] img')?.alt === "照片 2");
+    assert.deepEqual(downloads, []);
+    pass("Guest save gestures open one dismissible notice; original, lightbox focus and navigation survive");
+    await context.close();
+  }
+  {
+    const { context, page: p } = await newPage({ touch: true, viewport: { width: 390, height: 844 } });
+    const tile = p.locator(".album-photo-open img").first();
+    const notice = p.getByRole("dialog", { name: noticeTitle, exact: true });
+    // Desktop WebKit has no iOS system callout. Deliver its touch sequence to the real tile.
+    const touch = (type, points) => tile.evaluate((img, { type, points }) => {
+      const event = new Event(type, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "touches", { value: points.map(([clientX, clientY]) => ({ clientX, clientY })) });
+      return img.dispatchEvent(event);
+    }, { type, points });
+    await touch("touchstart", [[20, 20]]);
+    await touch("touchmove", [[20, 75]]);
+    await p.waitForTimeout(650);
+    assert.equal(await notice.count(), 0);
+    assert.ok(await touch("touchend", []));
+    await touch("touchstart", [[20, 20]]);
+    await touch("touchstart", [[20, 20], [60, 60]]);
+    await p.waitForTimeout(650);
+    assert.equal(await notice.count(), 0, "Pinch zoom must not open the save notice");
+    await touch("touchcancel", []);
+    await touch("touchstart", [[20, 20]]);
+    await notice.waitFor();
+    assert.equal(await touch("touchend", []), false, "A long press must not become a tap on the tile");
+    await notice.getByRole("button", { name: "知道了" }).tap();
+    await tile.tap();
+    await p.locator(".album-lightbox[open]").waitFor();
+    pass("Stationary touch opens the notice; scrolling and an ordinary tap still work");
+    await context.close();
+  }
+
   // ---- Justified rows: real CSS geometry, image loading and source order ----
   {
     control.thumbnailDelay = 1200;
@@ -263,7 +357,9 @@ let base;
     }
     assert.ok(loaded[3].y - loaded[0].bottom <= 21, "No blank area from a portrait in the preceding row.");
     assert.ok(Math.abs(loaded[6].x - loaded[0].x) < 1 && loaded[6].height <= 261, "Last row stays left aligned at the target height.");
-    assert.ok(control.requests.slice(before).every(request => request.thumb), "Layout never fetches full originals.");
+    // The previous lightbox can still have an original in flight as its context closes.
+    const layoutRequests = control.requests.slice(before).filter(request => request.referrer === p.url());
+    assert.ok(layoutRequests.length > 0 && layoutRequests.every(request => request.thumb), "Layout never fetches full originals.");
     {
       // A gallery mounted on the client is arranged by its layout effect alone.
       const list = p.locator(".album-photo-grid");
@@ -373,7 +469,18 @@ let base;
       const visualOrder = () => p.locator(".album-photo-grid > li").evaluateAll(items => items
         .map(item => ({ id: Number(item.dataset.sortId), box: item.getBoundingClientRect() }))
         .sort((a, b) => a.box.top - b.box.top || a.box.left - b.box.left).map(item => item.id));
-      const save = p.getByRole("button", { name: "保存照片顺序", exact: true });
+      // Every drop saves itself; the harness answers the reorder request.
+      const posts = [];
+      await p.route("**/api/albums/7/photos/reorder", route => {
+        posts.push(JSON.parse(route.request().postData()).photoIds);
+        return route.fulfill({ json: { status: "ok" } });
+      });
+      const saved = async (count) => {
+        for (const deadline = Date.now() + 5000; posts.length < count; await p.waitForTimeout(50)) {
+          assert.ok(Date.now() < deadline, `Expected ${count} order saves, got ${posts.length}.`);
+        }
+        await p.waitForTimeout(50);
+      };
       const handle = p.locator('li[data-sort-id="11"] .sort-handle');
       // Mid-window, clear of the zones near the edges that scroll the page during a drag.
       await handle.evaluate(element => element.scrollIntoView({ block: "center", behavior: "instant" }));
@@ -392,7 +499,10 @@ let base;
       assert.ok(dropped.indexOf(11) > 0, `Photo 11 left the first slot, got ${dropped}.`);
       await p.waitForTimeout(400);
       assert.deepEqual(await visualOrder(), dropped, "Rows follow the committed order.");
-      assert.ok(await save.isEnabled(), "A drag marks the order as unsaved.");
+      await saved(1);
+      await p.getByText("照片顺序已保存。", { exact: true }).waitFor();
+      assert.deepEqual(posts[0], dropped, "A drop saves the full order without a save button.");
+      assert.equal(await p.getByRole("button", { name: "撤销", exact: true }).count(), 1, "The saved order can be undone.");
       // Escape cancels and keyboard arrows on the handle move the photo.
       const second = p.locator(`li[data-sort-id="${dropped[1]}"] .sort-handle`);
       await second.evaluate(element => element.scrollIntoView({ block: "center", behavior: "instant" }));
@@ -407,19 +517,15 @@ let base;
       await p.keyboard.press("Home");
       assert.equal((await tileOrder())[0], dropped[1], "Home moves a focused handle's photo first.");
       const arranged = await tileOrder();
-      let posted = null;
-      const current = await p.evaluate(() => window.__LIGHTBOX_CONFIG__.props.initialManagedAlbum);
-      await p.route("**/api/albums/7/photos/reorder", route => {
-        posted = JSON.parse(route.request().postData()).photoIds;
-        return route.fulfill({ json: { ok: true } });
-      });
-      await p.route("**/api/albums/7/manage", route => route.fulfill({ json: { album: {
-        ...current, photos: posted.map((id, index) => ({ ...current.photos.find(photo => photo.id === id), sortOrder: index })),
-      } } }));
-      await save.click();
-      await p.getByText("照片顺序已保存。").waitFor();
-      assert.deepEqual(posted, arranged, "Saving posts the full arranged order.");
+      await saved(2);
+      assert.equal(posts.length, 2, "Escape sent nothing; the keyboard move sent one save.");
+      assert.deepEqual(posts[1], arranged, "Saving posts the full arranged order.");
       assert.deepEqual(await tileOrder(), arranged);
+      await p.getByRole("button", { name: "撤销", exact: true }).click();
+      await saved(3);
+      assert.deepEqual(posts[2], dropped, "Undo restores and saves the previous order.");
+      assert.deepEqual(await tileOrder(), dropped);
+      await p.getByText("已撤销，照片顺序已恢复。", { exact: true }).waitFor();
       await p.unrouteAll({ behavior: "wait" });
       assert.equal(await p.locator(".album-photo-grid").evaluate(list => list.lastElementChild.getBoundingClientRect().right < list.getBoundingClientRect().right - 40), true,
         "The final row stays left aligned after reordering.");
@@ -444,7 +550,7 @@ let base;
     await loadGalleryThumbnails(p);
     await p.locator(".album-photo-grid").screenshot({ path: path.join(output, "justified-managed.png") });
     assert.ok(control.requests.slice(before).every(request => request.auth === `Bearer ${TOKEN}`));
-    pass("Management rows are compact; drag, keyboard, save and the tile menu work; protected thumbnails retain authentication");
+    pass("Management rows are compact; drops and keyboard moves save themselves, undo restores, the tile menu works; protected thumbnails retain authentication");
     await context.close();
   }
 
@@ -514,8 +620,112 @@ let base;
     await p.keyboard.press("Escape");
     await p.mouse.up();
     assert.deepEqual(await p.locator(".album-photo-grid > li").evaluateAll(items => items.map(item => item.dataset.sortId)), initial);
-    assert.ok(await p.getByRole("button", { name: "顺序未更改", exact: true }).isDisabled(), "Canceling a reflowing drag leaves the saved order clean.");
+    await p.waitForTimeout(700);
+    assert.equal(await p.getByText("改动会自动保存", { exact: true }).count(), 1, "Canceling a reflowing drag saves nothing.");
     pass(`Reflowing rows keep the drag grip anchored (${reducedMotion}) and Escape cancels`, samples);
+    await context.close();
+  }
+
+  {
+    const { context, page: p } = await newPage({ managed: true });
+    const editable = structuredClone(managedAlbum);
+    const authorPhoto = editable.photos[0];
+    await p.route("**/api/albums/7/manage", route => route.fulfill({ json: { album: editable, home: [] } }));
+    await p.route("**/api/albums/7/photos/1/versions", async route => {
+      const request = route.request();
+      assert.equal(request.headers().authorization, "Bearer " + TOKEN);
+      if (request.method() === "PATCH") {
+        const data = request.postDataJSON();
+        assert.deepEqual(data, { fileId: "p1", name: "基础版", tags: ["SDR"] });
+        authorPhoto.renditions.push({ id: 1, file: data.fileId, kind: "custom", versionName: data.name, tags: data.tags });
+      } else {
+        assert.equal(request.method(), "POST");
+        assert.match(request.postDataBuffer().toString(), /暖调新版/);
+        authorPhoto.renditions.push({ id: 2, file: "v2", kind: "custom", versionName: "暖调新版", tags: [] });
+      }
+      await route.fulfill({ json: { photo: authorPhoto } });
+    });
+    await p.getByRole("button", { name: "第 1 张照片的操作" }).click();
+    await p.getByRole("button", { name: "编辑", exact: true }).click();
+    const editor = p.getByRole("group", { name: "照片版本", exact: true });
+    await editor.getByLabel("管理版本").selectOption("p1");
+    await editor.getByLabel("版本名").fill("基础版");
+    await editor.getByLabel("自由标签", {exact:false}).fill("SDR");
+    await editor.getByRole("button", {name:"保存版本信息"}).click();
+    await editor.getByText("版本已保存").waitFor();
+    await editor.getByLabel("管理版本").selectOption("");
+    await editor.getByLabel("版本原图").setInputFiles({name:"warm.png",mimeType:"image/png",buffer:Buffer.from("fixture")});
+    await editor.getByLabel("版本名").fill("暖调新版");
+    await editor.getByRole("button", {name:"新增版本",exact:true}).click();
+    await editor.getByText("版本已保存").waitFor();
+    await p.getByRole("dialog").getByRole("button", {name:"关闭",exact:true}).click();
+    await openFromTile(p);
+    await p.getByRole("button", {name:"对比",exact:true}).click();
+    await p.getByRole("slider", {name:"对比分界线"}).waitFor({state:"attached"});
+    assert.equal(await pickedVersion(p, "版本 B"), "v2");
+    pass("Author names a legacy file and adds a tagged-independent file; both protected originals compare");
+    await context.close();
+  }
+  {
+    const { context, page: p } = await newPage({ versions: 1 });
+    await openFromTile(p);
+    await pickVersion(p, "当前版本", "v1");
+    assert.equal(await p.getByRole("button", {name:"对比",exact:true}).count(),0);
+    // Keyboard: the list opens on ArrowDown, Escape closes only the list, not the lightbox.
+    const picker = versionPicker(p, "当前版本");
+    await picker.focus();
+    await p.keyboard.press("ArrowDown");
+    assert.equal(await picker.getAttribute("aria-expanded"), "true");
+    await p.keyboard.press("Escape");
+    assert.equal(await picker.getAttribute("aria-expanded"), "false");
+    assert.equal(await p.getByRole("dialog").isVisible(), true, "Escape on an open list keeps the lightbox");
+    assert.equal(await pickedVersion(p, "当前版本"), "v1");
+    pass("A single named file cannot form a pair");
+    await context.close();
+  }
+  for (const count of [2, 3]) {
+    const { context, page: p } = await newPage({ versions: count, viewport: { width: 390, height: 844 } });
+    await openFromTile(p);
+    const start = p.getByRole("button", { name: "对比", exact: true });
+    assert.equal(await start.isDisabled(), true, "Unnamed current file cannot start a comparison");
+    await pickVersion(p, "当前版本", "v1");
+    await start.click();
+    const divider = p.getByRole("slider", { name: "对比分界线" });
+    if (count === 3) {
+      assert.equal(await divider.count(), 0);
+      await pickVersion(p, "版本 B", "v2");
+    }
+    await divider.waitFor({ state: "attached" });
+    assert.equal(await pickedVersion(p, "版本 B"), "v2");
+    const frame = divider.locator("..");
+    const box = await frame.boundingBox();
+    assert.ok(box.width > 100 && box.height > 80, "Both originals have a visible shared frame");
+    await frame.click({ button: "right" });
+    await p.getByRole("dialog", { name: noticeTitle, exact: true }).getByRole("button", { name: "知道了" }).click();
+    await p.mouse.move(box.x + box.width * 0.5, box.y + box.height * 0.5);
+    await p.mouse.down();
+    await p.mouse.move(box.x + box.width * 0.78, box.y + box.height * 0.55);
+    await p.mouse.up();
+    assert.ok(Math.abs(Number(await divider.inputValue()) - 78) < 2);
+    // Swapping A and B keeps both originals loaded and the divider where it was.
+    await p.getByRole("button", {name:"交换 A 与 B"}).click();
+    assert.equal(await pickedVersion(p, "版本 A"), "v2");
+    assert.equal(await pickedVersion(p, "版本 B"), "v1");
+    assert.ok(Math.abs(Number(await divider.inputValue()) - 78) < 2, "swap keeps the divider");
+    await p.getByRole("button", {name:"交换 A 与 B"}).click();
+    await p.mouse.dblclick(box.x + box.width * 0.5, box.y + box.height * 0.5);
+    assert.equal(Number(await divider.inputValue()), 50, "double-click recentres the divider");
+    await p.getByRole("button", {name:"上下",exact:true}).click();
+    await p.mouse.click(box.x + box.width * 0.5, box.y + box.height * 0.32);
+    assert.ok(Math.abs(Number(await divider.inputValue()) - 32) < 2);
+    await divider.focus();
+    await p.keyboard.press("ArrowDown");
+    assert.equal(await counter(p), "01 / 02");
+    await p.screenshot({path:path.join(output, "compare-" + count + ".png")});
+    await p.getByRole("button", {name:"结束对比"}).click();
+    assert.equal(await divider.count(), 0);
+    assert.equal(await counter(p), "01 / 02");
+    pass("Named stills compare in place with " + count + " versions");
     await context.close();
   }
 
@@ -850,6 +1060,9 @@ let base;
     const full = requests.filter((entry) => !entry.thumb).map((entry) => entry.id);
     assert.deepEqual([...new Set(full)].sort(), ["p1", "p2"], "management mode does not preload neighbours");
     assert.match(await p.locator('[data-role="shown"] img').getAttribute("src"), /^blob:/);
+    assert.ok(await p.locator('[data-role="shown"] img').evaluate(img =>
+      img.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }))));
+    assert.equal(await p.getByRole("dialog", { name: noticeTitle, exact: true }).count(), 0);
     pass("Management mode: authenticated blob fetches only, no anonymous or speculative requests", { requests: requests.length });
     await context.close();
   }

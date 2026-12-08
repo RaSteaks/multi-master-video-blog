@@ -17,18 +17,20 @@ import {
   type MouseEvent,
 } from "react";
 import {
-  albumApiRequest,
-  fetchManagedAlbum,
+  AlbumRequestError,
   uploadAlbumFormData,
   type ManagedAlbum,
   type ManagedPhoto,
 } from "@/lib/album-management";
+import { describeFailure, homeShown, toggleHome } from "@/lib/album-workspace";
+import { AlbumWorkspaceStore, useAlbumWorkspace } from "@/lib/album-workspace-store";
+import { AlbumInfoPanel, AlbumWorkspaceBar, HomeToggle } from "@/components/AlbumWorkspace";
 import { ActionMenu } from "@/components/ActionMenu";
 import { BackLink } from "@/components/BackLink";
+import { DockSelect } from "@/components/DockSelect";
 import { SortableGrid } from "@/components/SortableGrid";
 import { albumLayoutScript, justifyRows, readAlbumGridMetrics, type AlbumGridMetrics } from "@/lib/album-layout";
-import { canAuthorize, requestAuthorSignIn, useAuthorDevice, useAuthorSession } from "@/lib/author-session";
-import { AuthorCredential } from "@/components/AuthorCredential";
+import { refreshStatus, requestAuthorSignIn, useAuthorDevice, useAuthorSession } from "@/lib/author-session";
 import { ImageLibraryStatus } from "./ImageLibraryStatus";
 import { ImageLibraryProvider, RemoteImageGallery } from "./RemoteImageGallery";
 import { imageUsageText, type ImageUsage } from "@/lib/image-library";
@@ -65,9 +67,14 @@ import {
 } from "@/lib/lightbox-media";
 import { animateElement, prefersReducedMotion, readMotionTokens } from "@/lib/media-motion";
 import styles from "./AlbumLightbox.module.css";
+import { namedAlbumVersions, type AlbumVersion } from "@/lib/album-versions";
+import { PhotoVersionEditor } from "./PhotoVersionEditor";
+import { PhotoWipe } from "./PhotoWipe";
+import { MediaSaveNotice } from "./MediaSaveNotice";
 import { AuthenticatedAssetImage } from "./AuthenticatedAssetImage";
 
 export type GalleryPhoto = {
+  versions?: AlbumVersion[];
   id: number;
   sdrImage: string;
   hdrImage: string | null;
@@ -113,33 +120,31 @@ function AlbumInitialLayout() {
 
 export function AlbumGallery({
   initialAlbum,
-  initialManagedAlbum = null,
+  workspace = null,
   initialToken = "",
-  embedded = false,
-  onManagedAlbumChange,
+  draft = false,
 }: {
   initialAlbum: GalleryAlbum;
-  initialManagedAlbum?: ManagedAlbum | null;
+  /** Start in the workspace with this data (a draft album, or a test harness). */
+  workspace?: AlbumWorkspaceStore | null;
+  /** A manual token for scripted checks; the author's session is used otherwise. */
   initialToken?: string;
-  embedded?: boolean;
-  onManagedAlbumChange?: (album: ManagedAlbum) => void;
+  /** The album has no public page, so leaving the workspace returns to the list. */
+  draft?: boolean;
 }) {
   const router = useRouter();
   const author = useAuthorSession();
   const device = useAuthorDevice();
-  const [adminOpen, setAdminOpen] = useState(Boolean(initialManagedAlbum));
-  const [token, setToken] = useState(initialToken);
-  const [managedAlbum, setManagedAlbum] = useState<ManagedAlbum | null>(
-    initialManagedAlbum,
-  );
+  const token = initialToken;
+  const [store, setStore] = useState(workspace);
+  const storeRef = useRef(store);
+  useEffect(() => { storeRef.current = store; }, [store]);
+  const snapshot = useAlbumWorkspace(store);
+  const managedAlbum = snapshot?.data.album ?? null;
+  const [entering, setEntering] = useState(false);
+  const [entryError, setEntryError] = useState("");
   const [uploadOpen, setUploadOpen] = useState(false);
-  const [adminBusy, setAdminBusy] = useState(false);
-  const [adminError, setAdminError] = useState("");
-  const adminFeedbackId = useId();
-  const tokenRequired = "请输入管理员令牌。";
-  const missingToken = adminError === tokenRequired;
-  const [adminNotice, setAdminNotice] = useState("");
-  const [orderDirty, setOrderDirty] = useState(false);
+  const [finishing, setFinishing] = useState(false);
   const [editingPhoto, setEditingPhoto] = useState<ManagedPhoto | null>(null);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [failedHdr, setFailedHdr] = useState<Set<number>>(() => new Set());
@@ -148,6 +153,7 @@ export function AlbumGallery({
   const uploadPanelRef = useRef<HTMLDivElement | null>(null);
   const galleryRef = useRef<HTMLElement | null>(null);
   const gridRef = useRef<HTMLOListElement | null>(null);
+  const entryRef = useRef<AbortController | null>(null);
   const [gridMetrics, setGridMetrics] = useState<AlbumGridMetrics | null>(null);
   // The lightbox morphs to and from the current photo's tile; null means it fades instead.
   const findTile = useCallback(
@@ -172,16 +178,18 @@ export function AlbumGallery({
       }
     : initialAlbum;
   const photos = visibleAlbum.photos;
-  const publishedCount = photos.filter((photo) => photo.published).length;
   const hdrCount = photos.filter((photo) => photo.hdrImage).length;
   const filmSummary = summarizeFilmStocks(photos);
+  const homeOn = snapshot ? homeShown(snapshot.data) : null;
+  const homeAvailable = Boolean(snapshot && snapshot.data.home !== undefined && managedAlbum?.published);
 
   const ratioOf = (photo: GalleryPhoto) => photo.width && photo.height
     ? photo.width / photo.height
     : loadedRatios[photo.sdrImage] ?? 4 / 5;
   const ratios = new Map(photos.map((photo) => [photo.id, ratioOf(photo)]));
   const hasPhotos = photos.length > 0;
-  const managing = Boolean(managedAlbum);
+  const managing = Boolean(snapshot);
+  const visitor = !managing && !author.author;
 
   // Row breaks depend on the list's width, its CSS row heights (smaller in management)
   // and the window height, which caps every row so a photo fits on screen whole.
@@ -224,87 +232,91 @@ export function AlbumGallery({
   }, [lightboxIndex, photos.length]);
 
   useEffect(() => {
-    if (uploadOpen && managedAlbum) {
+    if (uploadOpen && managing) {
       uploadPanelRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }
-  }, [uploadOpen, Boolean(managedAlbum)]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [uploadOpen, managing]);
 
-  async function loadAdminAlbum(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!canAuthorize(token)) {
-      setAdminError(tokenRequired);
-      event.currentTarget.querySelector<HTMLInputElement>('input[type="password"]')?.focus();
-      return null;
-    }
-    setAdminBusy(true);
-    setAdminError("");
-    try {
-      // Management fetches only the selected album, including draft photos.
-      const album = await fetchManagedAlbum(token, initialAlbum.id);
-      if (!album) {
-        throw new Error("管理列表中未找到当前相簿。");
-      }
-      setManagedAlbum(album);
-      onManagedAlbumChange?.(album);
-      setOrderDirty(false);
-      setAdminNotice("管理模式已启用，草稿照片也会显示。");
-      return album;
-    } catch (cause) {
-      setAdminError(cause instanceof Error ? cause.message : "验证失败。");
-      return null;
-    } finally {
-      setAdminBusy(false);
-    }
-  }
-
-  async function refreshAdminAlbum() {
-    const album = await fetchManagedAlbum(token, initialAlbum.id);
-    if (!album) throw new Error("管理列表中未找到当前相簿。");
-    setManagedAlbum(album);
-    onManagedAlbumChange?.(album);
-    setOrderDirty(false);
-    return album;
-  }
-
-  async function mutate<T>(
-    action: () => Promise<T>,
-    successMessage: string,
-  ): Promise<T | null> {
-    setAdminBusy(true);
-    setAdminError("");
-    setAdminNotice("");
-    try {
-      const result = await action();
-      await refreshAdminAlbum();
-      setAdminNotice(successMessage);
-      router.refresh();
-      return result;
-    } catch (cause) {
-      setAdminError(cause instanceof Error ? cause.message : "操作失败。");
-      return null;
-    } finally {
-      setAdminBusy(false);
-    }
-  }
-
-  /** Open verification before the uploader; either a session or manual token may authorize it. */
-  const openUpload = useCallback(() => {
-    setAdminOpen(true);
-    setUploadOpen(true);
+  useEffect(() => () => {
+    entryRef.current?.abort();
+    entryRef.current = null;
+    void storeRef.current?.flush();
   }, []);
 
-  function toggleAdmin() {
-    if (adminOpen) {
-      setAdminOpen(false);
-      setUploadOpen(false);
-      setManagedAlbum(null);
-      setToken("");
-      setAdminError("");
-      setAdminNotice("");
-      setOrderDirty(false);
-      return;
+  const manageHref = `/albums/${encodeURIComponent(initialAlbum.slug)}?manage`;
+  const publicHref = `/albums/${encodeURIComponent(initialAlbum.slug)}`;
+
+  /** Open the workspace: sign in if needed, then read the album with its drafts. */
+  const enter = useCallback(async (upload: boolean) => {
+    if (upload) setUploadOpen(true);
+    if (storeRef.current || entryRef.current) return;
+    const controller = new AbortController();
+    entryRef.current = controller;
+    setEntering(true);
+    setEntryError("");
+    try {
+      const signedIn = Boolean(token.trim())
+        || (await refreshStatus().catch(() => null))?.author;
+      if (controller.signal.aborted) return;
+      if (!signedIn) {
+        // Without a session the address must not claim the workspace is open.
+        // Only an author's device is offered the sign-in; a visitor just sees the album.
+        router.replace(publicHref, { scroll: false });
+        // Read the device mark now: on a first load this runs before the session store publishes it.
+        const authorDevice = document.cookie.split(";").some(cookie => cookie.trim() === "author_device=1");
+        if (authorDevice) requestAuthorSignIn(() => router.replace(upload ? `${publicHref}?action=upload` : manageHref, { scroll: false }));
+        return;
+      }
+      const next = await AlbumWorkspaceStore.load(token, { id: initialAlbum.id }, controller.signal);
+      if (controller.signal.aborted) return;
+      // Mark it open now, so an address change in the same commit cannot load it twice.
+      storeRef.current = next;
+      setStore(next);
+    } catch (cause) {
+      if (controller.signal.aborted) return;
+      setEntryError(`无法进入管理：${cause instanceof AlbumRequestError
+        ? describeFailure(cause.status, cause.message, cause.code)
+        : "网络连接中断，请检查网络后重试。"}`);
+      router.replace(publicHref, { scroll: false });
+    } finally {
+      if (entryRef.current === controller) {
+        entryRef.current = null;
+        setEntering(false);
+      }
     }
-    setAdminOpen(true);
+  }, [initialAlbum.id, manageHref, publicHref, router, token]);
+
+  /** Back cancels entry even before a store exists. A held queue survives navigation in this tab. */
+  const leave = useCallback((refresh = true) => {
+    entryRef.current?.abort();
+    entryRef.current = null;
+    setEntering(false);
+    setUploadOpen(false);
+    const current = storeRef.current;
+    if (!current) return;
+    storeRef.current = null;
+    setStore(null);
+    setEditingPhoto(null);
+    if (current.getSnapshot().pending) void current.flush();
+    else current.dispose();
+    if (refresh) router.refresh();
+  }, [router]);
+
+  async function finish() {
+    if (!store) return;
+    setFinishing(true);
+    const saved = await store.flush();
+    setFinishing(false);
+    if (!saved) return;
+    const album = store.getSnapshot().data.album;
+    leave(false);
+    if (!album.published) {
+      router.push("/albums");
+    } else {
+      // A draft just published gets its public page at this same address.
+      router.replace(publicHref, { scroll: false });
+      router.refresh();
+    }
   }
 
   function openLightbox(
@@ -321,98 +333,32 @@ export function AlbumGallery({
     window.setTimeout(() => lastTrigger.current?.focus({ preventScroll: true }), 0);
   }
 
-  /** The drag handle only rearranges locally; "保存照片顺序" sends the result. */
-  function reorderPhotos(ids: number[]) {
-    if (!managedAlbum) return;
-    const byId = new Map(managedAlbum.photos.map((photo) => [photo.id, photo]));
-    const next = ids.flatMap((id) => byId.get(id) ?? []);
-    if (next.length !== managedAlbum.photos.length) return;
-    setManagedAlbum({
-      ...managedAlbum,
-      photos: next.map((photo, photoIndex) => ({
-        ...photo,
-        sortOrder: photoIndex,
-      })),
-    });
-    setOrderDirty(true);
-  }
-
-
-  async function saveOrder() {
-    if (!managedAlbum) return;
-    await mutate(
-      () =>
-        albumApiRequest(
-          `/api/albums/${managedAlbum.id}/photos/reorder`,
-          token,
-          {
-            method: "POST",
-            body: JSON.stringify({
-              photoIds: managedAlbum.photos.map((photo) => photo.id),
-            }),
-          },
-        ),
-      "照片顺序已保存。",
-    );
-  }
-
-  async function setCover(photo: GalleryPhoto) {
-    if (!managedAlbum || !photo.published) return;
-    await mutate(
-      () =>
-        albumApiRequest(`/api/albums/${managedAlbum.id}/cover`, token, {
-          method: "PUT",
-          body: JSON.stringify({ photoId: photo.id }),
-        }),
-      "相簿封面已更新。",
-    );
-  }
-
-  async function deletePhoto(photo: GalleryPhoto) {
-    if (!managedAlbum) return;
+  function deletePhoto(photo: GalleryPhoto) {
+    if (!store) return;
     const confirmed = window.confirm(
-      "确定从相簿删除这张照片吗？照片记录无法恢复，其他位置仍在使用的原图会保留。",
+      "确定从相簿删除这张照片吗？删除后无法撤销，其他位置仍在使用的原图会保留。",
     );
-    if (!confirmed) return;
-    const result = await mutate(
-      () =>
-        albumApiRequest<{
-          status: "ok" | "partial";
-          deletedPhotoId: number;
-          cleanupRequired: boolean;
-          orphanFileIds: string[];
-        }>(
-          `/api/albums/${managedAlbum.id}/photos/${photo.id}`,
-          token,
-          { method: "DELETE" },
-      ),
-      "照片已从相簿删除。",
-    );
-    if (result?.cleanupRequired) {
-      setAdminNotice("");
-      setAdminError(
-        `照片已从相簿删除。请在 Directus 核对文件 ${result.orphanFileIds.join("、")} 的引用后再决定是否清理。`,
-      );
-    }
+    if (confirmed) store.edit({ kind: "delete", photoId: photo.id });
   }
 
   const selectedPhoto =
     lightboxIndex === null ? null : photos[lightboxIndex] ?? null;
-  const RootElement = embedded ? "div" : "main";
-  const TitleElement = embedded ? "h2" : "h1";
 
   return (
-    <RootElement
+    <main
       ref={(element: HTMLElement | null) => {
         galleryRef.current = element;
       }}
-      className={`${embedded ? "album-manager-workspace " : "shell shell-with-back-link page-stack "}album-detail`}
+      className={`shell shell-with-back-link page-stack album-detail${managing ? " is-managing" : ""}`}
     >
-      {!embedded ? <Suspense fallback={null}><AlbumUploadRequest onRequest={openUpload} /></Suspense> : null}
-      {!embedded ? <BackLink href="/albums" label="返回相簿" /> : null}
+      <Suspense fallback={null}>
+        {/* A draft has no public view to return to, so Back keeps its workspace. */}
+        <AlbumManageRequest onEnter={enter} onLeave={draft ? keepWorkspace : leave} />
+      </Suspense>
+      <BackLink href="/albums" label="返回相簿" />
       <header className="album-detail-header">
         <div>
-          <TitleElement>{visibleAlbum.title}</TitleElement>
+          <h1>{visibleAlbum.title}</h1>
           <p className="meta-line album-detail-meta">
             <data value={photos.length}>{photos.length}</data> 张照片
             {hdrCount ? <> · <data value={hdrCount}>{hdrCount}</data> 组 HDR</> : null}
@@ -422,171 +368,52 @@ export function AlbumGallery({
             <p className="summary">{visibleAlbum.description}</p>
           ) : null}
         </div>
-        <div className="album-detail-aside">
-          {adminOpen ? (
-            <dl className="album-detail-stats">
-              <div>
-                <dt>照片</dt>
-                <dd>
-                  {managedAlbum
-                    ? `${publishedCount}/${photos.length}`
-                    : photos.length}
-                </dd>
-              </div>
-              <div>
-                <dt>HDR 配对</dt>
-                <dd>{hdrCount}</dd>
-              </div>
-              <div>
-                <dt>状态</dt>
-                <dd>{visibleAlbum.published ? "公开" : "草稿"}</dd>
-              </div>
-            </dl>
-          ) : null}
-          <div className="album-detail-actions">
-            {embedded ? (
+        {!managing && device ? (
+          <div className="album-detail-aside">
+            <div className="album-detail-actions">
               <button
-                className="album-action-button"
                 type="button"
-                aria-expanded={uploadOpen}
-                aria-controls="album-upload-panel"
-                onClick={openUpload}
+                className="album-action-button"
+                disabled={entering}
+                aria-busy={entering || undefined}
+                onClick={() => author.author
+                  ? router.push(manageHref, { scroll: false })
+                  : requestAuthorSignIn(() => router.push(manageHref, { scroll: false }))}
               >
-                <UploadIcon />
-                上传照片
+                <SlidersIcon />
+                {entering ? "正在载入…" : "管理"}
               </button>
-            ) : device ? (
-              <ActionMenu
-                label="管理此相簿"
-                triggerClassName="album-action-button"
-                trigger={
-                  <>
-                    <SlidersIcon />
-                    {adminOpen ? "管理中" : "管理"}
-                    <ChevronIcon />
-                  </>
-                }
-                groups={[
-                  {
-                    items: [
-                      { label: "上传照片", icon: <UploadIcon />, onSelect: () => author.author ? openUpload() : requestAuthorSignIn(openUpload) },
-                      {
-                        label: adminOpen ? "退出管理模式" : "进入管理模式",
-                        icon: <SlidersIcon />,
-                        onSelect: () => author.author ? toggleAdmin() : requestAuthorSignIn(toggleAdmin),
-                      },
-                    ],
-                  },
-                ]}
-              />
-            ) : null}
+            </div>
+            {entryError ? <p className="album-admin-feedback is-error" role="alert">{entryError}</p> : null}
           </div>
-        </div>
+        ) : null}
       </header>
 
-      {adminOpen ? (
-        <section
-          className="album-admin-panel"
-          id="album-admin-panel"
-          aria-label="相簿管理模式"
-        >
-          {!managedAlbum ? (
-            <form
-              className="album-admin-login"
-              onSubmit={loadAdminAlbum}
-              noValidate
-            >
-              <div>
-                <p className="eyebrow">受保护的管理视图</p>
-                <h2>载入草稿与编辑工具</h2>
-                <p>令牌只保存在当前组件内，不写入持久存储。</p>
-              </div>
-              <AuthorCredential token={token}><label className="album-field">
-                <span>管理员令牌</span>
-                <input
-                  type="password"
-                  value={token}
-                  onChange={(event) => {
-                    setToken(event.target.value);
-                    if (missingToken) setAdminError("");
-                  }}
-                  autoComplete="new-password"
-                  autoFocus
-                  required={!author.author}
-                  aria-invalid={missingToken || undefined}
-                  aria-describedby={missingToken ? adminFeedbackId : undefined}
-                />
-              </label></AuthorCredential>
-              <button
-                className="album-action-button album-action-button--primary"
-                type="submit"
-                disabled={adminBusy}
-              >
-                {adminBusy ? "正在验证…" : "进入管理模式"}
-              </button>
-            </form>
-          ) : (
-            <>
-              {uploadOpen ? (
-                <div id="album-upload-panel" ref={uploadPanelRef}>
-                  <AlbumPhotoUploader
-                    albumId={managedAlbum.id}
-                    token={token}
-                    onClose={() => setUploadOpen(false)}
-                    onUploaded={async (message) => {
-                      await refreshAdminAlbum();
-                      setAdminNotice(message);
-                      router.refresh();
-                    }}
-                  />
-                </div>
-              ) : null}
-              <AlbumAdminForm
-                key={`${managedAlbum.id}-${managedAlbum.updatedAt}`}
-                album={managedAlbum}
-                busy={adminBusy}
-                onSave={async (patch) => {
-                  const saved = await mutate(
-                    () =>
-                      albumApiRequest(
-                        `/api/albums/${managedAlbum.id}`,
-                        token,
-                        {
-                          method: "PATCH",
-                          body: JSON.stringify(patch),
-                        },
-                      ),
-                    "相簿标题、说明与发布状态已保存。",
-                  );
-                  if (saved && !patch.published && !embedded) {
-                    router.push("/albums");
-                  }
+      {snapshot && store ? (
+        <>
+          <AlbumWorkspaceBar
+            snapshot={snapshot}
+            uploadOpen={uploadOpen}
+            finishing={finishing}
+            onUpload={() => setUploadOpen((open) => !open)}
+            onDone={() => void finish()}
+            onDismiss={store.dismiss}
+          />
+          {uploadOpen ? (
+            <div id="album-upload-panel" className="album-workspace-upload" ref={uploadPanelRef}>
+              <AlbumPhotoUploader
+                albumId={snapshot.data.album.id}
+                token={token}
+                onClose={() => setUploadOpen(false)}
+                onUploaded={async (message) => {
+                  await store.reload();
+                  store.notice(message);
                 }}
               />
-              <div className="album-admin-order">
-                <p>
-                  拖动照片右上角的手柄（或聚焦后用方向键）调整顺序，再统一保存。封面只能使用已发布
-                  SDR 照片。
-                </p>
-                <button
-                  className="album-action-button album-action-button--primary"
-                  type="button"
-                  disabled={adminBusy || !orderDirty}
-                  onClick={() => void saveOrder()}
-                >
-                  {orderDirty ? "保存照片顺序" : "顺序未更改"}
-                </button>
-              </div>
-            </>
-          )}
-          <p
-            id={adminFeedbackId}
-            className={`album-admin-feedback${adminError ? " is-error" : ""}`}
-            role={adminError ? "alert" : "status"}
-          >
-            {adminError || adminNotice}
-          </p>
-        </section>
+            </div>
+          ) : null}
+          <AlbumInfoPanel key={snapshot.data.album.id} data={snapshot.data} edit={store.edit} />
+        </>
       ) : null}
 
       {photos.length ? (
@@ -595,15 +422,16 @@ export function AlbumGallery({
           className={`album-photo-grid${managing ? " album-photo-grid--managed" : ""}`}
           listRef={gridRef}
           listProps={{ "data-arranged": gridMetrics ? "" : undefined, suppressHydrationWarning: true }}
-          enabled={managing && !adminBusy}
-          onReorder={reorderPhotos}
+          enabled={managing}
+          onReorder={(ids) => store?.edit({ kind: "order", photoIds: ids })}
           arrange={arrangePhotos}
           items={photos.map((photo, index) => {
             const isCover = visibleAlbum.coverImage === photo.sdrImage;
             const ratio = ratioOf(photo);
+            const title = photo.caption || photo.altText || `第 ${index + 1} 张照片`;
             return {
               id: photo.id,
-              title: photo.caption || photo.altText || `第 ${index + 1} 张照片`,
+              title,
               props: {
                 className: !photo.published ? "is-draft" : undefined,
                 style: { "--album-photo-ratio": ratio } as CSSProperties,
@@ -611,11 +439,12 @@ export function AlbumGallery({
                 suppressHydrationWarning: true,
               },
               content: (
-                <article className="album-photo-tile">
+                <article className={managing ? "album-photo-tile album-photo-tile--managed" : "album-photo-tile"}>
                   <button
                     className="album-photo-open"
                     type="button"
                     data-photo-tile={photo.id}
+                    data-media-save={visitor ? "surface" : undefined}
                     onClick={(event) => openLightbox(index, event)}
                     aria-label={`查看第 ${index + 1} 张照片${
                       photo.caption ? `：${photo.caption}` : ""
@@ -660,6 +489,15 @@ export function AlbumGallery({
                       <span className="album-photo-draft">封面</span>
                     ) : null}
                   </button>
+                  {snapshot && store && homeAvailable ? (
+                    <HomeToggle
+                      label={title}
+                      checked={Boolean(homeOn?.has(photo.id))}
+                      disabled={!photo.published || !photo.sdrImage}
+                      reason={photo.published ? undefined : "草稿照片公开后才能上首页"}
+                      onChange={(on) => store.edit({ kind: "home", photoIds: toggleHome(snapshot.data, photo.id, on) })}
+                    />
+                  ) : null}
                   <div className="album-photo-caption">
                     <span className="album-photo-number" aria-hidden="true">
                       {String(index + 1).padStart(2, "0")}
@@ -669,7 +507,7 @@ export function AlbumGallery({
                     {/* Management uses the HDR badge on the image, leaving narrow
                         portrait captions enough room for their action button. */}
                     {photo.hdrImage && !managedAlbum ? <span>SDR + HDR</span> : null}
-                    {managedAlbum ? (
+                    {managedAlbum && store ? (
                       <ActionMenu
                         label={`第 ${index + 1} 张照片的操作`}
                         className="album-photo-menu"
@@ -678,19 +516,19 @@ export function AlbumGallery({
                           {
                             items: [
                               ...(photo.published && !isCover
-                                ? [{ label: "设为封面", icon: null, onSelect: () => { if (!adminBusy) void setCover(photo); } }]
+                                ? [{ label: "设为封面", icon: null, onSelect: () => store.edit({ kind: "cover", photoId: photo.id }) }]
                                 : []),
                               {
                                 label: "编辑",
                                 icon: null,
                                 onSelect: () => {
                                   const managed = managedAlbum.photos.find((item) => item.id === photo.id);
-                                  if (managed && !adminBusy) setEditingPhoto(managed);
+                                  if (managed) setEditingPhoto(managed);
                                 },
                               },
                             ],
                           },
-                          { items: [{ label: "删除", icon: null, onSelect: () => { if (!adminBusy) void deletePhoto(photo); } }] },
+                          { items: [{ label: "删除", icon: null, onSelect: () => deletePhoto(photo) }] },
                         ]}
                       />
                     ) : null}
@@ -708,7 +546,7 @@ export function AlbumGallery({
           </span>
           <div>
             <h2>这个相簿还没有公开照片</h2>
-            <p>{device ? "打开标题区的“管理”，选择“上传照片”加入第一批照片。" : "照片整理中。"}</p>
+            <p>{managing ? "点上方的“上传照片”加入第一批照片。" : device ? "点标题区的“管理”，再点“上传照片”加入第一批照片。" : "照片整理中。"}</p>
           </div>
         </section>
       )}
@@ -716,6 +554,7 @@ export function AlbumGallery({
       {selectedPhoto && lightboxIndex !== null ? (
         <PhotoLightbox
           token={managedAlbum ? token : undefined}
+          visitor={visitor}
           photo={selectedPhoto}
           index={lightboxIndex}
           total={photos.length}
@@ -745,183 +584,80 @@ export function AlbumGallery({
         />
       ) : null}
 
-      {editingPhoto && managedAlbum ? (
+      {visitor && <MediaSaveNotice scopeRef={galleryRef} />}
+      {editingPhoto && store && managedAlbum ? (
         <PhotoEditDialog
           photo={editingPhoto}
           token={token}
-          busy={adminBusy}
+          busy={false}
+          onVersionSaved={async updated => {
+            setEditingPhoto(current => current?.id === updated.id ? updated : current);
+            if (!(await store.reload())) store.notice("版本已保存，相簿列表待刷新。");
+          }}
           onClose={() => setEditingPhoto(null)}
           onSave={async (patch) => {
-            const saved = await mutate(
-              () =>
-                albumApiRequest(
-                  `/api/albums/${managedAlbum.id}/photos/${editingPhoto.id}`,
-                  token,
-                  {
-                    method: "PATCH",
-                    body: JSON.stringify(patch),
-                  },
-                ),
-              "照片说明、替代文本与发布状态已保存。",
-            );
-            if (saved) setEditingPhoto(null);
+            store.edit({ kind: "photo", photoId: editingPhoto.id, patch });
+            setEditingPhoto(null);
           }}
           onUploadHdr={async (file, onProgress) => {
-            setAdminBusy(true);
-            setAdminError("");
-            setAdminNotice("");
             const formData = new FormData();
             formData.append("hdrFiles", file, file.name);
-            try {
-              const response = await uploadAlbumFormData<{
-                status: string;
-                imageUsage?: ImageUsage;
-                photo: ManagedPhoto;
-                cleanupRequired?: boolean;
-                orphanFileIds?: string[];
-              }>(
-                `/api/albums/${managedAlbum.id}/photos/${editingPhoto.id}/hdr`,
-                token,
-                formData,
-                onProgress,
-              );
-              setEditingPhoto(response.photo);
-              setFailedHdr((current) => {
-                const next = new Set(current);
-                next.delete(editingPhoto.id);
-                return next;
-              });
-              const message = response.cleanupRequired
-                ? "HDR 已替换，旧原图的引用需要在 Directus 中核对。"
-                : "HDR 版本已完成手动配对。";
-              let notice = message + imageUsageText(response.imageUsage);
-              try { await refreshAdminAlbum(); }
-              catch { notice += "相簿列表待刷新。"; }
-              setAdminNotice(notice);
-              return notice;
-            } catch (cause) {
-              const message =
-                cause instanceof Error ? cause.message : "HDR 上传失败。";
-              setAdminError(message);
-              throw cause;
-            } finally {
-              setAdminBusy(false);
-            }
+            const response = await uploadAlbumFormData<{
+              status: string;
+              imageUsage?: ImageUsage;
+              photo: ManagedPhoto;
+              cleanupRequired?: boolean;
+              orphanFileIds?: string[];
+            }>(
+              `/api/albums/${managedAlbum.id}/photos/${editingPhoto.id}/hdr`,
+              token,
+              formData,
+              onProgress,
+            );
+            setEditingPhoto(response.photo);
+            setFailedHdr((current) => {
+              const next = new Set(current);
+              next.delete(editingPhoto.id);
+              return next;
+            });
+            const message = response.cleanupRequired
+              ? "HDR 已替换，旧原图的引用需要在 Directus 中核对。"
+              : "HDR 版本已完成手动配对。";
+            const notice = message + imageUsageText(response.imageUsage);
+            if (!(await store.reload())) return `${notice}相簿列表待刷新。`;
+            store.notice(notice);
+            return notice;
           }}
         />
       ) : null}
-    </RootElement>
+    </main>
   );
 }
 
-// Isolate query-string subscription from the server-rendered public gallery.
-function AlbumUploadRequest({ onRequest }: { onRequest: () => void }) {
+
+const keepWorkspace = () => {};
+
+/** The workspace lives in the address: ?manage opens it, Back closes it, and the
+ * author menu's ?action=upload opens it with the uploader. Isolated so the
+ * server-rendered public gallery does not subscribe to the query string. */
+function AlbumManageRequest({ onEnter, onLeave }: { onEnter: (upload: boolean) => void; onLeave: () => void }) {
   const search = useSearchParams();
   const router = useRouter();
+  const wanted = search.has("manage");
+  const upload = search.get("action") === "upload";
+  const previous = useRef(false);
   useEffect(() => {
-    if (search.get("action") !== "upload") return;
-    onRequest();
-    const url = new URL(location.href);
-    url.searchParams.delete("action");
-    router.replace(`${url.pathname}${url.search}${url.hash}`, { scroll: false });
-  }, [search, router, onRequest]);
+    if (upload) {
+      previous.current = true;
+      onEnter(true);
+      router.replace(`${location.pathname}?manage${location.hash}`, { scroll: false });
+      return;
+    }
+    if (wanted) onEnter(false);
+    else if (previous.current) onLeave();
+    previous.current = wanted;
+  }, [wanted, upload, onEnter, onLeave, router]);
   return null;
-}
-
-export function ManagedAlbumGallery({
-  album,
-  token,
-  onAlbumChange,
-}: {
-  album: ManagedAlbum;
-  token: string;
-  onAlbumChange?: (album: ManagedAlbum) => void;
-}) {
-  return (
-    <AlbumGallery
-      initialAlbum={managedAlbumToGallery(album)}
-      initialManagedAlbum={album}
-      initialToken={token}
-      embedded
-      onManagedAlbumChange={onAlbumChange}
-    />
-  );
-}
-
-function AlbumAdminForm({
-  album,
-  busy,
-  onSave,
-}: {
-  album: ManagedAlbum;
-  busy: boolean;
-  onSave: (patch: {
-    title: string;
-    description: string;
-    published: boolean;
-  }) => Promise<void>;
-}) {
-  const [title, setTitle] = useState(album.title);
-  const [description, setDescription] = useState(album.description);
-  const [published, setPublished] = useState(album.published);
-  const canSave = !busy && Boolean(title.trim());
-
-  return (
-    <form
-      className="album-admin-form"
-      noValidate
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (!canSave) return;
-        void onSave({ title, description, published });
-      }}
-    >
-      <div className="album-form-grid">
-        <label className="album-field">
-          <span>相簿标题</span>
-          <input
-            value={title}
-            onChange={(event) => setTitle(event.target.value)}
-            maxLength={200}
-            required
-          />
-        </label>
-        <label className="album-field">
-          <span>Slug（只读）</span>
-          <input value={album.slug} readOnly />
-        </label>
-      </div>
-      <label className="album-field">
-        <span>相簿说明</span>
-        <textarea
-          className="resize-none"
-          value={description}
-          onChange={(event) => setDescription(event.target.value)}
-          maxLength={5000}
-          rows={3}
-        />
-      </label>
-      <div className="album-admin-form-footer">
-        <label className="album-switch album-switch--compact">
-          <input
-            type="checkbox"
-            checked={published}
-            onChange={(event) => setPublished(event.target.checked)}
-          />
-          <span>
-            <strong>{published ? "相簿公开" : "保存为草稿"}</strong>
-          </span>
-        </label>
-        <button
-          className="album-action-button"
-          type="submit"
-          disabled={!canSave}
-        >
-          {busy ? "保存中…" : "保存相簿"}
-        </button>
-      </div>
-    </form>
-  );
 }
 
 function PhotoEditDialog({
@@ -931,7 +667,9 @@ function PhotoEditDialog({
   onClose,
   onSave,
   onUploadHdr,
+  onVersionSaved,
 }: {
+  onVersionSaved: (photo: ManagedPhoto) => Promise<void>;
   photo: ManagedPhoto;
   token: string;
   busy: boolean;
@@ -1039,6 +777,7 @@ function PhotoEditDialog({
           />
           <small>请描述画面内容，方便使用读屏器的访客理解照片。</small>
         </label>
+        <PhotoVersionEditor photo={photo} token={token} onSaved={onVersionSaved} />
         <section
           className="album-manual-hdr"
           aria-labelledby={hdrHeadingId}
@@ -1171,6 +910,7 @@ const SWIPE_HANDOFF_MS = 120;
 
 function PhotoLightbox({
   token,
+  visitor,
   photo,
   index,
   total,
@@ -1185,6 +925,7 @@ function PhotoLightbox({
   findTile,
 }: {
   token?: string;
+  visitor: boolean;
   photo: GalleryPhoto;
   index: number;
   total: number;
@@ -1233,7 +974,7 @@ function PhotoLightbox({
     () => typeof window !== "undefined" && Boolean(window.matchMedia?.("(dynamic-range: high)").matches),
   );
   // A manual version choice belongs to one photo; moving on starts from the preferred version.
-  const [rangeChoice, setRangeChoice] = useState<{ photoId: number; range: PhotoRange } | null>(null);
+  const [rangeChoice, setRangeChoice] = useState<{ photoId: number; range: PhotoRange; file?: string } | null>(null);
   const [hlgFailedId, setHlgFailedId] = useState<number | null>(null);
   const hlgFailed = hlgFailedId === photo.id;
   const canUsePq = Boolean(photo.hdrUrl && !hdrFailed);
@@ -1246,7 +987,25 @@ function PhotoLightbox({
     (chosenRange === "HLG" && !canUseHlg)
       ? preferredRange
       : chosenRange;
-  const source = photoRangeSource(photo, activeRange, { pqFailed: hdrFailed, hlgFailed });
+  const [failedVersions, setFailedVersions] = useState<Set<string>>(() => new Set());
+  const [comparison, setComparison] = useState<{ photoId: number; a: string; b: string } | null>(null);
+  const [axis, setAxis] = useState<"x" | "y">("x");
+  const versions = photo.versions ?? [];
+  const custom = rangeChoice?.photoId === photo.id
+    ? versions.find(version => version.file === rangeChoice.file) : undefined;
+  const source = custom ? assetUrl(custom.file)! : photoRangeSource(photo, activeRange, { pqFailed: hdrFailed, hlgFailed });
+  const currentFile = custom?.file ?? (activeRange === "SDR" ? photo.sdrImage : activeRange === "PQ" ? photo.hdrImage : photo.hlgImage);
+  const named = versions.filter(version => !failedVersions.has(version.file) &&
+    !(version.file === photo.hdrImage && hdrFailed) && !(version.file === photo.hlgImage && hlgFailed));
+  const currentVersion = named.find(version => version.file === currentFile);
+  const comparing = comparison?.photoId === photo.id;
+  const sideA = comparing ? named.find(version => version.file === comparison.a) : undefined;
+  const sideB = comparing ? named.find(version => version.file === comparison.b) : undefined;
+  const legacyFiles = [photo.sdrImage, photo.hdrImage, photo.hlgImage];
+  function versionName(file: string | null, fallback: string) {
+    return versions.find(version => version.file === file)?.name ?? fallback;
+  }
+
   const alt = photo.altText || photo.caption || `相簿照片 ${index + 1}`;
   const targetKey = `${photo.id}:${activeRange}:${source}`;
 
@@ -1645,7 +1404,7 @@ function PhotoLightbox({
   useEffect(() => {
     const stage = stageRef.current;
     const dialog = dialogRef.current;
-    if (!stage || !dialog) return;
+    if (!stage || !dialog || comparing) return;
     type Gesture = {
       pointerId: number;
       startX: number;
@@ -1859,7 +1618,7 @@ function PhotoLightbox({
       window.removeEventListener("pointercancel", onPointerCancel, true);
       end();
     };
-  }, [cancelLayerMotion, clearSwipeTimer, promote, requestClose, settleLayer]);
+  }, [cancelLayerMotion, clearSwipeTimer, comparing, promote, requestClose, settleLayer]);
 
   // Slide the whole strip so the active thumbnail sits at the rail's center (vertical on desktop,
   // horizontal in the narrow-screen strip). The first placement is instant; later ones are animated by CSS.
@@ -1898,7 +1657,10 @@ function PhotoLightbox({
   function onLayerError(layer: LightboxLayer) {
     // A stale request failing must not change the current photo's version.
     if (layer.key !== latestTargetRef.current) return;
-    if (layer.range === "PQ" && layer.src === photo.hdrUrl) {
+    if (custom && layer.src === assetUrl(custom.file)) {
+      setFailedVersions(previous => new Set(previous).add(custom.file));
+      setRangeChoice(null);
+    } else if (layer.range === "PQ" && layer.src === photo.hdrUrl) {
       onHdrFailure();
       setRangeChoice({ photoId: layer.photoId, range: canUseHlg ? "HLG" : "SDR" });
     } else if (layer.range === "HLG" && layer.src === photo.hlgUrl) {
@@ -1914,6 +1676,7 @@ function PhotoLightbox({
     <dialog
       ref={dialogRef}
       className={`album-lightbox ${styles.dialog}`}
+      data-media-save={visitor ? "viewer" : undefined}
       aria-label={`照片 ${index + 1} / ${total}`}
       onClose={onClose}
       onCancel={(event) => {
@@ -1922,6 +1685,12 @@ function PhotoLightbox({
         if (!closingRef.current) requestClose();
       }}
       onKeyDown={(event) => {
+        if (comparing && event.key === "Escape") {
+          event.preventDefault();
+          setComparison(null);
+          return;
+        }
+        if (comparing || event.target instanceof HTMLSelectElement || (event.target instanceof HTMLElement && event.target.getAttribute("role") === "combobox")) return;
         if (closingRef.current && event.key !== "Escape") return;
         if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
           event.preventDefault();
@@ -1952,8 +1721,9 @@ function PhotoLightbox({
                     }`}
                     type="button"
                     aria-label={`查看第 ${itemIndex + 1} 张照片`}
+                    data-media-save={visitor ? "surface" : undefined}
                     aria-current={itemIndex === index ? "true" : undefined}
-                    onClick={() => onSelect(itemIndex)}
+                    onClick={() => { setComparison(null); onSelect(itemIndex); }}
                   >
                     <AuthenticatedAssetImage
                       token={token}
@@ -1976,43 +1746,44 @@ function PhotoLightbox({
           </nav>
         ) : null}
         <div className="album-lightbox-main">
-        <header className={`album-lightbox-toolbar ${styles.chrome}`}>
+        <header className={`album-lightbox-toolbar ${styles.chrome}${versions.length > 0 ? ` ${styles.hasDock}` : ""}`}>
           <span>
             {String(index + 1).padStart(2, "0")} /{" "}
             {String(total).padStart(2, "0")}
           </span>
-          <div
+          <div className={styles.versionControls}>
+          {!comparing && versions.length === 0 && <div
             className="album-version-bar"
             role="group"
             aria-label="照片版本切换"
           >
             <button
               className={`album-version-button${
-                activeRange === "SDR" ? " active" : ""
+                !custom && activeRange === "SDR" ? " active" : ""
               }`}
               type="button"
-              aria-pressed={activeRange === "SDR"}
+              aria-pressed={!custom && activeRange === "SDR"}
               onClick={() => setRangeChoice({ photoId: photo.id, range: "SDR" })}
             >
               <span className="album-version-dot is-sdr" aria-hidden="true" />
               <span>
-                SDR
+                {versionName(photo.sdrImage, "SDR")}
                 <small>标准范围</small>
               </span>
             </button>
             {photo.hdrImage ? (
               <button
                 className={`album-version-button${
-                  activeRange === "PQ" ? " active" : ""
+                  !custom && activeRange === "PQ" ? " active" : ""
                 }`}
                 type="button"
-                aria-pressed={activeRange === "PQ"}
+                aria-pressed={!custom && activeRange === "PQ"}
                 disabled={!canUsePq}
                 onClick={() => setRangeChoice({ photoId: photo.id, range: "PQ" })}
               >
                 <span className="album-version-dot is-hdr" aria-hidden="true" />
                 <span>
-                  PQ
+                  {versionName(photo.hdrImage, photo.hdrTransfer?.toUpperCase() || "HDR")}
                   <small>
                     {hdrFailed
                       ? "载入失败"
@@ -2024,20 +1795,96 @@ function PhotoLightbox({
             {photo.hlgImage ? (
               <button
                 className={`album-version-button${
-                  activeRange === "HLG" ? " active" : ""
+                  !custom && activeRange === "HLG" ? " active" : ""
                 }`}
                 type="button"
-                aria-pressed={activeRange === "HLG"}
+                aria-pressed={!custom && activeRange === "HLG"}
                 disabled={!canUseHlg}
                 onClick={() => setRangeChoice({ photoId: photo.id, range: "HLG" })}
               >
                 <span className="album-version-dot is-hlg" aria-hidden="true" />
                 <span>
-                  HLG
+                  {versionName(photo.hlgImage, "HLG")}
                   <small>{hlgFailed ? "载入失败" : "10-bit · HDR 回退"}</small>
                 </span>
               </button>
             ) : null}
+          </div>}
+          {!comparing && versions.length > 0 && <div className={styles.versionDock}>
+            <DockSelect className={styles.dockField} label="当前版本" prefix="版本" value={currentFile || ""}
+              options={[...new Set([...legacyFiles, ...versions.map(version => version.file)])].filter((file): file is string => Boolean(file)).map(file => {
+                const technicalName = file === photo.sdrImage ? "SDR" : file === photo.hlgImage ? "HLG" : photo.hdrTransfer?.toUpperCase() || "HDR";
+                const failed = failedVersions.has(file) || (file === photo.hdrImage && hdrFailed) || (file === photo.hlgImage && hlgFailed);
+                return { value: file, label: versionName(file, technicalName), disabled: failed, hint: failed ? "载入失败" : undefined };
+              })}
+              onChange={file => {
+                const index = legacyFiles.indexOf(file);
+                const ranges: PhotoRange[] = ["SDR", "PQ", "HLG"];
+                setRangeChoice({ photoId: photo.id, range: ranges[index] ?? "SDR", file: index < 0 ? file : undefined });
+              }} />
+            {currentVersion?.tags.length ? <span className={styles.dockTags}>{currentVersion.tags.join(" · ")}</span> : null}
+            {named.length >= 2 && <button type="button" className={styles.dockAction} disabled={!currentVersion || !targetShown}
+              title={currentVersion ? "并排对比此照片的两个版本" : "先切换到已命名版本"} onClick={() => {
+                if (!currentVersion) return;
+                const other = named.find(version => version.file !== currentVersion.file);
+                setComparison({ photoId: photo.id, a: currentVersion.file, b: named.length === 2 && other ? other.file : "" });
+              }}>
+              <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5">
+                <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" /><path d="M8 1v14" strokeDasharray="2 1.5" />
+              </svg>
+              对比
+            </button>}
+          </div>}
+          {comparing && sideA && <div className={`${styles.versionDock} ${styles.compareDock}`} role="group" aria-label="对比版本">
+            <div className={styles.compareSides}>
+              {(["a", "b"] as const).map(side => {
+                const chosen = side === "a" ? sideA : sideB;
+                const field = <DockSelect key={side} className={styles.dockField} data-side={side} data-empty={!chosen || undefined}
+                  align={side === "b" ? "end" : "start"} label={`版本 ${side.toUpperCase()}`} placeholder="选择版本"
+                  prefix={<span className={styles.sideBadge} data-side={side}>{side.toUpperCase()}</span>}
+                  disabled={side === "a" && !sideB} value={chosen?.file || ""}
+                  options={named.map(v => {
+                    const taken = !sideB && side === "b" && v.file === sideA.file;
+                    return { value: v.file, label: v.name, disabled: taken, hint: taken ? "已是 A" : undefined };
+                  })}
+                  onChange={file => {
+                    const other = side === "a" ? "b" : "a";
+                    setComparison({ ...comparison, [side]: file,
+                      [other]: file === comparison[other] ? comparison[side] : comparison[other] });
+                  }} />;
+                return side === "a" ? field : [
+                  <button key="swap" type="button" className={styles.swapButton} disabled={!sideB}
+                    aria-label="交换 A 与 B" title="交换 A 与 B"
+                    onClick={() => setComparison({ ...comparison, a: comparison.b, b: comparison.a })}>
+                    <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor"
+                      strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                      <path d="M2.5 5.5h11M10.5 2.5l3 3-3 3M13.5 10.5h-11M5.5 7.5l-3 3 3 3" />
+                    </svg>
+                  </button>,
+                  field,
+                ];
+              })}
+            </div>
+            <div className={styles.compareActions}>
+              {sideB && <div className={styles.segmented} role="group" aria-label="分界方向">
+                <button type="button" aria-pressed={axis === "x"} onClick={() => setAxis("x")}>
+                  <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5">
+                    <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" /><path d="M8 2.75v10.5" />
+                  </svg>
+                  左右
+                </button>
+                <button type="button" aria-pressed={axis === "y"} onClick={() => setAxis("y")}>
+                  <svg aria-hidden="true" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" strokeWidth="1.5">
+                    <rect x="1.75" y="2.75" width="12.5" height="10.5" rx="1.5" /><path d="M1.75 8h12.5" />
+                  </svg>
+                  上下
+                </button>
+              </div>}
+              <button type="button" className={styles.dockAction} onClick={() => setComparison(null)}>
+                结束对比 <kbd>Esc</kbd>
+              </button>
+            </div>
+          </div>}
           </div>
           <button
             ref={closeButtonRef}
@@ -2046,7 +1893,7 @@ function PhotoLightbox({
             autoFocus
             onClick={() => requestClose()}
           >
-            关闭 <kbd>Esc</kbd>
+            关闭{!comparing && <> <kbd>Esc</kbd></>}
           </button>
         </header>
 
@@ -2057,6 +1904,8 @@ function PhotoLightbox({
               <picture
                 key={layer.key}
                 className={styles.layer}
+                data-media-save={visitor ? "surface" : undefined}
+                style={sideB ? { visibility: "hidden" } : undefined}
                 data-role={layer.role}
                 aria-hidden={layer.role === "shown" ? undefined : true}
                 ref={(element) => {
@@ -2069,7 +1918,7 @@ function PhotoLightbox({
                   src={layer.src}
                   alt={layer.role === "shown" ? layer.alt : ""}
                   fetchPriority="high"
-                  draggable={false}
+                  draggable={visitor}
                   onLoad={(event) => {
                     const image = event.currentTarget;
                     void (image.decode?.() ?? Promise.resolve())
@@ -2080,35 +1929,42 @@ function PhotoLightbox({
                 />
               </picture>
             ))}
+            {/* Keyed by the unordered pair: swapping A and B keeps both originals and the divider. */}
+            {sideA && sideB && <PhotoWipe key={JSON.stringify([sideA.file, sideB.file].sort())} a={sideA} b={sideB} token={token} axis={axis} visitor={visitor} />}
+            {comparing && sideA && !sideB && <p className={styles.compareHint} role="status">
+              选择版本 <span className={styles.sideBadge} data-side="b" aria-hidden="true">B</span> 开始对比
+            </p>}
             <span className={styles.loading} data-visible={loadingHint} aria-hidden="true">
               载入中
             </span>
           </div>
           <figcaption className={styles.chrome}>
             <p>{photo.caption || photo.altText}</p>
-            {photo.filmStock ? (
+            {sideA && sideB ? (
+              <small>A {sideA.name} · B {sideB.name}</small>
+            ) : photo.filmStock ? (
               <small>
                 {photo.filmStock} · {photo.filmProcess?.toUpperCase()} ·{" "}
                 {formatFilmScanner(photo.filmScanner)}
               </small>
             ) : photo.hdrImage || photo.hlgImage ? (
               <small>
-                当前：{activeRange} · HDR{" "}
+                当前：{custom?.name || versionName(currentFile, activeRange)} · HDR{" "}
                 {photo.hdrPrimaries || "广色域"}
               </small>
             ) : (
-              <small>SDR 原片</small>
+              <small>{custom?.name || "SDR 原片"}</small>
             )}
           </figcaption>
         </figure>
 
         {total > 1 ? (
           <div className={`album-lightbox-navigation ${styles.chrome}`}>
-            <button type="button" onClick={onPrevious} aria-label="上一张照片">
+            <button type="button" onClick={() => { setComparison(null); onPrevious(); }} aria-label="上一张照片">
               <span aria-hidden="true">←</span>
               上一张
             </button>
-            <button type="button" onClick={onNext} aria-label="下一张照片">
+            <button type="button" onClick={() => { setComparison(null); onNext(); }} aria-label="下一张照片">
               下一张
               <span aria-hidden="true">→</span>
             </button>
@@ -2129,6 +1985,9 @@ function managedPhotoToGallery(photo: ManagedPhoto): GalleryPhoto {
   return {
     id: photo.id,
     sdrImage: photo.sdrImage,
+    versions: namedAlbumVersions(photo.renditions.map(row => ({
+      file: row.file, name: row.versionName, tags: row.tags
+    }))),
     hdrImage: photo.hdrImage,
     hlgImage: photo.hlgImage,
     thumbnailUrl: assetUrl(photo.sdrImage, "album-thumb")!,
@@ -2159,7 +2018,7 @@ function formatFilmScanner(scanner: string | null) {
   return scanner || "胶片扫描";
 }
 
-function managedAlbumToGallery(album: ManagedAlbum): GalleryAlbum {
+export function managedAlbumToGallery(album: ManagedAlbum): GalleryAlbum {
   return {
     id: album.id,
     title: album.title,
@@ -2175,25 +2034,6 @@ function MoreIcon() {
   return (
     <svg viewBox="0 0 16 16" width="16" height="16" fill="currentColor" aria-hidden="true">
       <circle cx="3" cy="8" r="1.4" /><circle cx="8" cy="8" r="1.4" /><circle cx="13" cy="8" r="1.4" />
-    </svg>
-  );
-}
-
-function ChevronIcon() {
-  return (
-    <svg
-      className="action-menu-chevron"
-      width="14"
-      height="14"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-    >
-      <path d="m6 9 6 6 6-6" />
     </svg>
   );
 }

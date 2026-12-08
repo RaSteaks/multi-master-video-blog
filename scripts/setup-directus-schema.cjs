@@ -140,17 +140,14 @@ async function ensureField(token, collection, field) {
 
 // Existing select metadata is not updated by ensureField; add this choice without
 // replacing custom choices or other interface options on an installed instance.
-async function ensureFilmResourceBlockedStatus(token) {
-  const endpoint = "/fields/film_scan_jobs/status";
+async function ensureSelectChoice(token, endpoint, choice) {
   const { data } = await request(endpoint, { token });
   const options = data?.meta?.options || {};
   const choices = Array.isArray(options.choices) ? options.choices : [];
-  if (choices.some(choice => choice.value === "resource_blocked")) return;
+  if (choices.some(existing => existing.value === choice.value)) return;
   await request(endpoint, {
     method: "PATCH", token,
-    body: { meta: { options: { ...options, choices: [...choices,
-      { text: "Resource blocked", value: "resource_blocked" }
-    ] } } }
+    body: { meta: { options: { ...options, choices: [...choices, choice] } } }
   });
 }
 
@@ -699,6 +696,7 @@ const filmProcessChoices = [
 ];
 
 const renditionKinds = [
+  { text: "自定义版本", value: "custom" },
   { text: "SDR", value: "sdr" },
   { text: "PQ", value: "pq" },
   { text: "HLG", value: "hlg" }
@@ -737,6 +735,7 @@ const fields = {
     dateTimeField("created_at"), dateTimeField("updated_at")
   ],
   site_settings: [
+    jsonObjectField("home_portfolio"),
     selectField("project_layout", PROJECT_LAYOUTS.map(layout => ({ text: layout.label, value: layout.value }))),
     fileField("background_image"),
     integerField("background_blur", { defaultValue: 8 }),
@@ -961,6 +960,8 @@ const fields = {
     integerField("photo_id", { required: true }),
     integerField("film_scan_frame_id"),
     selectField("kind", renditionKinds, true),
+    stringField("version_name", false, { maxLength: 160 }),
+    jsonField("tags"),
     fileField("file", { required: true }),
     stringField("transfer", false, { width: "half", maxLength: 64 }),
     stringField("primaries", false, { width: "half", maxLength: 64 }),
@@ -1664,11 +1665,24 @@ async function repairSiteColorValidation(token) {
 
 async function main() {
   const args = process.argv.slice(2);
-  const narrow = ["--video-source-format-only", "--external-projects-only", "--content-order-only", "--project-layouts-only", "--image-reuse-only", "--upgrade-only"];
+  const narrow = ["--home-portfolio-only", "--video-source-format-only", "--external-projects-only", "--content-order-only", "--project-layouts-only", "--image-reuse-only", "--upgrade-only"];
   if (args.length > 1 || args.some((arg) => !narrow.includes(arg))) {
     throw new Error(`Usage: node scripts/setup-directus-schema.cjs [${narrow.join(" | ")}]`);
   }
   const token = await login();
+
+  if (args.includes("--home-portfolio-only")) {
+    await ensureField(token, "site_settings", fields.site_settings.find(field => field.field === "home_portfolio"));
+    // Picking homepage photos opens the album workspace, which reads version metadata.
+    for (const field of fields.album_photo_renditions.filter(field => ["version_name", "tags"].includes(field.field))) {
+      await ensureField(token, "album_photo_renditions", field);
+    }
+    await ensureSelectChoice(token, "/fields/album_photo_renditions/kind", renditionKinds[0]);
+    await ensureAssetPresets(token);
+    await repairSiteColorValidation(token);
+    console.log("Homepage portfolio settings, album versions and media presets are ready.");
+    return;
+  }
 
   if (args.includes("--image-reuse-only")) {
     for (const field of fields.directus_files) await ensureField(token, "directus_files", field);
@@ -1726,7 +1740,8 @@ async function main() {
     }
   }
 
-  await ensureFilmResourceBlockedStatus(token);
+  await ensureSelectChoice(token, "/fields/film_scan_jobs/status", { text: "Resource blocked", value: "resource_blocked" });
+  await ensureSelectChoice(token, "/fields/album_photo_renditions/kind", renditionKinds[0]);
   await ensureFilmScanSourceSizeType(token);
   await ensureImageSizeIndex(token);
 
