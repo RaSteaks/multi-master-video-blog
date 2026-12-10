@@ -87,6 +87,7 @@ const { readVideoSampleEntries, videoBitDepth, probeElementaryColor, colorEviden
 const { audioCodecFromProbe, hlsAttributesFromProbe, videoCodecFromProbe } = require("./hls-metadata.cjs");
 const { inspectImfPackage, imfPackageRelativePath, hashImfPackage, applyImfColor, buildImfEncode, validateImfOutput } = require("./imf.cjs");
 const { sanitizeSourceFormat, sourceFormatFromProbe, sourceFormatForPlayback } = require("../../../shared/video-source-format.cjs");
+const { hasArticleBody } = require("../../../shared/article-reading-directive.cjs");
 
 const ROOT = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(ROOT, "..", "..");
@@ -1554,7 +1555,7 @@ function normalizeArticleUpload(fields, files) {
   if (Buffer.byteLength(content, "utf8") > MAX_ARTICLE_MARKDOWN_BYTES) {
     throw httpError(413, `Markdown exceeds ${MAX_ARTICLE_MARKDOWN_BYTES} bytes.`);
   }
-  if (published && !content.trim()) {
+  if (published && !hasArticleBody(content)) {
     throw httpError(400, "content is required when publishing an article.");
   }
   if (category && category.length > 100) {

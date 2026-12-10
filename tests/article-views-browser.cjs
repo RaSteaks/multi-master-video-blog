@@ -13,7 +13,7 @@ async function main() {
   const requests = [];
   try {
     Object.assign(fixture.collections.posts[0], {
-      content: "字".repeat(2400), category: "摄影", tags: ["光线"],
+      content: "字".repeat(2300) + "\n\n## 结语\n\n结束。", category: "摄影", tags: ["光线"],
       created_at: "2026-11-30T22:05:00", updated_at: "2026-12-02T12:00:00",
     });
     fixture.collections.posts.push({ id: 2, title: "第二篇", slug: "second", published: !showDrafts, content: [
@@ -52,6 +52,12 @@ async function main() {
     assert.notEqual(faces.figure, faces.line);
     assert.match(faces.figure, /mono/i);
     await page.locator(".article-header").screenshot({ path: path.join(fixture.output, "desktop.png") });
+    // Nearly all six minutes precede the only heading. The header and resume
+    // eligibility must agree even though the TOC lists a one-minute chapter.
+    await page.locator("article.markdown-body > p").first().evaluate(p => {
+      window.scrollTo({ top: scrollY + p.getBoundingClientRect().top + p.offsetHeight / 2, behavior: "instant" });
+    });
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem("article-reading:v1:1"))?.fraction > 0);
 
     if (!showDrafts) {
       // A failed write retains history and leaves the visit eligible to retry.
@@ -65,6 +71,8 @@ async function main() {
     const table = page.getByRole("region", { name: "表格内容" });
     assert.ok(await table.evaluate(el => el.scrollWidth > el.clientWidth));
     await page.getByRole("link", { name: "数据说明" }).focus();
+    await page.keyboard.press("Tab");
+    assert.ok(await page.locator("article p .paragraph-link").first().evaluate(el => el === document.activeElement));
     await page.keyboard.press("Tab");
     assert.ok(await table.evaluate(el => el === document.activeElement && el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none"));
     // Hold the native key through the scroll animation so the last column is reachable.

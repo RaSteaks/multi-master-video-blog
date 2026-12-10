@@ -25,7 +25,7 @@ export function isPlainPrimaryClick(event: { button: number; metaKey: boolean; c
  * Where a target sits when reached: its own scroll-margin-top, or — for targets without one,
  * such as footnotes — the article headings' reading line, so nothing lands under the header.
  */
-function readingLine(target: Element) {
+export function readingLine(target: Element) {
   const own = Number.parseFloat(getComputedStyle(target).scrollMarginTop) || 0;
   if (own > 0) return own;
   const heading = document.querySelector(".markdown-body :is(h1, h2, h3, h4, h5, h6)");
@@ -40,11 +40,12 @@ function readingLine(target: Element) {
  * every frame, so images loading above it cannot make the jump miss. Wheel, touch, scroll
  * keys or a pointer press elsewhere stop it where it is. Reduced motion lands directly.
  */
-export function scrollPageToElement(target: Element) {
+export function scrollPageToElement(target: Element, fraction = 0) {
   cancelReadingScroll();
   const destination = () => {
     const max = document.documentElement.scrollHeight - window.innerHeight;
-    return Math.max(0, Math.min(max, target.getBoundingClientRect().top + window.scrollY - readingLine(target)));
+    const box = target.getBoundingClientRect();
+    return Math.max(0, Math.min(max, box.top + fraction * box.height + window.scrollY - readingLine(target)));
   };
   const from = window.scrollY;
   const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;

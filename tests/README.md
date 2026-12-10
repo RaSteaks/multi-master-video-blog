@@ -64,6 +64,7 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 | 旧浏览器详情页、列表卡片、布局说明及 3D 场景全屏 | `browser-compatibility.cjs`（无头 Firefox 和 WebKit，桌面和触屏窄视口；在系统临时目录构建并自动清理，失败日志输出到终端，无截图） |
 | 相簿首屏、水合及站内跳转的照片布局一致性 | `album-initial-layout-browser.cjs`（无头 WebKit、Firefox，各测桌面和触屏窄视口，以几何断言验证，不生成截图） |
 | 相簿（含管理工作区的拖动即存与撤销）、文章目录、视频上传与播放 | `album-lightbox-browser.cjs`、`article-toc-follow-browser.cjs`、`video-upload-browser.cjs`、`media-player-browser.cjs` |
+| 文章行长、宽表格、并排图片、双语段落和页边脚注 | `article-layout-browser.cjs`，使用脚本生成的长文和仓库内的双语样稿，在无头 WebKit 验证三种屏宽 |
 | 文章阅读时长与阅读量：信息行顺序、每会话计数一次、失败重试 | `article-views-browser.cjs`；加 `--preview` 验证草稿预览站不计数，加 `--production` 使用生产构建 |
 | 页面工具、沉浸播放、HDR/SDR 切换 | `phase6-browser.cjs`（需 FFmpeg） |
 | 首页生产缓存、失效重验证与非安全来源剪贴板 | `phase6-cache.cjs`（包含生产构建） |
@@ -82,6 +83,7 @@ SHA-256 为 `41cc5f00b7318627f83a67ef8be08aca65a26e6d39d265a6079717e520d6e096`�
 
 上述流程自行创建隔离 fixture。以下检查需要额外准备：
 
+- `node tests/article-reading-modes-browser.cjs` 使用隔离 CMS 和生产构建，在无头 WebKit 与 Firefox 验证阅读语言、导航位置、折叠、打印和作者预览。截图与报告保存在 `test-results/article-reading-modes/`。
 - `article-editor-browser.cjs`：已有测试用 Web 服务时，可由 `ARTICLE_EDITOR_BASE_URL` 指定地址。加 `--fixture` 会构建生产版并启动隔离的 Web、API 和临时 CMS，验证文件夹配图、共享原图链接和代码示例的草稿回读，以及脚注定位和长文编辑的后台附件索引。图库用例覆盖游标翻页、改名原图跨页置顶、服务端撤销令牌时清除预览，以及只改文字后保留页码。
 - `motion-panels-browser.cjs`：使用测试用 Web 服务，地址可由 `MOTION_TEST_URL` 指定。
 - `npm run test:cms-security`：临时 SQLite 和真实 Directus；使用 `--no-node-snapshot`。

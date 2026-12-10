@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
 import { flushSync } from "react-dom";
 import {
   HANDOFF_EASE,
@@ -14,9 +14,11 @@ import {
 } from "@/lib/article-reading";
 import { SCROLL_KEYS, cancelReadingScroll, isPlainPrimaryClick, scrollPageToElement } from "@/lib/reading-scroll";
 import { usePageTool, type PageTool } from "@/lib/page-tools-registry";
+import type { OutlineItem } from "@/lib/article-outline";
+import { ReadingValue, useReadingMode, revealArticleTarget, visibleReadingBlock } from "./ArticleReadingMode";
 import styles from "./ArticleReading.module.css";
 
-type TocItem = { id: string; text: string; level: number };
+type TocItem = OutlineItem;
 
 /** After the reader scrolls the list themselves, the list rejoins no sooner than this. */
 const TOC_READER_GRACE_MS = 1200;
@@ -56,8 +58,14 @@ function handoffZone() {
  * On wider screens the toggle is hidden by CSS and the list is always visible.
  */
 export function ArticleToc({ label, items, collapsible }: { label: string; items: TocItem[]; collapsible: boolean }) {
+  const controls = useReadingMode();
   const [open, setOpen] = useState(false);
   const [activeId, setActiveId] = useState<string | null>(null);
+  const hasDeepOutline = useMemo(() => items.length > 12 && items.some(item => item.depth >= 2), [items]);
+  const activeBranch = hasDeepOutline && activeId ? items.find(item => item.id === activeId)?.branch : undefined;
+  const invalidateLayout = useRef<(() => void) | null>(null);
+  // Switching branches can swap equally tall rows without triggering ResizeObserver.
+  useLayoutEffect(() => { invalidateLayout.current?.(); }, [activeBranch, controls?.mode]);
   const listId = useId();
   const navRef = useRef<HTMLElement>(null);
   const followerRef = useRef<TocFollower | null>(null);
@@ -129,7 +137,7 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
         };
       }
       const readingLine = Number.parseFloat(getComputedStyle(entries[0].heading).scrollMarginTop) || 0;
-      const headings = entries.map(({ heading }) => ({ id: heading.id, top: heading.getBoundingClientRect().top + scroll }));
+      const headings = entries.map(({ heading }) => ({ id: heading.id, top: visibleReadingBlock(heading).getBoundingClientRect().top + scroll }));
       const bounds = article!.getBoundingClientRect();
       const articleBottom = bounds.bottom + scroll;
       const endScroll = articleBottom - window.innerHeight;
@@ -177,7 +185,8 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
       const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const from = layout.links[handoff.index];
       const to = handoff.next !== null ? layout.links[handoff.next] : null;
-      const t = to && !reduced ? handoffEase(handoff.progress) : 0;
+      if (!from.w) { indicator!.dataset.visible = "false"; return; }
+      const t = to?.w && !reduced ? handoffEase(handoff.progress) : 0;
       const mix = (a: number, b: number | undefined) => a + ((b ?? a) - a) * t;
       const box = { x: mix(from.x, to?.x), y: mix(from.y, to?.y), w: mix(from.w, to?.w), h: mix(from.h, to?.h) };
 
@@ -245,6 +254,7 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
       schedule();
     }
 
+    invalidateLayout.current = invalidate;
     const observer = new ResizeObserver(invalidate);
     observer.observe(nav);
     observer.observe(article);
@@ -260,6 +270,7 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
     document.fonts.ready.then(invalidate);
     schedule();
     return () => {
+      invalidateLayout.current = null;
       disposed = true;
       cancelAnimationFrame(frame);
       observer.disconnect();
@@ -293,6 +304,7 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
       history.pushState(history.state, "", hash);
     }
     // Focus follows the jump as with a native anchor; headings stay outside the Tab order.
+    revealArticleTarget(heading);
     heading.focus({ preventScroll: true });
     scrollPageToElement(heading);
   }, [collapsible, open]);
@@ -311,16 +323,17 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
       <nav className="page-tools-toc" aria-label="本页目录">
         <header><h2>本页目录</h2><span>{items.length} 节</span></header>
         <div className="page-tools-toc-links">
-          <TocLinks items={items} activeId={activeId} className="action-menu-item"
+          <TocLinks lang={controls && controls.mode !== "both" ? controls.languages[controls.mode === "original" ? 0 : 1] : undefined} items={items} activeBranch={activeBranch} activeId={activeId} className="action-menu-item"
             onSelect={(event, id) => select(event, id, dismiss)} />
         </div>
       </nav>
     ),
-  }), [items, activeId, select]);
+  }), [items, activeBranch, activeId, select, controls]);
   usePageTool(tool);
 
   return (
     <>
+      {collapsible && <noscript><style>{".article-toc .article-toc-toggle{display:none}.article-toc nav[data-collapsible][data-open]{display:grid}.article-toc[data-collapsible]>.article-toc-label{display:block}"}</style></noscript>}
       {collapsible ? (
         <button
           className="article-toc-toggle"
@@ -346,26 +359,31 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
         data-open={open}
       >
         <span ref={indicatorRef} className={styles.indicator} data-visible="false" aria-hidden="true" />
-        <TocLinks items={items} activeId={activeId} onSelect={select} />
+        <TocLinks items={items} activeBranch={activeBranch} activeId={activeId} onSelect={select} />
       </nav>
     </>
   );
 }
 
 /** Both directories use the same anchors, hierarchy and reading position. */
-function TocLinks({ items, activeId, className, onSelect }: {
+function TocLinks({ items, activeId, activeBranch, className, onSelect, lang }: {
+  lang?: string;
   items: TocItem[];
   activeId: string | null;
+  activeBranch?: string;
   className?: string;
   onSelect: (event: MouseEvent<HTMLAnchorElement>, id: string) => void;
 }) {
-  const topLevel = Math.min(...items.map(item => item.level));
   return items.map(item => (
-    <a key={item.id} href={`#${item.id}`} className={className}
-      data-toc-id={item.id} data-depth={Math.min(item.level - topLevel, 3)}
+    <a key={item.id} href={`#${encodeURIComponent(item.id)}`} className={className}
+      data-toc-id={item.id} data-depth={Math.min(item.depth, 3)}
+      hidden={Boolean(activeBranch && item.depth >= 2 && item.branch !== activeBranch)}
+      data-inferred={item.kind !== "heading" || undefined}
       aria-current={activeId === item.id ? "location" : undefined}
       onClick={event => onSelect(event, item.id)}>
-      {item.text}
+      {lang ? item.texts?.[lang] ?? item.text : <ReadingValue all={item.text} values={item.texts} />}
+      {/* Chapters only: per-subsection figures are mostly "1" and crowd the list. */}
+      {item.depth === 0 && <> <small className={styles.minutes}>{lang ? item.languageMinutes?.[lang] ?? item.minutes : <ReadingValue all={item.minutes} values={item.languageMinutes} />} 分钟</small></>}
     </a>
   ));
 }

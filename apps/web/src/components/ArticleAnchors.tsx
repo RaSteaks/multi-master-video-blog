@@ -1,5 +1,6 @@
 "use client";
 
+import { revealArticleTarget } from "./ArticleReadingMode";
 import { useEffect } from "react";
 import { cancelReadingScroll, isPlainPrimaryClick, scrollPageToElement } from "@/lib/reading-scroll";
 
@@ -35,6 +36,7 @@ export function ArticleAnchors() {
       const target = fragmentTarget(link.hash);
       if (!target) return;
       event.preventDefault();
+      revealArticleTarget(target);
       // The history entry a native anchor click would add, so Back returns to the reference.
       if (location.hash !== link.hash) history.pushState(history.state, "", link.hash);
       // Focus moves only to targets that can hold it (e.g. a footnote's back-reference link).
