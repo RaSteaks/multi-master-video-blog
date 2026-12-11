@@ -4,8 +4,8 @@ import { articleBlockText, articleOutline, type OutlineItem } from "../lib/artic
 import { detectArticlePairs, applyArticlePairs, type PairSummary } from "../lib/article-pairs";
 import { annotateArticleWidths } from "../lib/article-media";
 import type { AssetDimensions } from "../lib/directus";
-import { addPairControls, applyReadingChanges, articleAsIs, articleDescription, articleTitle, containsKeptBlock, keepOffsets, languageReading, type ReadingChange } from "../lib/article-presentation";
-import { buildArticleReport, reportSourceBlocks, type ArticleReport } from "../lib/article-report";
+import { addPairControls, applyReadingChanges, articleAsIs, articleDescription, articleTitle, containsKeptBlock, duplicatesArticleTitle, keepOffsets, languageReading, type ReadingChange } from "../lib/article-presentation";
+import { buildArticleReport, reportSourceBlocks, type ArticleReport, type ArticleReportSource } from "../lib/article-report";
 import type { VFile } from "vfile";
 import type { Root as MarkdownRoot } from "mdast";
 import type { InlineMath } from "mdast-util-math";
@@ -20,7 +20,7 @@ import {
   articleSanitizeSchema,
   rehypeMarkRemovedHtml,
   rehypeRawWhenPresent,
-  rehypeRepairFragments,
+  rehypeArticleHtml,
 } from "../lib/markdown-html";
 import "katex/dist/katex.min.css";
 import "./markdown-math.css";
@@ -29,12 +29,12 @@ import "./markdown-extended.css";
 type MarkdownContentProps = Pick<Options, "components" | "urlTransform" | "remarkPlugins"> & { children: string };
 
 // Callouts read the `[!type]` line break before CJK wraps are joined.
-const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkCallouts, remarkInlineMarks, remarkCjkSoftBreaks];
+const REMARK_PLUGINS = [remarkGfm, remarkMath, remarkInlineMarks, remarkCallouts, remarkCjkSoftBreaks];
 const REHYPE_PLUGINS: NonNullable<Options["rehypePlugins"]> = [
   rehypeRawWhenPresent,
   rehypeMarkRemovedHtml,
   [rehypeSanitize, articleSanitizeSchema],
-  rehypeRepairFragments,
+  rehypeArticleHtml,
   rehypeKatex,
 ];
 
@@ -44,6 +44,7 @@ function markdownOptions({ children, remarkPlugins, ...props }: MarkdownContentP
     remarkPlugins: [...REMARK_PLUGINS, ...(remarkPlugins ?? [])],
     rehypePlugins: REHYPE_PLUGINS,
     remarkRehypeOptions: {
+      clobberPrefix: "", // The sanitizer prefixes generated footnotes and authored IDs together.
       footnoteLabel: "脚注",
       footnoteBackLabel: (index, rereference) => `返回正文引用 ${index + 1}${rereference > 1 ? `-${rereference}` : ""}`,
       handlers: {
@@ -73,13 +74,13 @@ export function MarkdownContent(props: MarkdownContentProps) {
  * render. The page receives its navigation and body together, with one parse. */
 export function renderArticleMarkdown(props: MarkdownContentProps, preview = false, dimensions?: ReadonlyMap<string, AssetDimensions>, postTitle = "") {
   const asIs = articleAsIs(props.children);
-  const cleanTitle = articleTitle(postTitle, asIs && !preview);
-  const title = asIs ? postTitle : cleanTitle;
-  let report: ArticleReport | undefined;
+  let heading: { item: OutlineItem; node: Element } | undefined;
+  let reportInput: ArticleReportSource | undefined;
+  const reports = new Map<string, ArticleReport>();
   let sourceBlocks: ReturnType<typeof reportSourceBlocks> | undefined;
   const markers = preview ? new Map<number, number>() : undefined;
   const ownTimes = preview ? new Map<string, number[]>() : undefined;
-  const changes: ReadingChange[] = title === postTitle ? [] : [{ kind: "title" }];
+  const bodyChanges: ReadingChange[] = [];
   let kept = new Set<number>();
   let languageMinutes: Record<string, number> = {};
   let description = "";
@@ -87,6 +88,26 @@ export function renderArticleMarkdown(props: MarkdownContentProps, preview = fal
   let long = false;
   let hasFootnotes = false;
   let pairing: PairSummary = { confidence: 0, coverage: 0, pairCount: 0, languages: [] };
+  // The editor can change its title independently of the manuscript. Only the
+  // title's markup and agreement with the first heading affect its diagnostics.
+  function forTitle(sourceTitle: string) {
+    const clean = articleTitle(sourceTitle, false);
+    const title = asIs ? sourceTitle : clean;
+    const titleHasMarkup = clean !== sourceTitle;
+    const matchesHeading = Boolean(heading && duplicatesArticleTitle(heading.item, clean));
+    const duplicate = matchesHeading && !asIs && !heading?.node.properties.dataReadingKeep;
+    const changes: ReadingChange[] = [];
+    if (title !== sourceTitle) changes.push({ kind: "title" });
+    if (duplicate && heading) changes.push({ kind: "duplicate-title", id: heading.item.id, offset: heading.node.position?.start.offset });
+    const allChanges = changes.concat(bodyChanges);
+    const key = `${titleHasMarkup}/${matchesHeading}`;
+    let report = reports.get(key);
+    if (!report && reportInput) {
+      report = buildArticleReport({ ...reportInput, titleHasMarkup, matchesHeading, changes: allChanges });
+      reports.set(key, report);
+    }
+    return { title, duplicate, matchesHeading, translatedTitle: duplicate && heading?.item.texts ? heading.item : undefined, report, changes: allChanges };
+  }
   function annotate() {
     return (tree: Root, file: VFile) => {
       const outline = articleOutline(tree, props.children, preview);
@@ -140,13 +161,29 @@ export function renderArticleMarkdown(props: MarkdownContentProps, preview = fal
       for (const [heading, alias] of outline.headingAliases) heading.children.unshift(alias);
       for (const [node, children] of outline.segmentChildren) node.children = children;
       if (!asIs && pairing.confidence >= .9) languageMinutes = languageReading(tree, items, pairing.languages, props.children, ownTimes);
-      const primary = pairing.confidence >= .9 && !pairing.languages.includes("zh") ? pairing.languages[1] : "zh";
+      const primary = pairing.confidence >= .9 ? (pairing.languages.includes("zh") ? "zh" : pairing.languages[1]) : undefined;
       description = articleDescription(tree, primary);
-      if (!asIs) applyReadingChanges(tree, title, items, changes);
+      const first = outline.firstHeading;
+      const item = first && items.find(entry => entry.id === first.id);
+      if (first && item) {
+        heading = { item, node: first.node };
+        if (preview) first.node.properties.dataTitleCandidate = true;
+        const presentation = forTitle(postTitle);
+        if (presentation.duplicate) Object.assign(first.node.properties, { dataDuplicateTitle: true, ariaHidden: "true" });
+        // Keep the original HTML levels and TOC anchors. A document-title H1
+        // introduces its children; those children are the navigable chapters.
+        if (presentation.matchesHeading && first.level === 1 && item === items[0] && items[1]?.depth === 1) {
+          item.chapter = items[1].id;
+          for (const child of items.slice(1)) {
+            if (child.depth === 0) break;
+            child.chapter = child.branch;
+          }
+        }
+      }
+      if (!asIs) applyReadingChanges(tree, items, bodyChanges);
       if (sourceBlocks && markers && ownTimes) {
-        report = buildArticleReport({ tree, outline, pairs: result, changes, source: props.children, title: postTitle,
-          cleanTitle, asIs, blocks: sourceBlocks, markers, ownTimes, languageMinutes,
-          removed: (file.data.removedHtml as RemovedHtml[] | undefined) ?? [] });
+        reportInput = { tree, outline, pairs: result, source: props.children, asIs, blocks: sourceBlocks, markers, ownTimes,
+          languageMinutes, removed: (file.data.removedHtml as RemovedHtml[] | undefined) ?? [] };
       }
       if (!preview) for (const node of outline.paragraphs) {
         if (node.properties.dataEmptyParagraph) continue;
@@ -174,7 +211,7 @@ export function renderArticleMarkdown(props: MarkdownContentProps, preview = fal
     sourceBlocks = reportSourceBlocks(tree, props.children);
   }];
   const body = ReactMarkdown({ ...options, rehypePlugins: [...plugins, annotate] });
-  return { body, report, items, long, pairing, hasFootnotes, asIs, title, changes, description, languageMinutes };
+  return { body, items, long, pairing, hasFootnotes, asIs, description, languageMinutes, forTitle, ...forTitle(postTitle) };
 }
 
 function anchorHost(node: Element): Element | undefined {

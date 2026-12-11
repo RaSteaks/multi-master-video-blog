@@ -300,7 +300,8 @@ export function articleOutline(tree: Root, source: string, preview = false) {
     for (let j = i + 1; j < items.length && items[j].depth > item.depth; j++) units += ownUnits[j] ?? 0;
     item.minutes = Math.max(1, Math.ceil(units / CJK_PER_MINUTE));
   });
-  return { items, attributes, paragraphs, segmentChildren, headingAliases, segmentOffsets, long, ownUnits, introUnits };
+  const firstHeading = blocks.find(block => block.level);
+  return { items, firstHeading, attributes, paragraphs, segmentChildren, headingAliases, segmentOffsets, long, ownUnits, introUnits };
 }
 
 

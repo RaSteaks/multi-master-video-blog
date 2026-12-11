@@ -9,7 +9,6 @@ import remarkParse from "remark-parse";
 import { unified } from "unified";
 import { describe, expect, it } from "vitest";
 import { MarkdownContent, renderArticleMarkdown } from "../components/MarkdownContent";
-import { remarkCallouts, remarkCjkSoftBreaks, remarkInlineMarks } from "./markdown-dialects";
 import { setArticleAsIs } from "./article-presentation";
 import { REMOVED_HTML_TAGS } from "./markdown-html";
 
@@ -37,14 +36,27 @@ function htmlText(html: string) {
   return decode(html.replace(/<!--[\s\S]*?-->/g, "").replace(removedPattern, "").replace(/<[^>]*>/g, ""));
 }
 
-/** Every leaf of the author's text, in source order, after the dialect transforms. */
+// Literal expectations for the dialect examples. Running the renderer's own
+// transforms here would also erase a lost word or delimiter from the expectation.
+const dialectLeaves = new Map([
+  ["[!IMPORTANT]\n重要提示。", "重要 重要提示。"],
+  ["[!CAUTION]\n危险操作前请备份。", "小心 危险操作前请备份。"],
+  ["[!NOTE]\n这是一条 GitHub 风格的备注。", "备注 这是一条 GitHub 风格的备注。"],
+  ["[!tip] 自定义标题\n提示框的正文，第二行\n继续正文。", "自定义标题 提示框的正文，第二行继续正文。"],
+  ["[!warning]- 默认收起的警告\n收起后仍然可以展开阅读。", "默认收起的警告 收起后仍然可以展开阅读。"],
+  ["[!faq]+ 默认展开的问答\n问：能折叠吗？答：可以。", "默认展开的问答 问：能折叠吗？答：可以。"],
+  ["[!custom-type]\n未知类型也要显示成提示框。", "custom-type 未知类型也要显示成提示框。"],
+  ["这里有 ==高亮的文字== 和普通文字，a == b 这种比较不应被当成高亮。", "这里有 高亮的文字 和普通文字，a == b 这种比较不应被当成高亮。"],
+  ["链接到 [[另一篇笔记]]，带别名的 [[色彩科学|色彩那篇]]，以及 [[文章#某个小节]]。", "链接到 另一篇笔记，带别名的 色彩那篇，以及 文章 › 某个小节。"],
+]);
+
 function sourceLeaves(markdown: string) {
-  const processor = unified().use(remarkParse).use(remarkGfm).use(remarkMath)
-    .use(remarkCallouts).use(remarkInlineMarks).use(remarkCjkSoftBreaks);
+  const processor = unified().use(remarkParse).use(remarkGfm).use(remarkMath);
   const tree = processor.runSync(processor.parse(markdown)) as Root;
   const leaves: string[] = [];
   const walk = (node: RootContent | Root) => {
     if (node.type === "html") leaves.push(htmlText(node.value));
+    else if (node.type === "text") leaves.push(dialectLeaves.get(node.value) ?? node.value);
     else if ("value" in node && typeof node.value === "string") leaves.push(node.value);
     if ("children" in node) for (const child of node.children) walk(child as RootContent);
   };
@@ -157,6 +169,10 @@ describe("raw HTML", () => {
     expect(notes).toContain("id=\"user-content-fn-note\"");
     expect(notes).not.toContain("user-content-user-content-");
     expect(notes).toContain(">脚注</h2>");
+    const anchors = render('<p id="anchor">First</p>\n<p id="user-content-anchor">Second</p>\n\n[one](#anchor) [two](#user-content-anchor)');
+    expect(anchors).toContain('id="user-content-user-content-anchor">Second');
+    expect(anchors).toContain('href="#user-content-anchor">one');
+    expect(anchors).toContain('href="#user-content-user-content-anchor">two');
   });
 
   it("keeps math, code languages and the 3DGS fence", () => {
@@ -199,6 +215,14 @@ describe("callouts", () => {
 
 describe("inline marks", () => {
   const markup = render(read("obsidian-notes.md"));
+  it("keeps escaped delimiters and raw inline code literal alongside active marks", () => {
+    expect(render(String.raw`\[\[附录\]\] / \=\=示例\=\= / ==真的高亮== / [[笔记|别名]]`))
+      .toBe("<p>[[附录]] / ==示例== / <mark>真的高亮</mark> / 别名</p>");
+    expect(render("Use <code>[[Page]] ==sample==</code>, then ==mark==."))
+      .toBe("<p>Use <code>[[Page]] ==sample==</code>, then <mark>mark</mark>.</p>");
+    expect(render("示例 <code>中\n文</code> 后面\n照常排版")).toBe("<p>示例 <code>中\n文</code> 后面照常排版</p>");
+    expect(render("&#91;&#91;example&#93;&#93;")).toBe("<p>[[example]]</p>");
+  });
 
   it("highlights ==text== but not comparisons or code", () => {
     expect(markup).toContain("<mark>高亮的文字</mark>");

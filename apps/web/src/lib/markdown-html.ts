@@ -3,7 +3,7 @@
  * video…), then reduced to an allow-list before anything reaches the page.
  *
  * Order in the rehype chain: rehypeRawWhenPresent → rehypeMarkRemovedHtml →
- * rehypeSanitize(articleSanitizeSchema) → rehypeRepairFragments → rehypeKatex.
+ * rehypeSanitize(articleSanitizeSchema) → rehypeArticleHtml → rehypeKatex.
  * KaTeX runs last so its trusted output is not filtered.
  */
 import type { Element, ElementContent, Parent, Root } from "hast";
@@ -11,13 +11,15 @@ import rehypeRaw from "rehype-raw";
 import { defaultSchema, type Options as SanitizeSchema } from "rehype-sanitize";
 import { SKIP, visit } from "unist-util-visit";
 import type { VFile } from "vfile";
+import { REMOVED_HTML_TAGS } from "../../../../shared/article-html.mjs";
 
-/** Elements dropped with their content. A placeholder marks the spot for the author. */
-export const REMOVED_HTML_TAGS = [
-  "script", "style", "iframe", "frame", "frameset", "object", "embed", "applet",
-  "noscript", "template", "link", "meta", "base", "form", "input", "button",
-  "select", "textarea", "svg", "math", "canvas", "dialog", "portal",
-] as const;
+declare module "hast" {
+  interface ElementData {
+    inPicture?: boolean;
+  }
+}
+
+export { REMOVED_HTML_TAGS };
 
 const removed = new Set<string>(REMOVED_HTML_TAGS);
 // A checkbox is how GFM renders task lists; keep it.
@@ -107,22 +109,23 @@ export function rehypeMarkRemovedHtml() {
 const CLOBBER_PREFIX = defaultSchema.clobberPrefix ?? "user-content-";
 
 /**
- * The sanitizer prefixes every id and name (DOM clobbering guard). Markdown footnotes
- * already carry the prefix, so undo the doubled one; and point in-page `#fragment`
- * links from raw HTML at their prefixed targets, as GitHub does.
+ * Every source ID, including a Markdown footnote, receives exactly one sanitizer
+ * prefix. Map source fragments to their own targets even when an author's ID
+ * already starts with that prefix.
  */
-export function rehypeRepairFragments() {
+export function rehypeArticleHtml() {
   return (tree: Root) => {
-    const ids = new Set<string>();
-    visit(tree, "element", (node: Element) => {
+    const targets = new Map<string, string>();
+    visit(tree, "element", (node, _index, parent) => {
+      // Image renderers normally add a frame. A picture selects its source
+      // only when its fallback img is a direct child.
+      if (node.tagName === "img" && parent?.type === "element" && parent.tagName === "picture") {
+        (node.data ??= {}).inPicture = true;
+      }
       for (const key of ["id", "name"] as const) {
         const value = node.properties[key];
-        if (typeof value === "string" && value.startsWith(CLOBBER_PREFIX + CLOBBER_PREFIX)) {
-          node.properties[key] = value.slice(CLOBBER_PREFIX.length);
-        }
+        if (typeof value === "string" && value.startsWith(CLOBBER_PREFIX)) targets.set(value.slice(CLOBBER_PREFIX.length), value);
       }
-      if (typeof node.properties.id === "string") ids.add(node.properties.id);
-      if (typeof node.properties.name === "string") ids.add(node.properties.name);
     });
     visit(tree, "element", (node: Element) => {
       const href = node.properties.href;
@@ -133,7 +136,8 @@ export function rehypeRepairFragments() {
       } catch {
         // A malformed escape cannot name a target; leave the link as written.
       }
-      if (!ids.has(target) && ids.has(CLOBBER_PREFIX + target)) node.properties.href = `#${CLOBBER_PREFIX}${target}`;
+      const id = targets.get(target) ?? targets.get(href.slice(1));
+      if (id) node.properties.href = "#" + encodeURIComponent(id);
     });
   };
 }

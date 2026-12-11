@@ -661,7 +661,7 @@ async function verifyFolderImport(page, fixture, report) {
   const doc = path.join(root, "notes", "色彩笔记.md");
   const original = [
     "# 色彩笔记", '![日光](<../sdr/图 1.png> "原图")', "![暮色][hdr]", "![对照](../sdr/图%201.png)",
-    '[hdr]: <../hdr/图 1.png>', "`![示例](example.png)`",
+    '[hdr]: <../hdr/图 1.png>', "`![示例](example.png)`", '<img width="180" src="../sdr/图%201.png" alt="HTML 配图">',
   ].join("\n\n");
   await fs.writeFile(doc, original);
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -684,11 +684,11 @@ async function verifyFolderImport(page, fixture, report) {
   await confirm.getByRole("button", { name: "替换正文" }).click();
   const preview = page.getByRole("region", { name: "文章预览", exact: true });
   const images = preview.getByRole("img");
-  await images.nth(2).waitFor();
+  await images.nth(3).waitFor();
   assert.deepEqual(await images.evaluateAll(async imgs => Promise.all(imgs.map(async img => {
     await img.decode();
     return [img.alt, img.naturalWidth, img.src.startsWith("blob:")];
-  }))), [["日光", 180, true], ["暮色", 240, true], ["对照", 180, true]]);
+  }))), [["日光", 180, true], ["暮色", 240, true], ["对照", 180, true], ["HTML 配图", 180, true]]);
   assert.equal(await page.getByText("正文已引用", { exact: true }).count(), 2);
   assert.equal(await images.first().getAttribute("title"), "原图");
   assert.equal(fixture.collections.files.length, 0);
@@ -748,8 +748,10 @@ async function verifyFolderImport(page, fixture, report) {
   assert.equal(post.published, false);
   assert.equal(fixture.collections.files.length, 2);
   const persisted = Array.from(post.content.matchAll(/\/api\/assets\/([\w-]+)/g), match => match[1]);
-  assert.equal(persisted.length, 3);
+  assert.equal(persisted.length, 4);
   assert.equal(persisted[0], persisted[2]);
+  assert.equal(persisted[0], persisted[3]);
+  assert.ok(post.content.includes(`<img width="180" src="/api/assets/${persisted[0]}" alt="HTML 配图">`));
   assert.notEqual(persisted[0], persisted[1]);
   assert.ok(post.content.includes("原图") && post.content.includes("`![示例](example.png)`"));
   assert.ok(post.content.replace(/\r\n/g, "\n").includes(literalExample), "Saving keeps attachment examples literal");
@@ -761,7 +763,7 @@ async function verifyFolderImport(page, fixture, report) {
   assert.equal(await editor.inputValue(), post.content.replace(/\r\n/g, "\n"));
   await page.waitForFunction(() => {
     const imgs = document.querySelectorAll('[aria-label="文章预览"] img');
-    return imgs.length === 3 && [...imgs].every(img => img.complete && img.naturalWidth > 0);
+    return imgs.length === 4 && [...imgs].every(img => img.complete && img.naturalWidth > 0);
   });
   const exampleDraft = new FormData();
   exampleDraft.set("title", "附件代码示例");

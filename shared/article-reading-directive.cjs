@@ -11,7 +11,9 @@ function setArticleAsIs(source, enabled) {
 }
 
 function hasArticleBody(source) {
-  return source.replace(marker, "").trim().length > 0;
+  // Four leading spaces introduce a code example. Fences also count as content
+  // even when the only line inside them demonstrates a reading directive.
+  return source.replace(/^\uFEFF/, "").replace(marker, "").replace(/^ {0,3}<!--[ \t]*(?:keep|reading: as-is)[ \t]*-->[ \t]*\r?$/gm, "").trim().length > 0;
 }
 
 module.exports = { articleAsIs, setArticleAsIs, hasArticleBody };

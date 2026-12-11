@@ -3,7 +3,7 @@ import type { Root as MarkdownRoot } from "mdast";
 import { SKIP, visit } from "unist-util-visit";
 import { articleBlockText, detectBlockLanguage, type articleOutline } from "./article-outline";
 import type { detectArticlePairs } from "./article-pairs";
-import { duplicatesArticleTitle, type ReadingChange } from "./article-presentation";
+import type { ReadingChange } from "./article-presentation";
 import type { RemovedHtml } from "./markdown-html";
 import { CJK_PER_MINUTE, readingMinutes } from "./reading-time";
 
@@ -56,11 +56,12 @@ const excerpt = (text: string) => {
   return compact.length > 46 ? compact.slice(0, 45) + "…" : compact;
 };
 
-type ReportInput = {
-  tree: Root; outline: Outline; pairs: Pairs; changes: ReadingChange[]; removed: RemovedHtml[];
+export type ArticleReportSource = {
+  tree: Root; outline: Outline; pairs: Pairs; removed: RemovedHtml[];
   blocks: ReturnType<typeof reportSourceBlocks>; markers: Map<number, number>; source: string;
-  title: string; cleanTitle: string; asIs: boolean; languageMinutes: Record<string, number>; ownTimes: Map<string, number[]>;
+  asIs: boolean; languageMinutes: Record<string, number>; ownTimes: Map<string, number[]>;
 };
+type ReportInput = ArticleReportSource & { changes: ReadingChange[]; titleHasMarkup: boolean; matchesHeading: boolean };
 
 /** A collapsed report needs counts only. Keep the exact render's evidence so
  * opening a section never reparses Markdown or walks the DOM to infer structure. */
@@ -97,7 +98,6 @@ function reportDetails(options: ReportInput, inferred: number) {
   }
   const byOffset = new Map<number, Element>();
   const placeholders = new Map<number, Element>();
-  let firstHeading: Element | undefined;
   let firstBlock: ReportLocation | undefined;
   function locate(node: Element): ReportLocation {
     const point = node.position?.start;
@@ -116,7 +116,6 @@ function reportDetails(options: ReportInput, inferred: number) {
       firstBlock ??= locate(node);
     }
     if (node.properties.className?.toString().includes("katex")) return SKIP;
-    if (!firstHeading && offset !== undefined && /^h[1-6]$/.test(node.tagName)) firstHeading = node;
     let hint = "";
     if (node.tagName === "img" && !String(node.properties.alt ?? "").trim()) hint = "图片缺少替代文字";
     if (node.tagName === "pre" && offset !== undefined && blocks.bareFences.has(offset)) hint = "代码围栏未注明语言";
@@ -124,9 +123,9 @@ function reportDetails(options: ReportInput, inferred: number) {
     if (hint) sections.hints.push({ label: hint, ...locate(node) });
     if (node.tagName === "pre") return SKIP;
   });
-  if (options.cleanTitle !== options.title) sections.hints.push({ label: "文章标题含 Markdown 标记", title: true });
-  if (firstHeading && duplicatesArticleTitle(firstHeading.children.map(child => articleBlockText(child)).join(""), options.cleanTitle)) {
-    sections.hints.push({ label: "首个正文标题与文章标题重复", ...locate(firstHeading) });
+  if (options.titleHasMarkup) sections.hints.push({ label: "文章标题含 Markdown 标记", title: true });
+  if (options.matchesHeading && outline.firstHeading) {
+    sections.hints.push({ label: "首个正文标题与文章标题重复", ...locate(outline.firstHeading.node) });
   }
   const outlineLocations = new Map<string, ReportLocation>();
   // Synthetic anchors point into the original paragraph, including formatted runs.
@@ -188,12 +187,7 @@ function reportDetails(options: ReportInput, inferred: number) {
       }
     }
   }
-  // The reader accepts explicit column headers even for short vocabulary. A
-  // confident text disagreement is worth inspecting even when the row failed to pair.
-  for (const [cell, expected] of pairs.columnLanguages) {
-    const detected = detectBlockLanguage(articleBlockText(cell));
-    if (detected && base(detected.lang) !== expected) mismatch(cell, expected, base(detected.lang));
-  }
+  for (const [cell, conflict] of pairs.columnMismatches) mismatch(cell, conflict.expected, conflict.actual);
   const reversedStarts = new Set<Element>();
   for (const pair of pairs.reversed) {
     reversedStarts.add(pair.first);

@@ -80,7 +80,7 @@ export async function readMarkdown(files: File[], original?: File): Promise<Mark
   }
   if (content.includes("\0")) throw new Error("请选择 UTF-8 编码的 Markdown 文本文件。");
   if (!content.trim()) throw new Error("Markdown 文件没有正文，请选择其他文件。");
-  if (!content.includes("![")) return { document, content, images: [], missing: [] };
+  if (!content.includes("![") && !/<img\b/i.test(content)) return { document, content, images: [], missing: [] };
 
   const { parseMarkdownImages, applyMarkdownEdits } = await import("../../../../shared/markdown-images.mjs");
   const references = parseMarkdownImages(content).images;
@@ -116,9 +116,11 @@ export async function readMarkdown(files: File[], original?: File): Promise<Mark
       images.set(file, image);
     }
     const url = ARTICLE_IMAGE_PREFIX + image.key;
-    if (ref.sharedDestination) {
-      // The surrounding link and image must continue to share the same original.
-      edits.set(ref.sharedDestination.start, { ...ref.sharedDestination, text: url });
+    const destination = ref.html?.src ?? ref.sharedDestination;
+    if (destination) {
+      // Preserve HTML attributes and links that share an image's definition.
+      // The slashes in a placeholder require quotes in a CommonMark inline HTML tag.
+      edits.set(destination.start, { ...destination, text: ref.html?.unquotedSrc ? `"${url}"` : url });
     } else {
       edits.set(ref.start, { start: ref.start, end: ref.end, text: inlineImageMarkdown(ref.alt, url, ref.title) });
     }

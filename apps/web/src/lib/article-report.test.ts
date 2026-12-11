@@ -45,6 +45,10 @@ describe("preview inference report", () => {
     expect(result.sections.mismatch).toHaveLength(1);
     expect(result.sections.mismatch[0].label).toContain("通常是中文，识别为英语");
     expect(source.slice(result.sections.mismatch[0].offset)).toContain("We walked");
+    const wrongCell = '<td lang="zh">We walked to the beach and watched the boats come in.</td>';
+    const html = "<table><tr><th>English</th><th>中文</th></tr>" + "<tr><td>shore</td><td>海岸</td></tr>".repeat(4) +
+      "<tr><td>boats</td>" + wrongCell + "</tr></table>";
+    expect(read(html).sections.mismatch).toMatchObject([{ offset: html.indexOf(wrongCell), label: expect.stringContaining("通常是中文，识别为英语") }]);
   });
   it("shows the location of every applied change and records removed tags from the sanitizer", () => {
     const source = "# Book\n\n- [One](#one)\n- [Two](#two)\n\n## One\n\n" + longCode +

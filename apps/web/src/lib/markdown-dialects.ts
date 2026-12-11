@@ -5,7 +5,8 @@
  * whitespace are consumed.
  */
 import type { BlockContent, Blockquote, Paragraph, Parent, PhrasingContent, Root, RootContent, Text } from "mdast";
-import { SKIP, visit } from "unist-util-visit";
+import { SKIP, visit, type VisitorResult } from "unist-util-visit";
+import type { Processor } from "unified";
 
 /* ---- Callouts: GitHub `> [!NOTE]` and Obsidian `> [!tip]- Title` ---- */
 
@@ -117,64 +118,95 @@ export function remarkCallouts() {
 /* ---- Inline marks: `==highlight==` and Obsidian `[[wiki links]]` ---- */
 
 const HIGHLIGHT = /==([^\s=](?:[^=\n]*?[^\s=])?)==/g;
+const delimiters = new Set(["[", "]", "=", "!", "|", "#", "^"]);
 // `[[Page]]`, `[[Page#Heading]]`, `[[Page|Alias]]`; an embed `![[…]]` is left for the importer.
 const WIKI_LINK = /(!?)\[\[([^[\]|\n]+?)(?:\|([^[\]\n]+?))?\]\]/g;
 
-function splitText(node: Text, pattern: RegExp, make: (match: RegExpExecArray) => PhrasingContent) {
+/** Native code and math are literal nodes. Inline HTML code, however, arrives
+ * as a stream of sibling tags around text that still has Markdown node types. */
+function visitProseText(tree: Root, inspect: (node: Text, index: number, parent: Parent) => VisitorResult) {
+  let codeDepth = 0;
+  visit(tree, (node, index, parent) => {
+    if (node.type === "html") {
+      const tag = /^<(\/?)(?:code|pre)(?=[\s>])(?:[^<>"']|"[^"]*"|'[^']*')*>$/i.exec(node.value);
+      if (tag) codeDepth = tag[1] ? Math.max(0, codeDepth - 1) : codeDepth + 1;
+    }
+    if (!codeDepth && node.type === "text" && parent && index !== undefined) return inspect(node, index, parent);
+  });
+}
+
+/** Match against Markdown syntax but copy the author's actual decoded characters. */
+function inlineMarks(value: string, syntax: string) {
   const parts: PhrasingContent[] = [];
-  let last = 0;
-  pattern.lastIndex = 0;
-  for (let match = pattern.exec(node.value); match; match = pattern.exec(node.value)) {
-    if (match.index > last) parts.push({ type: "text", value: node.value.slice(last, match.index) });
-    parts.push(make(match));
-    last = match.index + match[0].length;
+  function plain(text: string) {
+    if (!text) return;
+    const last = parts.at(-1);
+    if (last?.type === "text" && !last.data) last.value += text;
+    else parts.push({ type: "text", value: text });
   }
-  if (!parts.length) return null;
-  if (last < node.value.length) parts.push({ type: "text", value: node.value.slice(last) });
+  function highlights(text: string, mask: string) {
+    let offset = 0;
+    for (const match of mask.matchAll(HIGHLIGHT)) {
+      plain(text.slice(offset, match.index));
+      offset = match.index + match[0].length;
+      parts.push({ type: "text", value: text.slice(match.index + 2, offset - 2), data: { hName: "mark" } });
+    }
+    plain(text.slice(offset));
+  }
+  let offset = 0;
+  for (const match of syntax.matchAll(WIKI_LINK)) {
+    highlights(value.slice(offset, match.index), syntax.slice(offset, match.index));
+    offset = match.index + match[0].length;
+    if (match[1]) { plain(value.slice(match.index, offset)); continue; }
+    const label = match[3] ?? match[2];
+    const text = value.slice(offset - 2 - label.length, offset - 2);
+    const section = match[3] === undefined && /#\^?/.exec(label);
+    if (section) {
+      highlights(text.slice(0, section.index).trimStart(), label.slice(0, section.index).trimStart());
+      plain(" › ");
+      highlights(text.slice(section.index + section[0].length).trimEnd(), label.slice(section.index + section[0].length).trimEnd());
+    } else highlights(text.trim(), label.trim());
+  }
+  highlights(value.slice(offset), syntax.slice(offset));
   return parts;
 }
 
-/**
- * `==text==` becomes <mark>. Wiki links become their visible text: the alias, else the
- * page name with any `#heading` shown after a separator. Only plain text is touched, so
- * code, math and link targets keep their characters.
- */
-export function remarkInlineMarks() {
+/** CommonMark decodes escapes and entities before the text transform. Record
+ * their offsets in the decoded text while the parser still knows their origin. */
+export function remarkInlineMarks(this: Processor) {
+  const literals = new WeakMap<Text, number[]>();
+  function remember(node: Text, offset: number) {
+    const positions = literals.get(node);
+    if (positions) positions.push(offset);
+    else literals.set(node, [offset]);
+  }
+  const extensions = this.data().fromMarkdownExtensions ??= [];
+  extensions.push({
+    enter: { characterEscapeValue(token) {
+      const node = this.stack.at(-1);
+      if (node?.type === "text" && delimiters.has(this.sliceSerialize(token))) remember(node, node.value.length);
+    } },
+    exit: { characterReferenceMarker(token) {
+      const node = this.stack.at(-1);
+      if (node?.type === "text" && this.sliceSerialize(token) === ";" && delimiters.has(node.value.slice(-1))) remember(node, node.value.length - 1);
+    } },
+  });
   return (tree: Root) => {
-    visit(tree, "text", (node: Text, index, parent: Parent | undefined) => {
-      if (!parent || index === undefined) return;
-      const withLinks = splitText(node, WIKI_LINK, match => ({
-        type: "text",
-        value: match[1] ? match[0] : (match[3] ?? match[2].replace(/#\^?/, " › ")).trim(),
-      }));
-      const pieces = withLinks ?? [node];
-      const result: PhrasingContent[] = [];
-      for (const piece of pieces) {
-        const marked = piece.type === "text"
-          ? splitText(piece, HIGHLIGHT, match => ({
-            type: "highlight",
-            children: [{ type: "text", value: match[1] }],
-            data: { hName: "mark" },
-          } as unknown as PhrasingContent))
-          : null;
-        result.push(...(marked ?? [piece]));
+    visitProseText(tree, (node, index, parent) => {
+      if (!/\[\[|==/.test(node.value)) return;
+      const protectedOffsets = literals.get(node);
+      let syntax = node.value;
+      if (protectedOffsets) {
+        const chars = syntax.split("");
+        for (const offset of protectedOffsets) chars[offset] = "\0";
+        syntax = chars.join("");
       }
-      if (result.length === 1 && result[0] === node) return;
-      const merged = mergeText(result);
-      parent.children.splice(index, 1, ...(merged as RootContent[]));
-      return [SKIP, index + merged.length];
+      const parts = inlineMarks(node.value, syntax);
+      if (parts.length === 1 && parts[0].type === "text" && !parts[0].data && parts[0].value === node.value) return;
+      parent.children.splice(index, 1, ...parts);
+      return [SKIP, index + parts.length];
     });
   };
-}
-
-function mergeText(nodes: PhrasingContent[]) {
-  const merged: PhrasingContent[] = [];
-  for (const node of nodes) {
-    const previous = merged[merged.length - 1];
-    if (node.type === "text" && previous?.type === "text") previous.value += node.value;
-    else merged.push(node);
-  }
-  return merged;
 }
 
 /* ---- Soft line breaks inside CJK text ---- */
@@ -212,26 +244,24 @@ function edgeChar(node: RootContent | undefined, end: "first" | "last"): string 
  */
 export function remarkCjkSoftBreaks() {
   return (tree: Root) => {
-    visit(tree, "text", (node: Text, index, parent: Parent | undefined) => {
+    visitProseText(tree, (node, index, parent) => {
       if (!node.value.includes("\n")) return;
       let value = node.value.replace(/(.)[ \t]*\n[ \t]*(?=(.))/gu, (whole, left: string, right: string) =>
         cjkJoins(left, right) ? left : whole);
-      if (parent && index !== undefined) {
-        const siblings = parent.children as RootContent[];
-        // A wrap alone between two inline nodes, e.g. `**甲**\n**乙**`.
-        if (/^[ \t]*\n[ \t]*$/.test(value)) {
-          if (cjkJoins(edgeChar(siblings[index - 1], "last"), edgeChar(siblings[index + 1], "first"))) node.value = "";
-          return;
-        }
-        const lead = value.match(/^[ \t]*\n[ \t]*/);
-        if (lead && cjkJoins(edgeChar(siblings[index - 1], "last"), value[lead[0].length])) {
-          value = value.slice(lead[0].length);
-        }
-        const trail = value.match(/[ \t]*\n[ \t]*$/);
-        if (trail && value.length > trail[0].length
-          && cjkJoins(value[value.length - trail[0].length - 1], edgeChar(siblings[index + 1], "first"))) {
-          value = value.slice(0, value.length - trail[0].length);
-        }
+      const siblings = parent.children as RootContent[];
+      // A wrap alone between two inline nodes, e.g. `**甲**\n**乙**`.
+      if (/^[ \t]*\n[ \t]*$/.test(value)) {
+        if (cjkJoins(edgeChar(siblings[index - 1], "last"), edgeChar(siblings[index + 1], "first"))) node.value = "";
+        return;
+      }
+      const lead = value.match(/^[ \t]*\n[ \t]*/);
+      if (lead && cjkJoins(edgeChar(siblings[index - 1], "last"), value[lead[0].length])) {
+        value = value.slice(lead[0].length);
+      }
+      const trail = value.match(/[ \t]*\n[ \t]*$/);
+      if (trail && value.length > trail[0].length
+        && cjkJoins(value[value.length - trail[0].length - 1], edgeChar(siblings[index + 1], "first"))) {
+        value = value.slice(0, value.length - trail[0].length);
       }
       node.value = value;
     });

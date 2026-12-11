@@ -61,6 +61,7 @@ describe("parallel reading", () => {
       "<tr><td>tide</td><td></td></tr>",
       "<tr><td colspan='2'>Shared note</td></tr>",
       "<tr><td lang='zh'>海岸</td><td lang='en'>coast</td></tr>",
+      "<tr><td lang='en'>Harbour</td><td lang='zh'>This is another observation about the tide on the coast.</td></tr>",
       "<tr><!-- keep --><td>wave</td><td>波浪</td></tr>",
     ]) {
       const source = "<table>" + header + "<tbody>" + complete + row + "</tbody></table>";

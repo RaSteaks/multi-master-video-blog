@@ -112,7 +112,7 @@ const signature = (pair: Pair) => pair.languages.map(base).sort().join("/");
 export function detectArticlePairs(tree: Root, inspectProse = false) {
   const candidates: Pair[] = [];
   // The preview lists precisely the units this scan considered, including rejected candidates.
-  const columnLanguages = new Map<Element, string>();
+  const columnMismatches = new Map<Element, { expected: string; actual: string }>();
   const adjacentProse = new Map<Element, Element>();
   const proseLanguages = new Map<Element, Language | undefined>();
   function proseLanguage(node: Element, inherited?: string) {
@@ -144,19 +144,27 @@ export function detectArticlePairs(tree: Root, inspectProse = false) {
     }
 
     const columns: Pair[] = [];
+    function columnLanguage(cell: Element, expected: string) {
+      const declared = language(cell, undefined, false);
+      const detected = detectBlockLanguage(textOf(cell));
+      // A template's lang attribute can survive a missing or misplaced translation.
+      // Short vocabulary may rely on the header, but positive contrary evidence wins.
+      const conflict = [detected, declared].find(value => value && base(value.lang) !== base(expected));
+      if (conflict) {
+        if (inspectProse) columnMismatches.set(cell, { expected, actual: base(conflict.lang) });
+        return;
+      }
+      return declared ?? detected ?? { lang: expected, confidence: 1 };
+    }
     for (const row of rows.slice(1)) {
       const cells = elements(row);
       units += cells.length;
       if (cells.length !== 2) continue;
       const [first, second] = cells;
-      if (inspectProse) {
-        columnLanguages.set(first, left);
-        columnLanguages.set(second, right);
-      }
+      const a = columnLanguage(first, left);
+      const b = columnLanguage(second, right);
       if (cells.some(cell => cell.properties.colSpan || cell.properties.rowSpan || !/\p{L}/u.test(textOf(cell)))) continue;
-      const a = language(first) ?? { lang: left, confidence: 1 };
-      const b = language(second) ?? { lang: right, confidence: 1 };
-      if (base(a.lang) !== base(left) || base(b.lang) !== base(right)) continue;
+      if (!a || !b) continue;
       columns.push({ parent: row, first, second, kind: "columns", languages: [a.lang, b.lang], confidence: Math.min(a.confidence, b.confidence) });
     }
     // Hiding a header changes the physical column of every cell below it.
@@ -258,7 +266,7 @@ export function detectArticlePairs(tree: Root, inspectProse = false) {
   // evidence for the author without activating or mutating either rejected block.
   const reversed = inspectProse ? candidates.filter(pair => pair.kind === "blocks" &&
     (patterns.get(pattern(pair)) ?? 0) < 2 && base(pair.languages[0]) === languages[1] && base(pair.languages[1]) === languages[0]) : [];
-  return { pairs, summary, proseLanguages, columnLanguages, adjacentProse, reversed };
+  return { pairs, summary, proseLanguages, columnMismatches, adjacentProse, reversed };
 }
 
 export function applyArticlePairs(result: ReturnType<typeof detectArticlePairs>) {

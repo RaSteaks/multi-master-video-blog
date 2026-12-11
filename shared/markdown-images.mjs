@@ -4,6 +4,7 @@ import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { visit } from "unist-util-visit";
 import { ARTICLE_IMAGE_PREFIX } from "./article-image-target.cjs";
+import { htmlImageReferences } from "./article-html.mjs";
 
 const destination = Symbol("Markdown destination");
 const altEnd = Symbol("end of Markdown image description");
@@ -35,7 +36,7 @@ export function remarkImagePositions() {
 
 const parser = unified().use(remarkParse).use(remarkGfm).use(remarkMath).use(remarkImagePositions);
 
-export function collectMarkdownImages(tree) {
+export function collectMarkdownImages(tree, source) {
   const definitions = new Map();
   const linkedDefinitions = new Set();
   const literals = [];
@@ -52,7 +53,20 @@ export function collectMarkdownImages(tree) {
   const images = [];
   const byKey = new Map();
   const destinations = new Map();
+  function add(image, span) {
+    images.push(image);
+    if (!image.url.startsWith(ARTICLE_IMAGE_PREFIX)) return;
+    const key = image.url.slice(ARTICLE_IMAGE_PREFIX.length);
+    const occurrences = byKey.get(key);
+    if (occurrences) occurrences.push(image);
+    else byKey.set(key, [image]);
+    destinations.set(span.start, { ...span, key });
+  }
   visit(tree, node => {
+    if (node.type === "html") {
+      for (const image of htmlImageReferences(node, source)) add(image, image.html.src);
+      return;
+    }
     if (node.type !== "image" && node.type !== "imageReference") return;
     const target = node.type === "image" ? node : definitions.get(node.identifier);
     if (!target) return;
@@ -66,16 +80,9 @@ export function collectMarkdownImages(tree) {
       if (linkedDefinitions.has(target.identifier)) image.sharedDestination = target[destination];
       else image.imageOnlyDefinition = { start: target.position.start.offset, end: target.position.end.offset };
     }
-    images.push(image);
-    if (!target.url.startsWith(ARTICLE_IMAGE_PREFIX)) return;
-    const key = target.url.slice(ARTICLE_IMAGE_PREFIX.length);
-    const occurrences = byKey.get(key);
-    if (occurrences) occurrences.push(image);
-    else byKey.set(key, [image]);
     // Only a definition used by an actual image authorizes its destination. A
     // link sharing that definition follows the same single edit automatically.
-    const span = target[destination];
-    destinations.set(span.start, { ...span, key });
+    add(image, target[destination]);
   });
   // Check decoded definitions too: Markdown character references may spell a URL
   // differently in the source. Only a definition used by an image qualifies.
@@ -86,10 +93,10 @@ export function collectMarkdownImages(tree) {
 }
 
 export function parseMarkdownImages(content) {
-  if (!content.includes("]") && !content.includes(ARTICLE_IMAGE_PREFIX)) {
+  if (!content.includes("]") && !content.includes(ARTICLE_IMAGE_PREFIX) && !/<img\b/i.test(content)) {
     return { images: [], byKey: new Map(), targets: [], literals: [], misplacedLink: false };
   }
-  return collectMarkdownImages(parser.parse(content));
+  return collectMarkdownImages(parser.parse(content), content);
 }
 
 export function hasMisplacedImageTarget(content, { targets, literals, misplacedLink }) {

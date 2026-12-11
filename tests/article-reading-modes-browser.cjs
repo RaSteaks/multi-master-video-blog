@@ -34,7 +34,11 @@ async function verifyPost(browser, engine, base, width, screenshots) {
     };
     await page.waitForFunction(() => !!document.querySelector('[data-reading-fold="code"]:not([open])'));
     assert.equal(await role(page), width >= 1440 ? "both" : "translation");
-    assert.equal(await page.locator(".article-header h1").innerText(), "海边的观察手记");
+    const pageTitle = page.locator(".article-header h1");
+    assert.equal((await pageTitle.innerText()).includes("Notes from the shore"), width >= 1440);
+    assert.ok((await pageTitle.innerText()).includes("海边的观察手记"));
+    const chapterTicks = page.getByRole("navigation", {name:"阅读进度章节"}).locator("a");
+    assert.deepEqual(await chapterTicks.evaluateAll(links => links.map(link => document.getElementById(link.dataset.section).tagName)), ["H2","H2"]);
     assert.match(await page.title(), /海边的观察手记/);
     assert.equal(await page.locator('meta[property="og:title"]').getAttribute("content"), "海边的观察手记");
     assert.match(await page.locator('meta[name="description"]').getAttribute("content"), /^开机之前/);
@@ -48,6 +52,9 @@ async function verifyPost(browser, engine, base, width, screenshots) {
       await select(mode);
       assert.deepEqual(await canonical(), all, "mode preserves all author text and IDs in DOM order");
       const headingText = await h2.innerText();
+      const mainTitle = await pageTitle.innerText();
+      assert.equal(mainTitle.includes("海边的观察手记"), mode !== "original");
+      assert.equal(mainTitle.includes("Notes from the shore"), mode !== "translation");
       assert.equal(headingText.includes("再次回到岸边"), mode !== "original");
       assert.equal(headingText.includes("Returning to the shore"), mode !== "translation");
       if (width >= 1440) {
@@ -79,8 +86,22 @@ async function verifyPost(browser, engine, base, width, screenshots) {
     }
     if (width === 390) {
       const trigger = page.getByRole("button", {name:"页面工具", exact:true});
-      await trigger.click();
       const group = page.locator(".create-menu").getByRole("radiogroup", {name:"阅读语言"});
+      await select("original");
+      const pair = page.locator('article [data-pair-layout="blocks"]').first();
+      const line = await pair.locator('[data-pair-role="original"]').evaluate(el => {
+        const box = el.getBoundingClientRect();
+        const line = parseFloat(getComputedStyle(el).scrollMarginTop);
+        scrollTo({top: scrollY + box.top + box.height * .8 - line, behavior:"instant"});
+        return line;
+      });
+      await trigger.click();
+      await group.getByText("中文", {exact:true}).click();
+      const fraction = await pair.locator('[data-pair-role="translation"]').evaluate((el, line) => {
+        const box = el.getBoundingClientRect();
+        return (line - box.top) / box.height;
+      }, line);
+      assert.ok(Math.abs(fraction - .8) < .05, "same translated paragraph fraction: " + fraction);
       await group.getByText("英语", {exact:true}).click();
       assert.equal(await role(page), "original");
       await group.getByText("中文", {exact:true}).click();
@@ -169,7 +190,10 @@ async function verifyFallback(browser, base) {
     });
     const page = await ctx.newPage();
     page.on("pageerror", error => report.errors.push(error.message));
+    await page.route("**/paper-*.svg", route => route.fulfill({contentType:"image/svg+xml", body:'<svg xmlns="http://www.w3.org/2000/svg" width="48" height="32"/>'}));
     await page.goto(base + "/posts/diagram-reading");
+    await page.locator("article picture img").scrollIntoViewIfNeeded();
+    await page.waitForFunction(() => document.querySelector("picture img")?.currentSrc.endsWith("/paper-narrow.svg"));
     const table = page.locator('details[data-reading-fold="figure-table"]');
     await page.waitForFunction(() => document.querySelector('details[data-reading-fold="figure-table"]:not([open])'));
     assert.equal(await role(page), "translation", "English preference survives reversed column order");
@@ -199,11 +223,23 @@ async function verifyEditor(browser, fixture) {
   const page = await browser.newPage({viewport:{width:1440,height:980}});
   try {
     await page.goto(fixture.url + "/write", {waitUntil:"networkidle"});
+    await page.route("**/api/assets/preview-*", route => route.fulfill({contentType:"image/svg+xml", body:'<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="800"/>'}));
+    await page.locator("#article-content").fill("![东岸](/api/assets/preview-east)\n\n![西岸](/api/assets/preview-west)");
+    await page.locator(".markdown-flow [data-image-row] img").nth(1).waitFor();
+    assert.equal(await page.locator(".markdown-flow img").first().getAttribute("src"), "/api/assets/preview-east");
+    await page.locator("#article-token").fill(fixture.token);
+    await page.waitForFunction(() => [...document.querySelectorAll(".markdown-flow [data-image-row] img")].filter(img => img.currentSrc.startsWith("blob:") && img.naturalWidth === 1200).length === 2);
+    ok("Guest and authenticated previews group loaded CMS originals using their intrinsic dimensions");
     await page.locator("#article-title").fill(title);
     await page.locator("#article-content").fill(source);
     const preview = page.getByRole("region",{name:"文章预览"});
     const cb = page.getByRole("checkbox",{name:"原样显示"});
     await preview.locator(".reading-language").waitFor();
+    const titleField = page.locator("#article-title");
+    await titleField.fill("另一篇手记");
+    await page.waitForFunction(() => document.querySelector(".markdown-flow h1")?.getAttribute("aria-hidden") === null);
+    await titleField.fill(title);
+    await page.waitForFunction(() => document.querySelector(".markdown-flow h1")?.getAttribute("aria-hidden") === "true");
     for (const enabled of [true,false]) {
       await cb.setChecked(enabled);
       const value = await page.locator("#article-content").inputValue();
@@ -230,11 +266,17 @@ async function verifyEditor(browser, fixture) {
     await publish.click();
     await page.getByText("发布前请填写 Markdown 正文", {exact:true}).waitFor();
     assert.equal(await editor.getAttribute("aria-invalid"), "true");
-    const rejected = await page.request.post(fixture.apiUrl + "/articles", {
-      headers: { Authorization: "Bearer " + fixture.token },
-      multipart: { title, slug, published: "true", content: marker, inlineImageManifest: "[]" },
-    });
-    assert.equal(rejected.status(), 400, await rejected.text());
+    for (const empty of [marker, "<!-- keep -->", marker + "<!-- keep -->"]) {
+      await editor.fill(empty);
+      await publish.click();
+      await page.getByText("发布前请填写 Markdown 正文", {exact:true}).waitFor();
+      const rejected = await page.request.post(fixture.apiUrl + "/articles", {
+        headers: { Authorization: "Bearer " + fixture.token },
+        multipart: { title, slug, published: "true", content: empty, inlineImageManifest: "[]" },
+      });
+      assert.equal(rejected.status(), 400, await rejected.text());
+    }
+    await editor.fill(marker);
     assert.ok(!fixture.collections.posts.some(post => post.slug === slug));
     const saved = page.waitForResponse(res => res.url().endsWith("/api/articles") && res.request().method() === "POST");
     await page.getByRole("button", {name:/^保存草稿/}).click();
@@ -265,7 +307,8 @@ async function verifyEditor(browser, fixture) {
     fixture.collections.posts.push({...fixture.collections.posts[0], id:56,slug:"diagram-reading",title:"Diagram",
       content:"- [Image](#image)\n- [End](#end)\n\n## Image\n\n![图](/diagram.svg)\n\n" + table + "\n\n## End\n\n" +
         '[词表结尾](#glossary-end)\n\n<table id="glossary"><colgroup><col><col></colgroup><thead><tr><th>中文</th><th>English</th></tr></thead>' +
-        '<tbody><tr><td>潮汐</td><td></td></tr></tbody></table>\n\n<p id="glossary-end">&nbsp;</p>'});
+        '<tbody><tr><td>潮汐</td><td></td></tr></tbody></table>\n\n<p id="glossary-end">&nbsp;</p>\n\n' +
+        '<picture><source media="(max-width: 640px)" srcset="/paper-narrow.svg"><img src="/paper-default.svg" alt="Paper"></picture>'});
     for (const engine of [webkit,firefox]) {
       const browser = await engine.launch({headless:true});
       try {

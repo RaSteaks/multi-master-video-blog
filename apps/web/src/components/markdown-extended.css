@@ -211,6 +211,7 @@ details.callout[open] > summary.callout-title::after {
   margin: 0 !important; padding: 0 !important;
   overflow: hidden; clip-path: inset(50%);
 }
+[data-duplicate-title] [data-show-pair] { display: none !important; }
 .reading-language {
   display: inline-flex; align-items: center; flex-wrap: wrap; gap: .25em;
   padding: .12em; border: 1px solid currentColor; border-radius: .45em;

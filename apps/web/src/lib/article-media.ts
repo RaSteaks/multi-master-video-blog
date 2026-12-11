@@ -1,8 +1,15 @@
 import type { Element, ElementContent, Root } from "hast";
 import type { AssetDimensions } from "./directus";
+import { ARTICLE_IMAGE_PREFIX } from "../../../../shared/article-image-target.cjs";
+
+export function articleImageKey(src: unknown) {
+  if (typeof src !== "string") return;
+  if (src.startsWith(ARTICLE_IMAGE_PREFIX)) return src;
+  return /^\/api\/assets\/([a-zA-Z0-9-]+)$/.exec(src)?.[1];
+}
 
 export function articleImageSize(src: unknown, width: unknown, height: unknown, dimensions?: ReadonlyMap<string, AssetDimensions>) {
-  const id = typeof src === "string" && /^\/api\/assets\/([a-zA-Z0-9-]+)$/.exec(src)?.[1];
+  const id = articleImageKey(src);
   const intrinsic = id ? dimensions?.get(id) : undefined;
   const w = Number(width);
   const h = Number(height);

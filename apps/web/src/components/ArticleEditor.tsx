@@ -21,7 +21,9 @@ import { flushSync } from "react-dom";
 import { defaultUrlTransform, type Components } from "react-markdown";
 import type { Root } from "mdast";
 import { renderArticleMarkdown } from "./MarkdownContent";
-import { ArticleReader, LanguageSwitcher, revealArticleTarget } from "./ArticleReadingMode";
+import { ArticleReader, LanguageSwitcher, ReadingValue, revealArticleTarget } from "./ArticleReadingMode";
+import { articleImageKey } from "@/lib/article-media";
+import type { AssetDimensions } from "@/lib/directus";
 import { articleAsIs, hasArticleBody, setArticleAsIs } from "../../../../shared/article-reading-directive.cjs";
 import { ArticleInferenceReport, type ReportAction } from "./ArticleInferenceReport";
 import { keepEdit } from "@/lib/article-report";
@@ -257,7 +259,7 @@ const ArticlePreview = memo(function ArticlePreview({
   content: string;
   title: string;
   images: PendingImage[];
-  token: string;
+  token?: string;
   indexImages: boolean;
   onImageIndex: (snapshot: ImageSnapshot) => void;
   onReportAction: ReportAction;
@@ -268,7 +270,7 @@ const ArticlePreview = memo(function ArticlePreview({
     // Inspect the tree already parsed by ReactMarkdown. Publish it after this
     // render commits, so a discarded deferred render cannot replace the index.
     return {
-      plugins: [remarkImagePositions, () => (tree: Root) => { index = collectMarkdownImages(tree); }],
+      plugins: [remarkImagePositions, () => (tree: Root) => { index = collectMarkdownImages(tree, content); }],
       publish() { if (index) onImageIndex({ content, index, keys: new Set(index.byKey.keys()) }); },
     };
   }, [content, indexImages, onImageIndex]);
@@ -277,6 +279,8 @@ const ArticlePreview = memo(function ArticlePreview({
     () => new Map(images.map((image) => [image.key, image])),
     [images],
   );
+  const [dimensions, setDimensions] = useState<ReadonlyMap<string, AssetDimensions>>(() => new Map());
+  const bodyRef = useRef<HTMLElement>(null);
   const components = useMemo<Components>(
     () => ({
       pre: MarkdownPre,
@@ -287,7 +291,7 @@ const ArticlePreview = memo(function ArticlePreview({
           : null;
         const localImage = key ? imageMap.get(key) : null;
 
-        if (key && !localImage) {
+        if (key && !localImage && !node?.data?.inPicture) {
           return (
             <span className={styles.missingImage} role="note" data-report-offset={node?.position?.start.offset}>
               图片附件尚未选择：{alt || key}
@@ -295,21 +299,29 @@ const ArticlePreview = memo(function ArticlePreview({
           );
         }
 
-        return (
-          <span className={styles.previewImage}>
-            {/* Local previews stay blobs; persisted draft images use the editor's in-memory token. */}
-            <AuthenticatedAssetImage
-              {...props}
-              token={token}
-              src={localImage?.previewUrl ?? source}
-              alt={alt ?? ""}
-              data-image-key={localImage?.key}
-              data-source-start={localImage ? node?.position?.start.offset : undefined}
-              tabIndex={localImage ? -1 : undefined}
-            />
-            {alt ? <span>{alt}</span> : null}
-          </span>
-        );
+        const asset = articleImageKey(source);
+        const image = <AuthenticatedAssetImage
+          {...props}
+          token={token}
+          src={key ? localImage?.previewUrl : source}
+          alt={key && !localImage ? `图片附件尚未选择：${alt || key}` : alt ?? ""}
+          data-image-key={localImage?.key}
+          data-source-start={localImage ? node?.position?.start.offset : undefined}
+          tabIndex={localImage ? -1 : undefined}
+          onLoad={asset && !node?.data?.inPicture ? event => {
+            // Natural dimensions come from the authorized preview (or local blob).
+            // In a picture they would describe the selected source, not its fallback.
+            const { naturalWidth: width, naturalHeight: height } = event.currentTarget;
+            if (!width || !height) return;
+            setDimensions(current => {
+              const known = current.get(asset);
+              if (known?.width === width && known.height === height) return current;
+              return new Map(current).set(asset, { width, height });
+            });
+          } : undefined}
+        />;
+        if (node?.data?.inPicture) return image;
+        return <span className={styles.previewImage}>{image}{alt ? <span>{alt}</span> : null}</span>;
       },
       a: ({ href, children, node: _node, ...props }) => {
         const local = href?.startsWith(ARTICLE_IMAGE_PREFIX) ? imageMap.get(href.slice(ARTICLE_IMAGE_PREFIX.length)) : undefined;
@@ -329,7 +341,20 @@ const ArticlePreview = memo(function ArticlePreview({
     [imageMap, token],
   );
 
-  if (!hasArticleBody(content)) {
+  const rendered = useMemo(() => hasArticleBody(content) ? renderArticleMarkdown({
+    children: content, components, remarkPlugins: capture?.plugins, urlTransform: previewUrlTransform,
+  }, true, dimensions) : undefined, [content, components, capture, dimensions]);
+  const presentation = rendered?.forTitle(title);
+  const duplicate = presentation?.duplicate;
+  useLayoutEffect(() => {
+    if (!duplicate) return;
+    const heading = bodyRef.current?.querySelector<HTMLElement>("[data-title-candidate]");
+    if (!heading) return;
+    heading.dataset.duplicateTitle = "true";
+    heading.setAttribute("aria-hidden", "true");
+    return () => { delete heading.dataset.duplicateTitle; heading.removeAttribute("aria-hidden"); };
+  }, [rendered, duplicate]);
+  if (!rendered || !presentation) {
     return (
       <div className={styles.previewEmpty}>
         <span aria-hidden="true">Aa</span>
@@ -339,15 +364,14 @@ const ArticlePreview = memo(function ArticlePreview({
     );
   }
 
-  const rendered = renderArticleMarkdown({ children: content, components, remarkPlugins: capture?.plugins, urlTransform: previewUrlTransform }, true, undefined, title);
   return (
     <>
-      {rendered.report && <ArticleInferenceReport report={rendered.report} source={content} onAction={onReportAction} />}
-      <ArticleReader articleKey="author-preview" revision={content} languages={Object.keys(rendered.languageMinutes)}>
+      {presentation.report && <ArticleInferenceReport report={presentation.report} source={content} onAction={onReportAction} />}
+      <ArticleReader articleKey="author-preview" revision={rendered.body} languages={Object.keys(rendered.languageMinutes)}>
         <div className={styles.previewBody}>
-          {title && <h1 data-report-title>{rendered.title}</h1>}
+          {title && <h1 data-report-title><ReadingValue all={presentation.translatedTitle?.text ?? presentation.title} values={presentation.translatedTitle?.texts} /></h1>}
           <LanguageSwitcher />
-          <article className="markdown-flow">{rendered.body}</article>
+          <article ref={bodyRef} className="markdown-flow">{rendered.body}</article>
         </div>
       </ArticleReader>
     </>
@@ -394,8 +418,11 @@ function ToolbarButton({
 }
 
 export function ArticleEditor() {
-  useAuthorSession();
+  const session = useAuthorSession();
   const [token, setToken] = useState("");
+  // A guest composing a manuscript can read published originals. A supplied
+  // token or a live session always uses the authenticated, in-memory image path.
+  const previewToken = canAuthorize(token, "upload", session) ? token : undefined;
   const [showToken, setShowToken] = useState(false);
   const [title, setTitle] = useState("");
   const [slug, setSlug] = useState("");
@@ -559,7 +586,8 @@ export function ArticleEditor() {
     [tagInput, tags],
   );
   const deferredContent = useDeferredValue(content);
-  const indexImages = deferredContent.includes("![") && (images.length > 0 || deferredContent.includes("article-image"));
+  const deferredTitle = useDeferredValue(title);
+  const indexImages = (deferredContent.includes("![") || /<img\b/i.test(deferredContent)) && (images.length > 0 || deferredContent.includes("article-image"));
   const [imageSnapshot, setImageSnapshot] = useState<ImageSnapshot | null>(null);
   const imageIndexer = useRef<ReturnType<typeof createSourceImageIndexer> | null>(null);
   const [workerAvailable, setWorkerAvailable] = useState(true);
@@ -1717,7 +1745,7 @@ export function ArticleEditor() {
                 {/* CSS hiding alone still parses Markdown and creates image elements while typing. */}
                 {viewMode !== "write" ? (
                   <div ref={previewContentRef}>
-                    <ArticlePreview title={title} content={deferredContent} images={images} token={token}
+                    <ArticlePreview title={deferredTitle} content={deferredContent} images={images} token={previewToken}
                       indexImages={indexImages} onImageIndex={setImageSnapshot} onReportAction={onReportAction} />
                   </div>
                 ) : null}

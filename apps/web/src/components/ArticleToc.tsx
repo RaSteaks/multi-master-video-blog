@@ -383,7 +383,7 @@ function TocLinks({ items, activeId, activeBranch, className, onSelect, lang }: 
       onClick={event => onSelect(event, item.id)}>
       {lang ? item.texts?.[lang] ?? item.text : <ReadingValue all={item.text} values={item.texts} />}
       {/* Chapters only: per-subsection figures are mostly "1" and crowd the list. */}
-      {item.depth === 0 && <> <small className={styles.minutes}>{lang ? item.languageMinutes?.[lang] ?? item.minutes : <ReadingValue all={item.minutes} values={item.languageMinutes} />} 分钟</small></>}
+      {item.id === item.chapter && <> <small className={styles.minutes}>{lang ? item.languageMinutes?.[lang] ?? item.minutes : <ReadingValue all={item.minutes} values={item.languageMinutes} />} 分钟</small></>}
     </a>
   ));
 }

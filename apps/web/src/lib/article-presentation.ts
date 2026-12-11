@@ -88,13 +88,14 @@ function captionLike(node: Element) {
   return Array.from(text).length > 0 && Array.from(text).length <= 60 && !/[。！？；.!?;]$/u.test(text);
 }
 
-export function duplicatesArticleTitle(text: string, title: string) {
-  return Boolean(title) && [text, ...text.split(/\s+\/\s+/)].some(part => normalize(part) === normalize(title));
+export function duplicatesArticleTitle(heading: OutlineItem, title: string) {
+  // A slash is also used in technical headings such as RAW / JPEG. Only a
+  // confirmed language pair supplies alternate names for the document title.
+  return Boolean(title) && [heading.text, ...Object.values(heading.texts ?? {})].some(part => normalize(part) === normalize(title));
 }
 
-export function applyReadingChanges(tree: Root, title: string, items: OutlineItem[], changes: ReadingChange[]) {
+export function applyReadingChanges(tree: Root, items: OutlineItem[], changes: ReadingChange[]) {
   const ids = new Set(items.filter(item => item.kind === "heading").map(item => item.id));
-  let firstHeading = true;
   let opening = true;
   function inspect(parent: Root | Element) {
     // An image may be followed by up to two caption-like lines ("FIG C / 图 C",
@@ -113,21 +114,10 @@ export function applyReadingChanges(tree: Root, title: string, items: OutlineIte
         afterImage = false;
       }
       const heading = /^h[1-6]$/.test(node.tagName);
-      const first = heading && firstHeading;
-      if (heading) firstHeading = false;
       const protectedBlock = node.properties.dataReadingKeep;
       const id = typeof node.properties.id === "string" ? node.properties.id : undefined;
       const report = (kind: ReadingChange["kind"], size?: number) => changes.push({ kind, id, size, offset: node.position?.start.offset });
-      if (first && !protectedBlock && title) {
-        const text = articleBlockText(node);
-        if (duplicatesArticleTitle(text, title)) {
-          node.properties.dataDuplicateTitle = true;
-          node.properties.ariaHidden = "true";
-          report("duplicate-title");
-        }
-      }
       if (protectedBlock) {
-        if (firstHeading) visit(node, "element", child => { if (/^h[1-6]$/.test(child.tagName)) firstHeading = false; });
         opening = false;
         continue;
       }
@@ -250,17 +240,34 @@ export function languageReading(tree: Root, items: OutlineItem[], languages: str
   return result;
 }
 
-export function articleDescription(tree: Root, primary: string) {
+export function articleDescription(tree: Root, primary?: string) {
   const preferred: string[] = [];
   const fallback: string[] = [];
+  function append(text: string, lang: string) {
+    const value = text.trim();
+    if (!value) return;
+    fallback.push(value);
+    if (lang === primary) preferred.push(value);
+  }
   function collect(node: Element, inherited: string) {
     if (node.properties.dataFootnotes !== undefined || ["pre", "table", "figure", "details"].includes(node.tagName)) return;
     const lang = String(node.properties.lang ?? inherited).toLowerCase().split("-")[0];
     if (node.tagName === "p") {
-      const text = articleBlockText(node).trim();
-      if (!text || onlyImage(node)) return;
-      fallback.push(text);
-      if (lang === primary) preferred.push(text);
+      if (!onlyImage(node)) append(articleBlockText(node), lang);
+      return;
+    }
+    if (node.tagName === "li") {
+      // Tight GFM lists have direct text. Flush inline runs at block boundaries
+      // so formatting inside a word and the order of nested lists both survive.
+      let inline = "";
+      for (const child of node.children) {
+        if (child.type === "element" && ["p", "ul", "ol", "div", "blockquote", "pre", "table", "figure", "details"].includes(child.tagName)) {
+          append(inline, lang);
+          inline = "";
+          collect(child, lang);
+        } else inline += articleBlockText(child);
+      }
+      append(inline, lang);
       return;
     }
     elements(node).forEach(child => collect(child, lang));

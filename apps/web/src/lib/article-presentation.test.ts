@@ -29,17 +29,41 @@ describe("reversible reading presentation", () => {
     expect(hasArticleBody(directive + " \n\t")).toBe(false);
     expect(hasArticleBody(directive + "![照片](/a.jpg)")).toBe(true);
     expect(hasArticleBody("    <!-- reading: as-is -->")).toBe(true); // Indented code is article content.
+    for (const source of ["<!-- keep -->", directive + "  <!-- keep -->\r\n\r\n<!-- keep -->"]) expect(hasArticleBody(source)).toBe(false);
+    for (const source of ["    <!-- keep -->", "```html\n<!-- keep -->\n```", "<!-- keep -->\n正文"]) expect(hasArticleBody(source)).toBe(true);
   });
   it("keeps the original bilingual title anchor and exact outline, hiding only the first duplicate", () => {
-    const source = "# 海岸 / The Shore\n\n## The Shore";
+    const headings = "# 海岸 / The Shore\n\n## The Shore";
+    const unconfirmed = read(headings, "*the shore*");
+    expect(unconfirmed.kinds).toEqual(["title"]);
+    expect(unconfirmed.items).toEqual(read(setArticleAsIs(headings, true), "*the shore*").items);
+    const source = headings + "\n\n" +
+      Array(5).fill('<p lang="en">The coast.</p>\n<p lang="zh">海边。</p>').join("\n\n");
     const normal = read(source, "*the shore*");
     const raw = read(setArticleAsIs(source, true), "*the shore*");
     expect(normal.kinds).toEqual(["title", "duplicate-title"]);
     expect(raw.kinds).toEqual([]);
-    expect(normal.items).toEqual(raw.items);
+    // As-is has no single-language reading times. Every navigation field stays identical.
+    expect(normal.items.map(({ languageMinutes: _minutes, ...item }) => item)).toEqual(raw.items);
+    expect(normal.translatedTitle?.texts).toEqual({ en: "The Shore", zh: "海岸" });
     expect(normal.html.match(/id="[^"]+"/g)).toEqual(raw.html.match(/id="[^"]+"/g));
     expect(read(source, "Sea").kinds).toEqual([]);
     expect(read("<!-- keep -->\n" + source, "The Shore").kinds).toEqual([]);
+    const comparison = read("导语。\n\n## RAW / JPEG\n\n分别比较两种格式。", "RAW");
+    expect(comparison.html).not.toContain("data-duplicate-title");
+    expect(comparison.html).toContain(">RAW / JPEG</h2>");
+  });
+  it("keeps excerpt order without a confirmed pair and includes tight and nested lists", () => {
+    const introduction = "The library opens its reading room to the public.";
+    const aside = "这是一条用来补充说明建筑名称历史由来的中文旁注。";
+    expect(read(introduction + "\n\n" + aside).description).toBe(introduction + " " + aside);
+    expect(read("- 灯**塔**\n  - 海岸\n- Sunrise").description).toBe("灯塔 海岸 Sunrise");
+  });
+  it("uses real chapters under a document title and preserves links to the title and subheadings", () => {
+    const doc = read("# Book\n\n## First\n\n### Detail\n\n## Second", "Book");
+    expect(doc.items.map(item => item.id)).toEqual(["book", "first", "detail", "second"]);
+    expect(doc.items.map(item => item.chapter)).toEqual(["first", "first", "first", "second"]);
+    expect(doc.items.filter(item => item.id === item.chapter).map(item => item.id)).toEqual(["first", "second"]);
   });
   it("only removes layout for genuinely blank paragraphs, preserving images and named anchors", () => {
     const source = '<p>&nbsp; </p><p> </p><p><strong><span>&nbsp;</span></strong></p><p><img src="/picture"></p><p><a id="here"></a></p>';

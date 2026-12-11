@@ -240,7 +240,7 @@ export function ArticleReadingAids({ articleId, items, minutes, languageMinutes 
 
   return <>
     {items.length > 0 && <nav ref={ticks} className={styles.ticks} aria-label="阅读进度章节">
-      {items.filter(item => item.depth === 0).map(item => <a key={item.id} href={`#${encodeURIComponent(item.id)}`}
+      {items.filter(item => item.id === item.chapter).map(item => <a key={item.id} href={`#${encodeURIComponent(item.id)}`}
         data-section={item.id} title={item.text} aria-label={item.text} />)}
     </nav>}
     <span ref={badge} className={styles.fastChapter} aria-hidden="true" />

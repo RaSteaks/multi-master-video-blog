@@ -3,6 +3,7 @@
 import { createContext, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { cancelReadingScroll, readingLine } from "@/lib/reading-scroll";
 import { usePageTool } from "@/lib/page-tools-registry";
+import { TitlePhrases } from "./TitlePhrases";
 
 type Role = "original" | "translation" | "both";
 type Controls = { languages: string[]; mode: Role; select: (mode: Role) => void };
@@ -65,21 +66,33 @@ function positionAnchor(root: HTMLElement, scroller: HTMLElement | null) {
   if (line < bounds.top || line >= bounds.bottom) return;
   let anchor: HTMLElement | undefined;
   let top = -Infinity;
+  let height = 0;
   for (const node of body.querySelectorAll<HTMLElement>("[data-fingerprint][id]")) {
     if (node.closest("[hidden]")) continue;
     const box = node.getBoundingClientRect();
-    if (box.height && box.top <= line + 1 && box.top >= top) { anchor = node; top = box.top; }
+    // Parallel blocks can start together; the taller one still contains the
+    // reading line after its shorter neighbour has ended.
+    if (box.height && box.top <= line + 1 && (box.top > top || (box.top === top && box.height > height))) {
+      anchor = node;
+      top = box.top;
+      height = box.height;
+    }
   }
   if (!anchor) return;
   const node = anchor;
+  // Translations can occupy very different heights. Preserve the reading
+  // fraction inside a paragraph, and the original gap when between blocks.
+  const offset = line - top;
   return () => {
-    const delta = visibleReadingBlock(node).getBoundingClientRect().top - top;
+    const box = visibleReadingBlock(node).getBoundingClientRect();
+    const adjusted = offset <= height ? offset * box.height / height : box.height + offset - height;
+    const delta = box.top + adjusted - line;
     (scroller ?? window).scrollBy({ top: delta, behavior: "instant" });
   };
 }
 
 export function ArticleReader({ children, languages, articleKey, revision, className }: {
-  children: ReactNode; languages: string[]; articleKey: string; revision?: string; className?: string;
+  children: ReactNode; languages: string[]; articleKey: string; revision?: object; className?: string;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<Role>("both");
@@ -213,9 +226,12 @@ function LanguageRadios({ controls }: { controls: Controls }) {
 }
 
 /** CSS selects the same server-rendered values before hydration and after a switch. */
-export function ReadingValue({ all, values }: { all: string | number; values?: Record<string, string | number> }) {
+export function ReadingValue({ all, values, phrases = false }: { all: string | number; values?: Record<string, string | number>; phrases?: boolean }) {
   const controls = useReadingMode();
-  const value = (v: string | number) => typeof v === "number" ? <data value={v}>{v}</data> : v;
+  const value = (v: string | number) => {
+    if (typeof v === "number") return <data value={v}>{v}</data>;
+    return phrases ? <TitlePhrases title={v} /> : v;
+  };
   if (!values || !controls) return <>{value(all)}</>;
   return <><span data-mode-value="both">{value(all)}</span>{controls.languages.map((lang, i) =>
     <span key={lang} data-mode-value={i ? "translation" : "original"}>{value(values[lang])}</span>)}</>;

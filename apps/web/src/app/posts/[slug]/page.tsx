@@ -13,7 +13,6 @@ import { ArticleReader, LanguageSwitcher, ReadingValue } from "@/components/Arti
 import { ArticleToc } from "@/components/ArticleToc";
 import readingStyles from "@/components/ArticleReading.module.css";
 import { BackLink } from "@/components/BackLink";
-import { TitlePhrases } from "@/components/TitlePhrases";
 import { MarkdownPre } from "@/components/MarkdownPre";
 import { ArticleViews } from "@/components/AnalyticsTracker";
 import { readingMinutes } from "@/lib/reading-time";
@@ -80,7 +79,7 @@ export default async function PostPage({ params }: PostPageProps) {
   const [neighbours, views] = await Promise.all([getPostNeighbours(post.slug), getPostViewCount(post.id)]);
   const header = (
     <header className="page-header article-header">
-      <h1 data-vt="title"><TitlePhrases title={rendered.title} /></h1>
+      <h1 data-vt="title"><ReadingValue all={rendered.translatedTitle?.text ?? rendered.title} values={rendered.translatedTitle?.texts} phrases /></h1>
       <ArticleMeta post={post} views={views} minutes={minutes} languageMinutes={languageMinutes} />
     </header>
   );
