@@ -4,6 +4,7 @@ import { notFound } from "next/navigation";
 import {
   cache,
   Fragment,
+  Suspense,
 } from "react";
 import { renderArticleMarkdown } from "@/components/MarkdownContent";
 import { markdownImageComponent } from "@/components/MarkdownImage";
@@ -76,14 +77,13 @@ export default async function PostPage({ params }: PostPageProps) {
   const bgImageUrl = assetUrl(post.backgroundimage, "site-background");
   const hasToc = tocItems.length > 0;
   const tocCollapsible = tocItems.length > 1;
-  const [neighbours, views] = await Promise.all([getPostNeighbours(post.slug), getPostViewCount(post.id)]);
   const header = (
     <header className="page-header article-header">
       <h1 data-vt="title"><ReadingValue all={rendered.translatedTitle?.text ?? rendered.title} values={rendered.translatedTitle?.texts} phrases /></h1>
-      <ArticleMeta post={post} views={views} minutes={minutes} languageMinutes={languageMinutes} />
+      <ArticleMeta post={post} minutes={minutes} languageMinutes={languageMinutes} />
     </header>
   );
-  const ending = <ArticleNeighbours {...neighbours} />;
+  const ending = <Suspense fallback={null}><ArticleNeighbours slug={post.slug} /></Suspense>;
 
   return (
     <>
@@ -186,7 +186,7 @@ function ChineseDate({ date, includeYear = true }: { date: string; includeYear?:
  * Under the title: reading time · published · updated (when it differs) · views, in
  * that order at every width. The category leads the chip row, marked apart from the tags.
  */
-function ArticleMeta({ post, views, minutes, languageMinutes }: { post: Post; views: number; minutes: number; languageMinutes: Record<string, number> }) {
+function ArticleMeta({ post, minutes, languageMinutes }: { post: Post; minutes: number; languageMinutes: Record<string, number> }) {
   const published = calendarDate(post.created_at);
   const updated = calendarDate(post.updated_at);
   const category = post.category?.trim() || null;
@@ -199,7 +199,9 @@ function ArticleMeta({ post, views, minutes, languageMinutes }: { post: Post; vi
         {updated && updated !== published && (
           <> · <span><ChineseDate date={updated} includeYear={updateShowsYear(published, updated)} />更新</span></>
         )}
-        {" · "}<span><ArticleViews key={post.id} id={post.id} track={shouldTrackPost(post)} initialViews={views} /></span> <LanguageSwitcher />
+        <Suspense fallback={<span data-views-pending> · … 次阅读</span>}>
+          <ViewCount post={post} />
+        </Suspense> <LanguageSwitcher />
       </p>
       {category || tags.length ? (
         <ul className="article-tags" aria-label="分类与标签">
@@ -213,11 +215,18 @@ function ArticleMeta({ post, views, minutes, languageMinutes }: { post: Post; vi
   );
 }
 
+// Keep auxiliary CMS reads inside separate boundaries so neither delays the manuscript.
+async function ViewCount({ post }: { post: Post }) {
+  const views = await getPostViewCount(post.id);
+  return <>
+    <span data-views-separator> · </span>
+    <span data-article-views><ArticleViews key={post.id} id={post.id} track={shouldTrackPost(post)} initialViews={views} /></span>
+  </>;
+}
+
 /** Where to go after the last paragraph: the articles either side in the list's order. */
-function ArticleNeighbours({ previous, next }: {
-  previous: Pick<Post, "title" | "slug"> | null;
-  next: Pick<Post, "title" | "slug"> | null;
-}) {
+async function ArticleNeighbours({ slug }: { slug: string }) {
+  const { previous, next } = await getPostNeighbours(slug);
   return (
     <nav className="article-neighbours" aria-label="继续阅读">
       {previous ? (

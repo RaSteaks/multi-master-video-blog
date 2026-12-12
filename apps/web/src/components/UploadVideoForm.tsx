@@ -2,7 +2,9 @@
 
 import { FormEvent, useEffect, useEffectEvent, useRef, useState } from "react";
 import { useDroppedFiles } from "@/lib/dropped-files";
-import { canAuthorize, useAuthorSession } from "@/lib/author-session";
+import { withDeadline } from "@/lib/abort-deadline";
+import { authorHeaders, canAuthorize, observeAuthorResponse, useAuthorSession } from "@/lib/author-session";
+import { parseBilibiliVideo } from "../../../../shared/bilibili-video.cjs";
 import { dismissAuthorTask } from "@/lib/author-tasks";
 import { AuthorCredential } from "@/components/AuthorCredential";
 import type { Lang } from "@/components/UploadPageClient";
@@ -14,7 +16,12 @@ import { matchUploadFiles, rememberedVideoUpload, rememberVideoUpload, transferV
   uploadDelay, uploadManifest, uploadRequest, type UploadProgress, type VideoUploadSession } from "@/lib/video-upload";
 
 type UploadState = "idle" | "uploading" | "paused" | "queued" | "processing" | "success" | "error";
-type SourceKind = "embedded" | "master_package" | "hls_package";
+type SourceKind = "embedded" | "master_package" | "hls_package" | "bilibili";
+const storageNames = {
+  zh: { local: "服务器本地磁盘", nas: "挂载的 NAS", oss: "阿里云 OSS" },
+  en: { local: "Local disk", nas: "Mounted NAS", oss: "Alibaba Cloud OSS" }
+};
+type StorageTarget = keyof typeof storageNames.zh;
 
 type UploadResponse = {
   status: string;
@@ -67,6 +74,11 @@ const masterTypes = [
 
 const translations = {
   en: {
+    link: "Bilibili video URL", linkInvalid: "Enter a bilibili.com/video/BV… link with a valid part and start time.",
+    linkReady: "Recognized", linkSave: "Save version", linkSaving: "Saving version…", linkDone: "Video link saved.",
+    linkDefault: "Standard", version: "Version", versionName: "Version name", defaultVersion: "Use as default version",
+    storageTarget: "Video storage", targetLoading: "Checking storage…", targetFailed: "Check your credentials or retry.",
+    targetAuth: "Sign in or enter your upload token", retry: "Retry", preview: "Preview", closePreview: "Close preview",
     imfConverted: "RGB IMF was converted to HDR10 for playback. The original package is retained; its Dolby Vision dynamic metadata is not applied to HDR10 or automatic SDR playback.",
     sourcePairNote: "Select or drop one master, or an HDR + SDR pair together. The server identifies the two formats from video metadata, regardless of file order.",
     autoHdrType: "HDR type will be detected from the two source videos.", tooMany: "Select at most two source videos: one HDR and one SDR.",
@@ -153,9 +165,16 @@ const translations = {
         detail:
           "Upload a complete HLS folder. The master playlist must include VIDEO-RANGE and all variants must share one color contract.",
       },
+      { value: "bilibili" as SourceKind, title: "Bilibili link",
+        detail: "Paste a BV video link to play it in the official player. No video file or transcoding required." },
     ],
   },
   zh: {
+    link: "Bilibili 视频链接", linkInvalid: "请检查 bilibili.com/video/BV… 链接、分 P 和起播时间。",
+    linkReady: "已识别", linkSave: "保存版本", linkSaving: "正在保存版本…", linkDone: "已保存视频链接。",
+    linkDefault: "标准版", version: "播放版本", versionName: "版本名称", defaultVersion: "设为默认版本",
+    storageTarget: "视频存储目标", targetLoading: "正在读取存储目标…", targetFailed: "请检查令牌或重试。",
+    targetAuth: "请先登录或输入上传令牌", retry: "重试", preview: "预览", closePreview: "关闭预览",
     imfConverted: "RGB IMF 已转换为 HDR10 播放版，原始包已保留。包内的 Dolby Vision 动态元数据不应用于 HDR10 或自动生成的 SDR 播放版。",
     sourcePairNote: "可选择或拖入一份母版，也可一次加入 HDR 和 SDR 两份母版。服务器根据视频元数据识别类型，无需按顺序选择。",
     autoHdrType: "已选择两份源视频，HDR 类型将根据视频元数据自动识别。", tooMany: "最多选择两份源视频：一份 HDR 和一份 SDR。",
@@ -168,7 +187,7 @@ const translations = {
     pairedPartial: "HDR 已保存，但配对 SDR 保存失败。可为此项目补充 SDR，无需重传 HDR。",
     access: "访问凭证",
     uploadToken: "上传令牌",
-    source: "源文件",
+    source: "视频来源",
     videoSourceType: "视频源类型",
     sourceVideo: "源视频",
     completeHlsFolder: "完整 HLS 包文件夹",
@@ -242,6 +261,8 @@ const translations = {
         detail:
           "上传完整 HLS 文件夹。主播放列表须包含 VIDEO-RANGE，所有变体必须共享同一色彩协议。",
       },
+      { value: "bilibili" as SourceKind, title: "Bilibili 链接",
+        detail: "粘贴 BV 视频链接，使用官方播放器在本站播放。无需上传视频或转码。" },
     ],
   },
 };
@@ -382,6 +403,14 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const [description, setDescription] = useState("");
   const [tags, setTags] = useState("");
   const [sourceKind, setSourceKind] = useState<SourceKind>("embedded");
+  const [link, setLink] = useState("");
+  const [preview, setPreview] = useState(false);
+  const linked = sourceKind === "bilibili";
+  const parsedLink = linked ? parseBilibiliVideo(link) : null;
+  const [targets, setTargets] = useState<StorageTarget[]>([]);
+  const [target, setTarget] = useState<StorageTarget>();
+  const [targetFailed, setTargetFailed] = useState(false);
+  const [targetRetry, setTargetRetry] = useState(0);
   const [masterType, setMasterType] = useState("sdr");
   const [label, setLabel] = useState("SDR");
   const [mode, setMode] = useState("copy");
@@ -401,6 +430,36 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   useDroppedFiles("video", selectSourceFiles);
   const embeddedPair = sourceKind === "embedded" && Boolean(video && sdrVideo);
   const isHdr = ["hdr10", "hlg", "dolby_vision"].includes(masterType);
+  const storageTarget = target && targets.includes(target) ? target : targets[0];
+  const credential = token.trim() || (author.author ? author.csrf : "");
+
+  useEffect(() => {
+    setTargets([]);
+    setTargetFailed(false);
+    if (!credential || sessionId || linked) return;
+    const controller = new AbortController();
+    // Avoid sending a request for every keystroke of a manual token.
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await fetch("/api/uploads/video-targets", {
+          headers: authorHeaders(token), cache: "no-store",
+          signal: withDeadline(controller.signal, 15000)
+        });
+        if (controller.signal.aborted) return;
+        observeAuthorResponse(response.status, token);
+        if (!response.ok) throw new Error("Video storage unavailable");
+        const data: { targets: unknown } = await response.json();
+        if (!Array.isArray(data.targets) || !data.targets.length ||
+            !data.targets.every((id: unknown): id is StorageTarget => typeof id === "string" && Object.hasOwn(storageNames.en, id))) {
+          throw new Error("Invalid video storage configuration");
+        }
+        if (!controller.signal.aborted) setTargets(data.targets);
+      } catch {
+        if (!controller.signal.aborted) setTargetFailed(true);
+      }
+    }, token ? 300 : 0);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [credential, token, targetRetry, sessionId, linked]);
 
   // Until the user edits the slug by hand, derive it from the title, then from the source file name.
   useEffect(() => {
@@ -473,6 +532,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const busy = ["uploading", "queued", "processing"].includes(state);
 
   function successMessage(payload: UploadResponse | null) {
+    if (payload?.sourceKind === "bilibili") return t.linkDone;
     return payload?.processingInterrupted ? copy.interrupted
       : payload?.companionSdr?.status === "ready" ? t.pairedComplete
       : payload?.companionSdr?.status === "failed" ? t.pairedPartial
@@ -585,8 +645,8 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       ? t.sourceModes.find((item) => item.value === sourceKind) ||
         t.sourceModes[1]
       : null;
-  const sourceReady =
-    sourceKind === "embedded" ? Boolean(video) : masterPackageFiles.length > 0;
+  const hasFile = sourceKind === "embedded" ? Boolean(video) : masterPackageFiles.length > 0;
+  const sourceReady = linked ? Boolean(parsedLink && label.trim()) : Boolean(hasFile && storageTarget);
   const slugInvalid = Boolean(slug.trim() && !SLUG_PATTERN.test(slug.trim()));
   const generateSlug = () => {
     setSlug(slugify(title) || (video ? slugifyFileName(video.name) : "") || timestampSlug());
@@ -612,10 +672,19 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
 
   function updateSourceKind(value: SourceKind) {
     setSourceKind(value);
+    setPreview(false);
     setProgress(0);
     setMessage("");
     setResult(null);
     setPairedSdr(false); setSdrVideo(null); setSourceError("");
+    if (value === "bilibili") {
+      setVideo(null);
+      setMasterPackageFiles([]);
+      setMasterType("custom");
+      setLabel(t.linkDefault);
+      setOverwrite(false);
+      return;
+    }
     if (value === "embedded") {
       setMasterPackageFiles([]);
       setMasterType("sdr");
@@ -647,6 +716,29 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     else setLabel(defaultMasterLabel(sourceKind, masterType));
   }
 
+  async function saveLink(form: FormData) {
+    const controller = new AbortController();
+    requestRef.current = controller;
+    setMessage(t.linkSaving);
+    try {
+      const response = await fetch("/api/uploads/video-links", {
+        method: "POST", headers: authorHeaders(token), body: form, signal: withDeadline(controller.signal, 120000)
+      });
+      observeAuthorResponse(response.status, token);
+      const payload: UploadResponse = await response.json();
+      if (!response.ok || !payload.project?.id) throw new Error(payload.error || `HTTP ${response.status}`);
+      setResult(payload);
+      setProgress(100);
+      setState("success");
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setState("error");
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      requestRef.current = null;
+    }
+  }
+
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!canSubmit || requestRef.current) return;
@@ -661,6 +753,21 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     // Embedded pairs use the same multipart field, matching the single source picker.
     if (embeddedPair && sdrVideo) form.append("video", sdrVideo);
     else if (sourceKind !== "embedded" && isHdr && pairedSdr && sdrVideo) form.append("sdrVideo", sdrVideo);
+    if (cover) form.append("cover", cover);
+    form.append("title", title.trim());
+    form.append("slug", slug.trim());
+    form.append("description", description.trim());
+    form.append("tags", tags.trim());
+    form.append("label", label.trim() || defaultMasterLabel(sourceKind, masterType));
+    form.append("notes", notes.trim());
+    form.append("published", String(published));
+    form.append("isDefault", String(isDefault));
+    if (parsedLink) {
+      form.append("url", parsedLink.url);
+      void saveLink(form);
+      return;
+    }
+    form.append("storageTargetId", storageTarget);
     form.append("sourceKind", sourceKind);
     if (sourceKind === "embedded" && video) {
       form.append("video", video);
@@ -675,23 +782,9 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       }
     }
 
-    if (cover) form.append("cover", cover);
     form.append("dolbyXmlClipName", dolbyXmlClipName.trim());
-    form.append("title", title.trim());
-    form.append("slug", slug.trim());
-    form.append("description", description.trim());
-    form.append("tags", tags.trim());
     form.append("masterType", masterType);
-    form.append(
-      "label",
-      label.trim() ||
-        masterTypes.find((item) => item.value === masterType)?.label ||
-        "Video"
-    );
     form.append("mode", mode);
-    form.append("notes", notes.trim());
-    form.append("published", String(published));
-    form.append("isDefault", String(isDefault));
     form.append("overwrite", String(overwrite));
 
     void runUpload(form);
@@ -740,6 +833,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       {sessionId ? <section className="upload-panel upload-recovery" aria-labelledby="upload-task-heading">
         <h2 id="upload-task-heading">{copy.title}</h2>
         <p className="field-note">{session ? session.fields.title || session.fields.projectId : copy.saved}</p>
+        {session?.fields.storageTargetId ? <p className="field-note">{t.storageTarget} · {storageNames[lang][session.fields.storageTargetId as StorageTarget]}</p> : null}
         <code>{sessionId}</code>
         {storageWarning ? <p role="alert">{copy.storage} {sessionId}</p> : null}
         {session ? <>
@@ -819,9 +913,33 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
           ))}
         </div>
 
-        {/* Source files and cover share two balanced columns, independent of metadata fields. */}
+        {!linked ? <div className="upload-grid">
+          <label className="upload-wide">{t.storageTarget}
+            <select value={storageTarget ?? ""} disabled={!targets.length}
+              onChange={event => setTarget(event.target.value as StorageTarget)}>
+              {!targets.length ? <option value="">{!credential ? t.targetAuth : targetFailed ? t.targetFailed : t.targetLoading}</option> : null}
+              {targets.map(id => <option key={id} value={id}>{storageNames[lang][id]}</option>)}
+            </select>
+          </label>
+          {targetFailed ? <button type="button" onClick={() => setTargetRetry(count => count + 1)}>{t.retry}</button> : null}
+        </div> : null}
         <div className="upload-assets-grid">
-          {sourceKind === "embedded" ? (
+          {linked ? (
+            <div className={appendProject ? "upload-wide" : undefined}>
+              <label>{t.link}
+                <input value={link} inputMode="url" autoComplete="off" spellCheck={false}
+                  placeholder="https://www.bilibili.com/video/BV…"
+                  onChange={event => { setLink(event.target.value); setPreview(false); }} />
+              </label>
+              {link && !parsedLink ? <p className="slug-error" role="alert">{t.linkInvalid}</p> : null}
+              {parsedLink ? <div className="upload-source-file">
+                <p className="field-note">{t.linkReady} · {parsedLink.bvid}</p>
+                <button type="button" aria-expanded={preview} onClick={() => setPreview(value => !value)}>
+                  {preview ? t.closePreview : t.preview}
+                </button>
+              </div> : null}
+            </div>
+          ) : sourceKind === "embedded" ? (
             <div className={appendProject ? "upload-wide" : undefined}>
             <label>
               {t.sourceVideo}
@@ -886,7 +1004,9 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
             />
           </label> : null}
 
-          {sourceKind !== "embedded" && selectedSourceMode ? (
+          {preview && parsedLink ? <iframe className="upload-wide video-embed" src={parsedLink.embedUrl}
+            title={t.preview} allowFullScreen /> : null}
+          {!linked && selectedSourceMode ? (
             <div className={`upload-source-note${appendProject ? " upload-wide" : ""}`}>
               <strong>{selectedSourceMode.title}</strong>
               <span>{packageSummary}</span>
@@ -1009,9 +1129,9 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
 
       {/* ── Master ── */}
       <section className="upload-panel">
-        <h2>{t.master}</h2>
+        <h2>{linked ? t.version : t.master}</h2>
         <div className="upload-grid">
-          <label>
+          {!linked ? <label>
             {t.masterType}
             {embeddedPair ? <p className="field-note">{t.autoHdrType}</p> : <select
               value={masterType}
@@ -1023,15 +1143,15 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
                 </option>
               ))}
             </select>}
-          </label>
-          <label>
-            {t.labelField}
+          </label> : null}
+          <label className={linked ? "upload-wide" : undefined}>
+            {linked ? t.versionName : t.labelField}
             <input
               value={label}
               onChange={(event) => setLabel(event.target.value)}
             />
           </label>
-          <label>
+          {!linked ? <label>
             {t.hlsMode}
             <select
               value={mode}
@@ -1041,7 +1161,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
               <option value="copy">{t.copySourceStream}</option>
               <option value="transcode">{t.transcodeSdr}</option>
             </select>
-          </label>
+          </label> : null}
           <label className="upload-wide">
             {t.notes}
             <textarea
@@ -1069,16 +1189,16 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
               checked={isDefault}
               onChange={(event) => setIsDefault(event.target.checked)}
             />
-            {isHdr && !appendProject && !pairedSdr ? t.defaultSdrMaster : t.defaultMaster}
+            {linked ? t.defaultVersion : isHdr && !appendProject && !pairedSdr ? t.defaultSdrMaster : t.defaultMaster}
           </label>
-          <label>
+          {!linked ? <label>
             <input
               type="checkbox"
               checked={overwrite}
               onChange={(event) => setOverwrite(event.target.checked)}
             />
             {t.overwriteHls}
-          </label>
+          </label> : null}
         </div>
       </section>
 
@@ -1086,7 +1206,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       {isHdr && !pairedSdr && !embeddedPair ? <p className="field-note">{t.automaticSdr}</p> : null}
       <div className="upload-actions">
         <button type="submit" disabled={!canSubmit}>
-          {state === "uploading" ? t.uploading : t.uploadVideo}
+          {linked ? t.linkSave : state === "uploading" ? t.uploading : t.uploadVideo}
         </button>
         <div className="upload-progress" aria-live="polite">
           <span style={{ width: `${progress}%` }} />

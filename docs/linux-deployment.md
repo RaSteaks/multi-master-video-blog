@@ -300,6 +300,12 @@ sudo systemctl restart video-blog-manager
 
 若 Manager 使用其他账号，先把模板中的 admin 改为该服务账号并校验。受控单元文件及其根权限启动脚本必须只允许可信管理员修改；CMS/API/Web 单元使用非 root 用户运行。Manager 单元需允许 sudo 提权；不要为它启用 `NoNewPrivileges=true`。sudoers 授权四个服务的启停、固定 Web 构建单元的 start，以及 Manager 单元自身的 `--no-block restart`。Manager 账号需要能写仓库 logs 目录。CMS/API/Web 单元把输出写入 journald，面板的 **Live output** 通过 `journalctl -u <单元>` 读取；这些单元以其他系统账号运行时，Manager 账号需加入 `systemd-journal` 组（`sudo usermod -aG systemd-journal admin`，再重启 Manager 单元），否则只能看到 journalctl 的权限提示。数据库和 CMS 健康检查读取项目的 Directus 配置，部署在 /etc 的配置应通过 Manager 单元的 EnvironmentFile 提供相应的数据库及健康检查凭据。
 
+#### Manager 的发布令牌
+
+标准 systemd 部署从 `/etc/video-blog/api.env` 加载令牌。自定义路径时，将 Manager 的 `API_ENV_FILE` 设为 API 单元最后一个 `EnvironmentFile` 的绝对路径。面板在保存前重新核对单元，文件无法确认或权限不足时会禁用令牌编辑。默认由 root 管理的配置可继续通过受控的运维流程修改，无需给 Manager 提升权限。
+
+保存操作在同目录原子替换文件，保留属主和属组，并限制权限。请同时更新 API 与 Manager。只有重启后 API 验证了两个令牌及文章共享设置，面板才会报告已生效。若提示未确认，文件已经写入，应核对实际服务版本和环境覆盖，避免把文件指纹当作运行时状态。
+
 #### 在 Linux Manager 启用 Web 模式切换
 
 先把包含此功能的代码部署到 **Manager 的工作目录和 Web 的工作目录**。标准 release 安装使用仓库中的 `video-blog-web.service` 和 `video-blog-web-build.service`，二者使用同一工作目录、Web 账号和环境文件。按上一节安装最新 sudoers，并创建模式目录（以下以 Manager 账号 `admin` 为例）：

@@ -57,9 +57,13 @@ export async function POST(request: Request): Promise<Response> {
     return json({ error: "unsupported collection or payload" }, 400);
   }
 
-  for (const tag of tags) {
-    revalidateTag(tag, "max");
-  }
+  // Collection-scoped Directus Flows send e.g. "posts.items.delete" with only
+  // the deleted keys. Generic webhooks may omit the collection prefix.
+  const deleted = body.event === "items.delete" || body.event === `${body.collection}.items.delete`;
+  const immediate = body.collection === "external_projects" || body.collection === "video_masters"
+    || body.collection === "album_photo_renditions" || deleted
+    || (body.payload && typeof body.payload === "object" && "published" in body.payload);
+  for (const tag of tags) revalidateTag(tag, immediate ? { expire: 0 } : "max");
 
   console.log(
     `[revalidate] collection=${String(body.collection)} event=${String(

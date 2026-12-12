@@ -14,6 +14,8 @@ export type OutlineItem = {
   confidence: number;
   minutes: number;
   texts?: Record<string, string>;
+  /** Generated sections can start on either side of a translated paragraph pair. */
+  targets?: Record<string, string>;
   languageMinutes?: Record<string, number>;
 };
 
@@ -95,7 +97,7 @@ export function articleBlockText(node: ElementContent, legacy = false): string {
 }
 
 /** Derive annotations separately: callers apply them only to their own sanitized render tree. */
-export function articleOutline(tree: Root, source: string, preview = false) {
+export function articleOutline(tree: Root, source: string, preview = false, partners?: ReadonlyMap<Element, Element>) {
   const attributes = new Map<Element, Properties>();
   const paragraphs = new Set<Element>();
   const segmentChildren = new Map<Element, ElementContent[]>();
@@ -207,10 +209,18 @@ export function articleOutline(tree: Root, source: string, preview = false) {
   for (const node of tree.children) if (node.type === "element") collect(node);
 
   const starts = new Map<Block, OutlineItem["kind"]>();
-  const candidates = blocks.filter((block, i) => block.candidate &&
-    !blocks.slice(Math.max(0, i - 2), i + 3).some(other => other.level));
+  const secondHalves = new Set(partners?.values());
+  const candidates = new Set<Block>();
+  // A pair is one inferred heading even when only its second paragraph is
+  // bold or numbered. Both estimates start at the same source boundary.
+  blocks.forEach((block, i) => {
+    if (!block.candidate || blocks.slice(Math.max(0, i - 2), i + 3).some(other => other.level)) return;
+    const first = secondHalves.has(block.node) ? blocks[i - 1] : block;
+    first.candidate = Math.max(first.candidate, block.candidate);
+    candidates.add(first);
+  });
   for (const block of blocks) if (block.level) starts.set(block, "heading");
-  if (candidates.length >= 2) for (const block of candidates) starts.set(block, "inferred");
+  if (candidates.size >= 2) for (const block of candidates) starts.set(block, "inferred");
   const total = blocks.reduce((sum, block) => sum + block.units, 0);
   const long = total >= CJK_PER_MINUTE * 2;
   if (!starts.size && long) {
@@ -248,6 +258,9 @@ export function articleOutline(tree: Root, source: string, preview = false) {
         return { ...block, node, id, text, units: readingUnits(text) };
       });
       segmentChildren.set(block.node, children);
+      // Retain internal fragment IDs even in long translated paragraphs, but
+      // only the pair as a whole has a known counterpart in the other language.
+      if (partners?.has(block.node) || secondHalves.has(block.node)) return [block];
       return parts;
     });
     let sinceStart = 0;
@@ -255,7 +268,7 @@ export function articleOutline(tree: Root, source: string, preview = false) {
     for (const block of blocks) {
       if (!block.id) { boundary = true; continue; }
       if (!block.text || !block.units) continue;
-      if (boundary || sinceStart >= CJK_PER_MINUTE) {
+      if (!secondHalves.has(block.node) && (boundary || sinceStart >= CJK_PER_MINUTE)) {
         starts.set(block, "segment");
         sinceStart = 0;
         boundary = false;
@@ -305,7 +318,7 @@ export function articleOutline(tree: Root, source: string, preview = false) {
 }
 
 
-function segmentLabel(text: string) {
+export function segmentLabel(text: string) {
   const sentence = text.trim().match(/^[^。！？.!?]+[。！？.!?]?/u)?.[0] || text.trim();
   const characters = Array.from(sentence);
   return characters.length > 36 ? characters.slice(0, 35).join("") + "…" : sentence;

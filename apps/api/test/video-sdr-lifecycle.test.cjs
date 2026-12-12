@@ -129,7 +129,7 @@ async function fixture(t) {
     "serializeHlsAttributeList", "stampHlsPlaylist", "writeVerificationReport", "inspectHlsMediaFiles",
     "localHlsPath", "stripUriQuery", "parseHlsAttributeList", "inspectHlsPackage", "compareHlsVariantContracts", "prepareHlsPackageOutput", "copiedHlsVariants",
     "copiedHlsMasterTags", "rebaseHlsUri", "primaryMediaPlaylistPath", "parseVariantUris", "parseStreamInfoVariants",
-    "summarizeProbe", "createOrUpdateDirectusRecords", "findMastersByIdentity", "clearDefaultMasters",
+    "summarizeProbe", "saveVideoProject", "createOrUpdateDirectusRecords", "findMastersByIdentity", "clearDefaultMasters",
     "sha256File", "mediaUrlFromPath", "prettyCodec", "prettyColorSpace", "prettyTransferFunction",
     "defaultCodec", "defaultColorSpace", "defaultTransferFunction", "defaultLabel", "handleUpload", "handleUploadNow",
     "resolveVideoUploadProject", "handleVideoUploadProjects", "identifyPairedSources", "inspectCompanionSdr", "saveCompanionSdr", "moveSourceFile",
@@ -163,7 +163,7 @@ async function fixture(t) {
     COLOR_REQUIRED_FIELDS: ["colorPrimaries", "colorTransfer", "matrixCoefficients", "colorRange", "pixelFormat", "bitDepth", "chromaLocation"],
     directusLogin: async () => "fixture-token",
     directusUploadFile: async () => null,
-    videoStorage: require("../src/video-storage.cjs").createVideoStorage({}),
+    videoStorage: require("../src/video-storage.cjs").createVideoStorage({ mediaRoot: root }),
     findProjectBySlug: async () => { throw new Error("Derivative must reuse the existing project"); },
     directusRequest: async (url, token, options) => {
       const parsed = new URL(url, "http://fixture.invalid");

@@ -20,6 +20,91 @@ test("module import does not start an HTTP listener", () => {
   assert.equal(require("./manager-dashboard.cjs").server.listening, false);
 });
 
+test("publishing settings follow the API unit's final environment file, independently of the checkout", async t => {
+  const root = temporaryRoot(t);
+  const file = path.join(root, "api.env");
+  fs.writeFileSync(file, "PORT=8060\nUPLOAD_API_TOKEN=previous\nARTICLE_API_TOKEN=\n", { mode: 0o640 });
+  const { context, run } = harness(root, { API_ENV_FILE: file }, "linux");
+  const unit = { LoadState: "loaded", EnvironmentFiles: file + " (ignore_errors=no) /other.env (ignore_errors=no)" };
+  context.readUnit = async () => unit;
+  let restarts = 0;
+  context.handleAction = async () => { restarts++; };
+  const value = "temporary-upload-publishing-value";
+  const save = () => context.handleUploadTokenChange({ uploadToken: value, articleUsesUploadToken: true });
+  await assert.rejects(save(), { statusCode: 409 });
+  assert.equal(restarts, 0);
+  assert.match(fs.readFileSync(file, "utf8"), /UPLOAD_API_TOKEN=previous/);
+  assert.ok(run("uploadTokenStatus(false)").blocked);
+
+  unit.EnvironmentFiles = "/resources.env (ignore_errors=no) " + file + " (ignore_errors=no)";
+  context.fetch = async (url, options) => {
+    assert.equal(url, "http://127.0.0.1:8060/health");
+    assert.equal(options.redirect, "error");
+    assert.equal(options.headers["X-Upload-Token"], value);
+    assert.equal(options.headers["X-Article-Token"], value);
+    assert.equal(options.headers["X-Verify-Publishing"], "shared");
+    return Response.json({ publishingVerified: true });
+  };
+  const result = await save();
+  assert.equal(restarts, 1);
+  assert.equal(result.verified, true);
+  assert.equal(result.uploadTokens.path, file);
+  assert.equal(result.uploadTokens.tokens[1].inherited, true);
+  assert.ok(!JSON.stringify(result).includes(value));
+  assert.equal(fs.readFileSync(file, "utf8"), "PORT=8060\nUPLOAD_API_TOKEN=" + value + "\nARTICLE_API_TOKEN=\n");
+  assert.equal(fs.existsSync(path.join(root, "apps/api/.env")), false);
+  if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+});
+
+test("stopping article token sharing requires an explicit replacement before any write or restart", async t => {
+  const root = temporaryRoot(t);
+  const { context } = harness(root);
+  delete context.process.env.UPLOAD_API_TOKEN;
+  delete context.process.env.ARTICLE_API_TOKEN;
+  const file = path.join(root, "apps/api/.env");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const original = "UPLOAD_API_TOKEN=previous\nARTICLE_API_TOKEN=\n";
+  fs.writeFileSync(file, original);
+  let restarts = 0;
+  context.handleAction = async () => { restarts++; };
+  const change = { uploadToken: "replacement-media-fixture-token", articleUsesUploadToken: false };
+  await assert.rejects(context.handleUploadTokenChange(change), { statusCode: 400, message: /separate article token/ });
+  assert.equal(fs.readFileSync(file, "utf8"), original);
+  assert.equal(restarts, 0);
+
+  const articleToken = "replacement-article-fixture-token";
+  context.fetch = async (url, options) => {
+    assert.equal(options.headers["X-Verify-Publishing"], "separate");
+    assert.equal(options.headers["X-Article-Token"], articleToken);
+    assert.equal(options.headers["X-Upload-Token"], change.uploadToken);
+    return Response.json({ publishingVerified: true });
+  };
+  const result = await context.handleUploadTokenChange({ ...change, articleToken });
+  assert.equal(restarts, 1);
+  assert.equal(result.verified, true);
+  assert.equal(result.uploadTokens.tokens[1].inherited, false);
+});
+
+test("token writes are private, reject inherited overrides and distinguish a restart from activation", async t => {
+  const root = temporaryRoot(t);
+  const { context } = harness(root, { UPLOAD_API_TOKEN: "inherited" });
+  const file = path.join(root, "apps/api/.env");
+  const save = () => context.handleUploadTokenChange({ uploadToken: "temporary-upload-publishing-value" });
+  context.handleAction = async () => { throw new Error("fixture restart failed"); };
+  await assert.rejects(save(), { statusCode: 409 });
+  assert.equal(fs.existsSync(file), false);
+  delete context.process.env.UPLOAD_API_TOKEN;
+  delete context.process.env.ARTICLE_API_TOKEN;
+  await assert.rejects(save(), { statusCode: 502, restartOk: false });
+  if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  context.handleAction = async () => {};
+  for (const response of [Response.json({ status: "ok" }), new Response(null, { status: 401 })]) {
+    context.fetch = async () => response;
+    await assert.rejects(save(), { statusCode: 502, restartOk: true, message: /activation is unconfirmed/ });
+  }
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), [".env"]);
+});
+
 test("rejects concurrent operations and releases lock after failure", async (t) => {
   const root = temporaryRoot(t);
   const { withOperation } = harness(root).context.module.exports;

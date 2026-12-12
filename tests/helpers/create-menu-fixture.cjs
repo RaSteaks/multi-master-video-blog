@@ -172,7 +172,8 @@ async function startFixture({ root = repoRoot, name = "create-menu", cmsPort = 1
           selected = selected.slice(offset, offset + Number(url.searchParams.get("limit") || 100));
         } else if (!id && url.searchParams.get("sort") === "-created_at,-id") {
           selected.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")) || b.id - a.id);
-          selected = selected.slice(0, Number(url.searchParams.get("limit") || 100));
+          const offset = Number(url.searchParams.get("offset") || 0);
+          selected = selected.slice(offset, offset + Number(url.searchParams.get("limit") || 100));
         } else if (!id && (collection === "external_projects" || url.searchParams.get("fields") === "id,created_at")) {
           selected.sort(url.searchParams.get("sort") === "id"
             ? (a, b) => a.id - b.id

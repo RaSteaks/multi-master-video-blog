@@ -7,7 +7,7 @@ const { pipeline } = require("node:stream/promises");
 const lockfile = require("proper-lockfile");
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const FIELDS = new Set(["projectId", "sourceKind", "dolbyXmlClipName", "title", "slug",
+const FIELDS = new Set(["projectId", "sourceKind", "storageTargetId", "dolbyXmlClipName", "title", "slug",
   "description", "tags", "masterType", "label", "mode", "notes", "published", "isDefault", "overwrite"]);
 const fail = (statusCode, message) => Object.assign(new Error(message), { statusCode });
 const inside = (root, target) => {
@@ -104,7 +104,7 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
 
   async function cleanup() {
     for (const session of sessions.values()) {
-      if (session.state === "completed" && session.result?.storage === "oss" && !busy.has(session.id)) {
+      if (session.state === "completed" && ["oss", "nas"].includes(session.result?.storage) && !busy.has(session.id)) {
         await exclusive(session.id, () => cleanCompletedUpload(session));
       }
       // The session may still hold the sole durable copy of an unqueued cleanup receipt.
@@ -307,9 +307,9 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
             if (current.state !== "completed") {
               await save({ ...current, state: "completed", phase: "completed", result, expiresAt: now() + ttlMs });
             }
-            if (result.storage === "oss") {
+            if (["oss", "nas"].includes(result.storage)) {
               await cleanCompletedUpload(get(queued.id)).catch(error =>
-                console.error(`[video-upload] Completed OSS upload cleanup deferred: ${error.message}`));
+                console.error(`[video-upload] Completed upload cleanup deferred: ${error.message}`));
             }
           } catch (error) {
             const current = get(queued.id);

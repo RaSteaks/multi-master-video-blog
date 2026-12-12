@@ -222,7 +222,8 @@ export function detectArticlePairs(tree: Root, inspectProse = false) {
     .map(side => detectBlockLanguage(side.join(" "))?.lang);
   // Use established document languages to resolve short cross-script labels.
   // Shared scripts (including Han in Japanese) are ambiguous without more evidence.
-  const known = new Set([...candidates.flatMap(pair => pair.languages), ...pooled.filter(lang => lang !== undefined)]);
+  // A column labelled zh and prose detected as zh-CN are one possible language.
+  const known = new Set([...candidates.flatMap(pair => pair.languages), ...pooled.filter(lang => lang !== undefined)].map(base));
   const scripts: Record<string, RegExp> = {
     en: /^\p{Script=Latin}+$/u, fr: /^\p{Script=Latin}+$/u, zh: /^\p{Script=Han}+$/u,
     ja: /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+$/u, ko: /^\p{Script=Hangul}+$/u,
@@ -231,7 +232,7 @@ export function detectArticlePairs(tree: Root, inspectProse = false) {
     const detected = language(node);
     if (detected) return detected;
     const letters = textOf(node).replace(/[^\p{L}]/gu, "");
-    const matches = [...known].filter(lang => scripts[base(lang)]?.test(letters));
+    const matches = [...known].filter(lang => scripts[lang]?.test(letters));
     if (matches.length === 1) return { lang: matches[0], confidence: 0.9 };
   }
   for (const label of shortLabels) {

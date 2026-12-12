@@ -253,6 +253,14 @@ describe("CJK soft line breaks", () => {
     expect(markup).toContain("<strong>粗体结尾</strong>紧跟下一行的中文");
   });
 
+  it("keeps the same text and paragraph link after multipart submission changes LF to CRLF", () => {
+    const source = "我在海边\n看见了**潮汐**\n**灯塔**\n又亮了\n**一盏灯**。  \n下一行。";
+    const preview = renderToStaticMarkup(renderArticleMarkdown({ children: source }).body);
+    const saved = renderToStaticMarkup(renderArticleMarkdown({ children: source.replaceAll("\n", "\r\n") }).body);
+    expect(preview).toContain("我在海边看见了<strong>潮汐</strong><strong>灯塔</strong>又亮了<strong>一盏灯</strong>。<br/>");
+    expect(saved).toBe(preview);
+  });
+
   it("keeps explicit hard breaks", () => {
     expect(markup).toContain("第一行<br/>\n第二行");
   });

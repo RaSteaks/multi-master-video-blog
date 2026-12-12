@@ -9,11 +9,11 @@ const pageText = {
   en: {
     title: "Upload Video",
     summary:
-      "Upload a source master, package it as HLS, and publish the record to the video library.",
+      "Choose where to store a video master or add a Bilibili link to your project.",
   },
   zh: {
     title: "上传视频",
-    summary: "上传源母版，打包为 HLS，并将记录发布到视频库。",
+    summary: "选择存储目标并上传视频母版，或粘贴 Bilibili 链接添加播放版本。",
   },
 };
 

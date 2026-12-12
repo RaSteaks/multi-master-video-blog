@@ -11,7 +11,10 @@ async function canReadMedia(relative, access, request, publicFiles = new Set()) 
   if (access.media || publicFiles.has(relative)) return true;
   const pathname = `/media/${relative}`;
   const encoded = `/media/${relative.split("/").map(encodeURIComponent).join("/")}`;
-  const slug = relative.split("/")[0];
+  // The storage prefix is part of the authorized path, but not of the CMS slug.
+  const nas = relative.startsWith("_nas/");
+  const [slug, directory] = (nas ? relative.slice(5) : relative).split("/");
+  const projectPath = nas ? `/media/_nas/${slug}/` : `/media/${slug}/`;
   const params = new URLSearchParams({ fields: "hls_url,file_url", limit: "100", sort: "id",
     "filter[project_id][slug][_eq]": slug, "filter[project_id][published][_eq]": "true",
     "filter[status][_eq]": "ready", "filter[verification_status][_eq]": "ready" });
@@ -23,14 +26,14 @@ async function canReadMedia(relative, access, request, publicFiles = new Set()) 
       if (localMediaPath(row.file_url) === pathname) return true;
       const hls = localMediaPath(row.hls_url);
       // A legacy root playlist must not implicitly publish sibling source archives.
-      const archive = ["source", "source-package"].includes(relative.split("/")[1]?.toLowerCase());
-      if (!archive && hls?.startsWith(`/media/${slug}/`) && pathname.startsWith(path.posix.dirname(hls) + "/") &&
+      const archive = ["source", "source-package"].includes(directory?.toLowerCase());
+      if (!archive && hls?.startsWith(projectPath) && pathname.startsWith(path.posix.dirname(hls) + "/") &&
           [".m3u8", ".m4s", ".ts", ".mp4", ".aac", ".vtt", ".key"].includes(path.posix.extname(relative).toLowerCase())) return true;
     }
     if (rows.length < 100) break;
   }
   // Article embeds can publish their own passive assets, never video source archives.
-  if (!/\.(sog|ply|png|jpe?g|webp|avif)$/i.test(relative) || /\/(source|source-package)\//i.test(relative)) return false;
+  if (nas || !/\.(sog|ply|png|jpe?g|webp|avif)$/i.test(relative) || /\/(source|source-package)\//i.test(relative)) return false;
   const escaped = [...new Set([pathname, encoded])].map(value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|");
   const reference = new RegExp(`(?:${escaped})(?=$|[\\s)\\]<>"'?/#])`);
   const posts = new URLSearchParams({ fields: "content", limit: "100", sort: "id",

@@ -16,6 +16,17 @@ export function cancelReadingScroll() {
   cancelActive = null;
 }
 
+/** Decode the link once. A footnote's DOM id can itself contain percent escapes. */
+export function articleFragmentId(hash: string) {
+  const id = hash.slice(1);
+  try {
+    return decodeURIComponent(id);
+  } catch {
+    // Literal percent signs in an authored id need not form an escape.
+    return id;
+  }
+}
+
 /** Plain primary clicks only; modified clicks keep the browser's link behaviour (new tab…). */
 export function isPlainPrimaryClick(event: { button: number; metaKey: boolean; ctrlKey: boolean; shiftKey: boolean; altKey: boolean }) {
   return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;

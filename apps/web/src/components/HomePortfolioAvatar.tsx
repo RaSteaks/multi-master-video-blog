@@ -6,9 +6,12 @@ import { PortfolioPlayback, readPortfolioFeed, type PlaybackCaption, type Viewin
 import styles from "./HomePortfolio.module.css";
 
 type Mode = "" | "entering" | "showing" | "returning";
+type EntrySource = "avatar" | "navigation";
 
 // Mobile toolbars change only the height, by less than this.
 const TOOLBAR_PX = 120;
+// Wheel events have no gesture-end signal. A quiet interval separates a new scroll from its inertia.
+const WHEEL_IDLE_MS = 140;
 // After the entry the glass glides to a corner, keeping the avatar faintly visible,
 // so it never covers the work's subject; a return glides it back first.
 // A longer way takes a little longer, so the glide keeps about the same pace on a phone and a wide screen.
@@ -104,8 +107,10 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
     let session: PortfolioPlayback | undefined;
     let pending: Promise<boolean> | undefined;
     let abort: AbortController | undefined;
+    let available = false;
     let intents = 0;
-    let waiting = false, target = false, moving = false, active = false, escaping = false;
+    let waiting: EntrySource | null = null;
+    let target = false, moving = false, active = false, escaping = false;
     let tracks: Animation[] = [];
     let glides: Animation[] = [];
     let reposition: Animation | undefined;
@@ -118,13 +123,18 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
       else delete root.dataset.portfolio;
       document.dispatchEvent(new Event("portfolio-mode"));
     }
+    function setAvailable(hasWorks: boolean) {
+      available = hasWorks;
+      if (hasWorks) anchor.setAttribute("aria-keyshortcuts", "ArrowDown");
+      else anchor.removeAttribute("aria-keyshortcuts");
+    }
     function say(message: string) {
       clearTimeout(hint);
       notice.textContent = message;
       if (message) hint = window.setTimeout(() => { notice.textContent = ""; }, 4000);
     }
     function clearWait() {
-      waiting = false;
+      waiting = null;
       intents++;
       clearTimeout(slow); clearTimeout(timeout); clearTimeout(hover);
       anchor.removeAttribute("aria-busy");
@@ -140,22 +150,33 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
     }
     function prepare() {
       if (!pending) {
+        abort?.abort(); // An explicit preparation supersedes the initial availability check.
         const request = new AbortController();
         abort = request;
         const attempt = (async () => {
           const feed = await readPortfolioFeed(request.signal);
-          if (request.signal.aborted) return false;
-          const playback = new PortfolioPlayback(feed, layer, history, leave, caption);
+          if (request.signal.aborted || !feed.frames.length) return false;
+          const playback = new PortfolioPlayback(feed, layer, history, () => {
+            setAvailable(false);
+            leave();
+          }, caption);
           session = playback;
           const ready = await playback.first();
-          if (!ready && feed.frames.length && !request.signal.aborted) throw new Error("作品暂时无法加载");
+          if (!ready && !request.signal.aborted) throw new Error("作品暂时无法加载");
           return ready;
         })();
         pending = attempt;
         // A warm-up that failed or found nothing must not answer a later click:
         // the next attempt reads the selection again.
-        attempt.then(ready => { if (!ready && pending === attempt) pending = undefined; },
-          () => { if (pending === attempt) { pending = undefined; session?.dispose(); session = undefined; } });
+        function prepared(ready: boolean) {
+          if (pending !== attempt) return;
+          setAvailable(ready);
+          if (ready) return;
+          pending = undefined;
+          session?.dispose();
+          session = undefined;
+        }
+        attempt.then(prepared, () => prepared(false));
       }
       return pending;
     }
@@ -269,7 +290,7 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
       transition(true);
       settled = [scrollX, scrollY];
     }
-    async function toggle() {
+    async function toggle(source: EntrySource = "avatar") {
       if (waiting) { discard(); say(""); return; }
       if (glides.length) {
         // Turn around from the drawn position, like the entry and return do.
@@ -287,14 +308,14 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
       }
       if (dialog.open) { leave(); return; }
       const intent = ++intents;
-      waiting = true;
+      waiting = source;
       say("");
       slow = window.setTimeout(() => {
         anchor.setAttribute("aria-busy", "true");
         live.textContent = "正在加载作品…";
       }, 300);
-      // Release the user's intent after a long wait. The load continues, so a
-      // later click enters at once, but it never opens the view by itself.
+      // Release the user's intent after a long wait. A fresh request can reuse
+      // the load if it finishes in the background.
       timeout = window.setTimeout(() => { clearWait(); say("网络较慢，作品仍在加载"); }, 10000);
       let ready = false, failed = false;
       try {
@@ -303,6 +324,7 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
       } catch { failed = true; }
       if (intent !== intents) return;
       clearWait();
+      setAvailable(ready && !failed);
       if (failed || !ready) {
         discard();
         say(failed ? "作品暂时无法加载，请重试" : "暂无可展示的作品");
@@ -373,14 +395,68 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
     }
     function warm() { if (!dialog.open) void prepare(); }
 
-    anchor.addEventListener("click", toggle, options);
+    function canNavigate(event: KeyboardEvent | WheelEvent) {
+      if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+      const element = event.target;
+      if (!(element instanceof Element)) return true;
+      // The appearance panel is a scrollable ARIA dialog. Sliders (including
+      // the pinned diagram outside the panel) need their native arrow keys.
+      if ((element instanceof HTMLElement && element.isContentEditable) ||
+        element.closest('input, textarea, select, [role="slider"], [role="textbox"]')) return false;
+      const owner = element.closest('dialog[open], [role="dialog"]');
+      return !owner || owner === dialog;
+    }
+    function navigate(showWorks: boolean) {
+      // A pending load already targets the works. Another downward input must not cancel it
+      // or reverse an entry animation, as a second click on the avatar would.
+      if (showWorks !== (Boolean(waiting) || target)) void toggle("navigation");
+    }
+    let lastWheel = -Infinity;
+    let ownsWheelGesture = false;
+    document.addEventListener("wheel", event => {
+      if ((!event.deltaX && !event.deltaY) || !canNavigate(event)) return;
+      const continuing = event.timeStamp - lastWheel < WHEEL_IDLE_MS;
+      lastWheel = event.timeStamp;
+      if (!continuing) {
+        // Keep the initial axis so a small vertical tail on a horizontal pan stays native.
+        ownsWheelGesture = Math.abs(event.deltaY) > Math.abs(event.deltaX)
+          && (dialog.open || (event.deltaY > 0 ? available : Boolean(waiting)));
+      }
+      if (!ownsWheelGesture) return;
+      event.preventDefault();
+      // Consume the tail even after returning, so inertia cannot move the restored homepage.
+      if (continuing) return;
+      setInput("pointer");
+      navigate(event.deltaY > 0);
+    }, { ...options, capture: true, passive: false });
+    let ownsArrowUp = false;
+    document.addEventListener("keydown", event => {
+      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+      if (event.isComposing || !canNavigate(event)) return;
+      const down = event.key === "ArrowDown";
+      if (down && !available && !dialog.open) return;
+      if (!down) {
+        // Repeats of a return key belong to the same press, including after the dialog closes.
+        if (!event.repeat) ownsArrowUp = dialog.open || Boolean(waiting);
+        if (!ownsArrowUp) return;
+      }
+      event.preventDefault();
+      // Capture before the contribution calendar and the open tool menu move their focus.
+      event.stopPropagation();
+      if (event.repeat) return;
+      setInput("keyboard");
+      navigate(down);
+    }, { ...options, capture: true });
+
     anchor.addEventListener("pointerenter", () => { hover = window.setTimeout(warm, 90); }, options);
     anchor.addEventListener("pointerleave", () => clearTimeout(hover), options);
     anchor.addEventListener("pointerdown", warm, options);
     anchor.addEventListener("focus", warm, options);
-    // iOS Safari applies :active press feedback only to elements with a touch listener.
-    for (const button of [anchor, floating]) button.addEventListener("touchstart", () => {}, { ...options, passive: true });
-    floating.addEventListener("click", toggle, options);
+    for (const button of [anchor, floating]) {
+      button.addEventListener("click", () => void toggle(), options);
+      // iOS Safari applies :active press feedback only to elements with a touch listener.
+      button.addEventListener("touchstart", () => {}, { ...options, passive: true });
+    }
     // Other close requests (Android back, a browser gesture) mean "return home".
     dialog.addEventListener("cancel", event => {
       event.preventDefault();
@@ -421,7 +497,8 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
     }, options);
     document.addEventListener("visibilitychange", () => { if (document.hidden) settle(); session?.visibility(); }, options);
     document.addEventListener("scroll", event => {
-      if (waiting) {
+      // Only a click on the avatar depends on it staying in view. Navigation can start anywhere.
+      if (waiting === "avatar") {
         const r = anchor.getBoundingClientRect();
         if (r.bottom <= 0 || r.top >= innerHeight) discard();
         return;
@@ -433,26 +510,39 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
       }
     }, { ...options, capture: true, passive: true });
     window.addEventListener("resize", resize, options);
-    window.addEventListener("home-portfolio-saved", () => { if (!active) discard(); }, options);
+    window.addEventListener("home-portfolio-saved", () => {
+      if (active) return;
+      discard();
+      checkSelection();
+    }, options);
+    window.addEventListener("online", () => { if (!available) checkSelection(); }, options);
     reduced.addEventListener("change", settle, options);
 
-    // Invite a click only when the author has selected works. Reading the list
-    // is small; the first image still waits for the visitor's intent.
+    // Wheel and arrow cancellation must be synchronous. Check the list on each
+    // visit, even after the one-time hint, and leave input native until it succeeds.
     let hinted = true;
     try { hinted = sessionStorage.getItem("home-portfolio-hint") === "1"; } catch { /* The label and title still expose the action. */ }
-    const probe = new AbortController();
-    if (!hinted) {
-      const delay = window.setTimeout(() => {
-        readPortfolioFeed(probe.signal).then(feed => {
-          if (!feed.frames.length || waiting || active || probe.signal.aborted) return;
+    function checkSelection() {
+      if (active || pending) return;
+      abort?.abort();
+      const request = new AbortController();
+      abort = request;
+      setAvailable(false);
+      readPortfolioFeed(request.signal).then(feed => {
+        if (request.signal.aborted) return;
+        setAvailable(feed.frames.length > 0);
+        if (!available || hinted) return;
+        hint = window.setTimeout(() => {
+          if (!available || waiting || active || request.signal.aborted) return;
           say("点头像看作品");
+          hinted = true;
           try { sessionStorage.setItem("home-portfolio-hint", "1"); } catch { /* Shown again next visit. */ }
-        }, () => {});
-      }, 600);
-      probe.signal.addEventListener("abort", () => clearTimeout(delay));
+        }, 600);
+      }, () => { /* Clicking the avatar still retries a failed check. */ });
     }
+    checkSelection();
     return () => {
-      events.abort(); probe.abort(); clearTimeout(hint);
+      events.abort(); clearTimeout(hint);
       // Leaving the route: never scroll the next page to this page's offset.
       active = false;
       restore(false);
@@ -465,7 +555,7 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
     <span className={styles.srOnly} role="status" ref={progress} />
     <dialog className={styles.dialog} aria-label="首页作品展示" ref={modal}>
       <button className={styles.floating} type="button" ref={control} aria-label="返回个人首页" title="返回个人首页"
-        aria-describedby={captionId}>
+        aria-keyshortcuts="ArrowUp Escape" aria-describedby={captionId}>
         <span className={styles.glass} data-glass="" />
         <span className={`profile-avatar ${styles.face}`} data-face="" aria-hidden="true">{children}</span>
       </button>

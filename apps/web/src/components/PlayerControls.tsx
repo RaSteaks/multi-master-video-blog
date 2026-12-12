@@ -323,6 +323,7 @@ type PlayerControlsProps = {
   onSeek(time: number): void;
   visible: boolean;
   masters: VideoMaster[];
+  showMasterMenu: boolean;
   activeMaster: VideoMaster;
   hdrUnsupported(master: VideoMaster): boolean;
   onSelect(master: VideoMaster): void;
@@ -341,7 +342,7 @@ type PlayerControlsProps = {
  * fullscreen on the right. On a phone page the master menu is anchored to the picture.
  */
 export function PlayerControls({
-  videoRef, clock, heldTime, onSeek, visible, masters, activeMaster, hdrUnsupported, onSelect, addMaster,
+  videoRef, clock, heldTime, onSeek, visible, masters, showMasterMenu, activeMaster, hdrUnsupported, onSelect, addMaster,
   menuOpen, onMenuOpenChange, infoOpen, onToggleInfo, fullscreen, onToggleFullscreen,
 }: PlayerControlsProps) {
   const menuId = useId();
@@ -546,7 +547,8 @@ export function PlayerControls({
             className="master-option"
             aria-pressed={active}
             aria-keyshortcuts={index < MASTER_SHORTCUT_LIMIT ? String(index + 1) : undefined}
-            aria-label={`切换到 ${master.label}（${playbackFormat(master)}）${caution ? "，这块屏幕可能不支持 HDR" : ""}`}
+            aria-label={master.processing_mode === "bilibili" ? `切换到 ${master.label}` :
+              `切换到 ${master.label}（${playbackFormat(master)}）${caution ? "，这块屏幕可能不支持 HDR" : ""}`}
             onClick={() => {
               onSelect(master);
               closeMenu(true);
@@ -555,7 +557,7 @@ export function PlayerControls({
             <span className="master-option-check" aria-hidden="true">{active ? <Icon path={CHECK_PATH} /> : null}</span>
             <span className="master-option-label">
               <span><span className={`master-dot master-dot-${master.type}`} aria-hidden="true" />{master.label}</span>
-              <small>{masterButtonDetail(master)}</small>
+              {master.processing_mode !== "bilibili" ? <small>{masterButtonDetail(master)}</small> : null}
               {caution ? <small className="master-caution">屏幕可能不支持 HDR</small> : null}
             </span>
             {index < MASTER_SHORTCUT_LIMIT ? <kbd aria-hidden="true">{index + 1}</kbd> : null}
@@ -637,7 +639,7 @@ export function PlayerControls({
             </span>
           </div>
           <div className="player-bar-end">
-            <button
+            {showMasterMenu ? <button
               ref={triggerRef}
               type="button"
               className="player-version-trigger"
@@ -650,7 +652,7 @@ export function PlayerControls({
               <span className={`master-dot master-dot-${activeMaster.type}`} aria-hidden="true" />
               <span className="player-version-label">{activeMaster.label}</span>
               <Icon path={CHEVRON_PATH} />
-            </button>
+            </button> : null}
             {pip.supported ? (
               <button type="button" className="player-control player-pip" aria-pressed={pip.active}
                 aria-label="画中画" data-tip={pip.active ? "退出画中画" : "画中画"} onClick={togglePip}>
@@ -676,7 +678,7 @@ export function PlayerControls({
         </div>
       </div>
 
-      {anchored ? createPortal(menu, document.body) : menu}
+      {showMasterMenu && (anchored ? createPortal(menu, document.body) : menu)}
     </>
   );
 }

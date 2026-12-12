@@ -49,8 +49,10 @@ const RELEASE_LINK = managerEnv("MANAGER_RELEASE_LINK", "/opt/video-blog/current
 const POSTGRES_SERVICE_NAME =
   managerEnv("POSTGRES_SERVICE_NAME", "postgresql-x64-17");
 const WEB_MODE_ENV_KEY = "MANAGER_WEB_MODE";
-const API_ENV_PATH = path.join(ROOT, "apps", "api", ".env");
-const API_ENV_LABEL = "apps/api/.env";
+// systemd injects API credentials independently of the Manager's checkout.
+// Only write a configured file that the actual service unit consumes.
+const API_ENV_LABEL = systemd ? managerEnv("API_ENV_FILE", "/etc/video-blog/api.env") : "apps/api/.env";
+const API_ENV_PATH = path.resolve(ROOT, API_ENV_LABEL);
 const UPLOAD_TOKEN_PLACEHOLDERS = new Set([
   "__REPLACE_WITH_RANDOM_UPLOAD_TOKEN__",
   "__REPLACE_WITH_RANDOM_ARTICLE_TOKEN__"
@@ -266,9 +268,9 @@ function managerEnv(name, fallback = "") {
 }
 
 function setEnvValues(filePath, updates) {
-  const existing = fs.existsSync(filePath)
-    ? fs.readFileSync(filePath, "utf8")
-    : "";
+  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) throw new Error("Expected a regular environment file.");
+  const existing = stat ? fs.readFileSync(filePath, "utf8") : "";
   const eol = existing.includes("\r\n") ? "\r\n" : "\n";
   const content = existing.replace(/(?:\r?\n)+$/, "");
   const lines = content ? content.split(/\r?\n/) : [];
@@ -284,7 +286,7 @@ function setEnvValues(filePath, updates) {
     const separator = line.indexOf("=");
     if (separator === -1) return line;
 
-    const key = line.slice(0, separator).trim();
+    const key = line.slice(0, separator).trim().replace(/^export\s+/, "");
     if (!values.has(key)) return line;
 
     const nextLine = `${key}=${formatEnvValue(values.get(key))}`;
@@ -302,7 +304,19 @@ function setEnvValues(filePath, updates) {
   }
 
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${nextLines.join(eol)}${eol}`, "utf8");
+  // Do not expose a partial file or let the host umask create world-readable
+  // credentials. Retain a deliberately assigned service group's read access.
+  const temporary = filePath + "." + crypto.randomUUID();
+  try {
+    fs.writeFileSync(temporary, `${nextLines.join(eol)}${eol}`, { flag: "wx", mode: 0o600 });
+    if (stat && process.platform !== "win32") {
+      fs.chownSync(temporary, stat.uid, stat.gid);
+      fs.chmodSync(temporary, stat.mode & 0o640);
+    }
+    fs.renameSync(temporary, filePath);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
 }
 
 function setRootEnvValue(name, value) {
@@ -333,11 +347,45 @@ function maskedToken(token) {
   return `•••••••• · ${fingerprint}`;
 }
 
-function uploadTokenStatus() {
-  const env = loadEnvFile(API_ENV_PATH);
-  const uploadToken = configuredToken(env.UPLOAD_API_TOKEN);
-  const ownArticleToken = configuredToken(env.ARTICLE_API_TOKEN);
-  const articleToken = ownArticleToken || uploadToken;
+function apiUsesTokenFile(unit) {
+  // systemctl show lists EnvironmentFiles in load order. Later files can
+  // override earlier assignments, so require our file to be the last one.
+  const last = unit.EnvironmentFiles?.replace(/\s*\(ignore_errors=(?:yes|no)\)/g, "").trim().split(/\s+/).at(-1);
+  return unit.LoadState === "loaded" && last === API_ENV_PATH;
+}
+
+function tokenFileBlockReason(unitMatches) {
+  if (systemd && !unitMatches) return "Cannot confirm the API unit's final EnvironmentFile. Check API_ENV_FILE and the service unit.";
+  if (!systemd && (process.env.UPLOAD_API_TOKEN !== undefined || process.env.ARTICLE_API_TOKEN !== undefined)) {
+    return "The API inherits publishing credentials from the process environment. Update them at their source.";
+  }
+  const stat = fs.lstatSync(API_ENV_PATH, { throwIfNoEntry: false });
+  if (!stat && !systemd) return "";
+  if (!stat?.isFile()) return "The API environment file is missing or is not a regular file.";
+  fs.accessSync(API_ENV_PATH, fs.constants.R_OK | fs.constants.W_OK);
+  fs.accessSync(path.dirname(API_ENV_PATH), fs.constants.W_OK);
+  return "";
+}
+
+function readPublishingTokens(updates = {}) {
+  const saved = fs.existsSync(API_ENV_PATH) ? require("node:util").parseEnv(fs.readFileSync(API_ENV_PATH, "utf8")) : {};
+  const env = { ...saved, ...updates };
+  const upload = configuredToken(env.UPLOAD_API_TOKEN);
+  // A nonempty article placeholder disables publishing, whereas a blank
+  // article setting inherits the upload token. The API distinguishes both.
+  const inherited = !env.ARTICLE_API_TOKEN?.trim() && Boolean(upload);
+  return { upload, article: inherited ? upload : configuredToken(env.ARTICLE_API_TOKEN), inherited };
+}
+
+function uploadTokenStatus(unitMatches) {
+  let tokens;
+  try {
+    const blocked = tokenFileBlockReason(unitMatches);
+    if (blocked) return { path: API_ENV_LABEL, blocked, tokens: [] };
+    tokens = readPublishingTokens();
+  } catch (error) {
+    return { path: API_ENV_LABEL, blocked: "Cannot manage this configuration file: " + error.message, tokens: [] };
+  }
 
   return {
     path: API_ENV_LABEL,
@@ -346,17 +394,17 @@ function uploadTokenStatus() {
         id: "upload",
         envKey: "UPLOAD_API_TOKEN",
         label: "Video & albums",
-        configured: Boolean(uploadToken),
+        configured: Boolean(tokens.upload),
         inherited: false,
-        masked: maskedToken(uploadToken)
+        masked: maskedToken(tokens.upload)
       },
       {
         id: "article",
         envKey: "ARTICLE_API_TOKEN",
         label: "Articles",
-        configured: Boolean(articleToken),
-        inherited: !ownArticleToken && Boolean(uploadToken),
-        masked: maskedToken(articleToken)
+        configured: Boolean(tokens.article),
+        inherited: tokens.inherited,
+        masked: maskedToken(tokens.article)
       }
     ]
   };
@@ -939,8 +987,9 @@ async function getSystemdStatus(service, database) {
     kind: service.kind, serviceName: service.serviceName, openUrl: service.openUrl,
     port: service.port, running: false, healthy: false };
   try {
-    const properties = "LoadState,ActiveState,SubState,MainPID";
+    const properties = "LoadState,ActiveState,SubState,MainPID" + (service.id === "api" ? ",EnvironmentFiles" : "");
     const state = await readUnit(service.serviceName, service.id === "web" ? properties + ",ExecStart,User" : properties);
+    if (service.id === "api") status.tokenFileMatches = apiUsesTokenFile(state);
     status.unitState = state.LoadState === "loaded" ? state.ActiveState : state.LoadState;
     status.subState = state.SubState;
     status.pids = Number(state.MainPID) > 0 ? [Number(state.MainPID)] : [];
@@ -1259,7 +1308,7 @@ async function allStatus() {
     manager: { ...managerStatus(), ...runtime },
     services: serviceStatuses,
     database,
-    uploadTokens: uploadTokenStatus(),
+    uploadTokens: uploadTokenStatus(serviceStatuses.find(service => service.id === "api")?.tokenFileMatches),
     operation: await operationJournal.read()
   };
 }
@@ -1381,37 +1430,58 @@ async function handleUploadTokenChange(payload) {
     updates.ARTICLE_API_TOKEN = articleToken;
   }
 
+  // Recheck under the operation lock. A page may have been open during a
+  // deployment that changed the service's environment file.
+  const api = serviceMap.get("api");
+  const matches = systemd && apiUsesTokenFile(await readUnit(api.serviceName, "LoadState,EnvironmentFiles"));
+  const blocked = tokenFileBlockReason(matches);
+  if (blocked) throw Object.assign(new Error(blocked), { statusCode: 409 });
+  // Verify the intended settings, not whatever the file happens to contain after
+  // the write. An empty article setting would silently inherit a rotated token.
+  const tokens = readPublishingTokens(updates);
+  if (payload.articleUsesUploadToken !== undefined && payload.articleUsesUploadToken !== tokens.inherited) {
+    const message = tokens.inherited
+      ? "Enter a separate article token or enable token sharing."
+      : "Configure a video and album token before enabling token sharing.";
+    throw Object.assign(new Error(message), { statusCode: 400 });
+  }
   if (Object.keys(updates).length === 0) {
-    const error = new Error("Enter at least one new token or enable token sharing.");
-    error.statusCode = 400;
-    throw error;
+    throw Object.assign(new Error("Enter at least one new token or enable token sharing."), { statusCode: 400 });
   }
-
   setEnvValues(API_ENV_PATH, updates);
-
-  let restartOk = true;
-  let restartMessage = "Upload API restarted.";
   try {
-    const result = await handleAction("api", "restart");
-    restartMessage = result.message || restartMessage;
+    await handleAction("api", "restart");
   } catch (error) {
-    restartOk = false;
-    restartMessage = cleanPowerShellError(error);
+    throw Object.assign(new Error("Token settings were saved, but the Upload API could not restart: " + cleanPowerShellError(error)),
+      { statusCode: 502, restartOk: false });
   }
-
-  const changedLabels = [
-    updates.UPLOAD_API_TOKEN !== undefined ? "video and album" : "",
-    updates.ARTICLE_API_TOKEN !== undefined ? "article" : ""
-  ].filter(Boolean);
-  const message = restartOk
-    ? `Updated the ${changedLabels.join(" and ")} token settings. ${restartMessage}`
-    : `Token settings were saved, but the Upload API could not restart: ${restartMessage}`;
+  // Never follow redirects or forward credentials to a client-selected URL.
+  // Older API versions only return liveness, which is not proof of rotation.
+  try {
+    const response = await fetch(api.healthUrl, {
+      headers: {
+        "X-Verify-Publishing": tokens.inherited ? "shared" : "separate",
+        "X-Upload-Token": tokens.upload,
+        "X-Article-Token": tokens.article
+      },
+      cache: "no-store", redirect: "error", signal: AbortSignal.timeout(3000)
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw new Error("Configuration mismatch");
+    }
+    if ((await response.json()).publishingVerified !== true) throw new Error("Unsupported API");
+  } catch (cause) {
+    throw Object.assign(new Error("Token settings saved and API restarted, but activation is unconfirmed. Check the API version and environment overrides.", { cause }),
+      { statusCode: 502, restartOk: true });
+  }
 
   return {
     ok: true,
-    restartOk,
-    message,
-    uploadTokens: uploadTokenStatus()
+    restartOk: true,
+    verified: true,
+    message: "Token settings saved. Upload API restarted and publishing credentials verified.",
+    uploadTokens: uploadTokenStatus(matches)
   };
 }
 
@@ -1974,6 +2044,7 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
     sendJson(res, error.statusCode || 500, {
       ok: false,
       error: cleanPowerShellError(error),
+      result: error.restartOk === undefined ? undefined : { restartOk: error.restartOk, verified: false },
       code: error.code === "MANAGER_CSRF_MISMATCH" ? error.code : undefined,
       results: error.results || undefined
     });
@@ -2797,10 +2868,10 @@ function html(csrfToken = "") {
         <section class="panel" aria-label="Publishing credentials">
           <header class="panel-head">
             <h3>Publishing credentials</h3>
-            <span class="path-chip" id="tokenPath">apps/api/.env</span>
+            <span class="path-chip" id="tokenPath">Checking...</span>
           </header>
           <div class="panel-body">
-            <p class="cred-desc">Existing values stay hidden. Each save restarts the Upload API so changes take effect immediately.</p>
+            <p class="cred-desc" id="tokenSource">Checking the API configuration source…</p>
             <form class="token-form" id="tokenForm" novalidate>
               <div class="cred-grid">
                 <div class="field">
@@ -2830,11 +2901,11 @@ function html(csrfToken = "") {
                     <input id="articleUsesUploadToken" name="articleUsesUploadToken" type="checkbox" />
                     Use the video &amp; album token for articles
                   </label>
-                  <p class="field-help" id="articleTokenHelp"><code>ARTICLE_API_TOKEN</code> protects the article editor and can intentionally share the primary token.</p>
+                  <p class="field-help" id="articleTokenHelp">To stop sharing, enter a separate article token before saving.</p>
                 </div>
               </div>
               <div class="form-foot">
-                <p>Token text is never returned to this page. The short code beside each status is a one-way fingerprint of the active credential.</p>
+                <p>Each short code identifies a saved credential. The API confirms active credentials after a restart.</p>
                 <button class="button primary" type="submit" id="saveTokensButton">Save tokens &amp; restart API</button>
               </div>
             </form>
@@ -3061,6 +3132,7 @@ function html(csrfToken = "") {
     function syncActionControls() {
       document.querySelectorAll("[data-action], [data-stack], [data-web-mode], [data-repo], [data-manager], #tokenForm button, #tokenForm input").forEach(control => {
         let reason = busy ? "A service operation is running." : !statusAvailable ? "Refresh service status before running a command." : "";
+        if (control.form === tokenForm) reason ||= state?.uploadTokens?.blocked;
         const service = state?.services?.find(item => item.id === control.dataset.id);
         if (!reason && service) {
           if (control.dataset.action === "start" && service.running) reason = "Already running. Use Restart if unhealthy.";
@@ -3228,7 +3300,7 @@ function html(csrfToken = "") {
     }
 
     function syncArticleTokenInput() {
-      const disabled = busy || !statusAvailable || articleUsesUploadToken.checked;
+      const disabled = busy || !statusAvailable || Boolean(state?.uploadTokens?.blocked) || articleUsesUploadToken.checked;
       articleToken.disabled = disabled;
       document.querySelectorAll('[data-token-generate="articleToken"], [data-token-toggle="articleToken"]').forEach((button) => {
         button.disabled = disabled;
@@ -3431,6 +3503,16 @@ function html(csrfToken = "") {
     function renderUploadTokens(config) {
       if (!config) return;
       tokenPath.textContent = config.path;
+      document.getElementById("tokenSource").textContent = config.blocked ||
+        "Saving restarts the Upload API and checks the credentials loaded by the new process.";
+      if (config.blocked) {
+        for (const id of ["uploadTokenStatus", "articleTokenStatus"]) {
+          const badge = document.getElementById(id);
+          badge.className = "cred-state";
+          badge.textContent = "Unavailable";
+        }
+        return;
+      }
       const upload = config.tokens.find((item) => item.id === "upload");
       const article = config.tokens.find((item) => item.id === "article");
 
@@ -3438,7 +3520,7 @@ function html(csrfToken = "") {
         if (!item) continue;
         const element = document.getElementById(item.id + "TokenStatus");
         element.textContent = item.configured
-          ? (item.inherited ? "Shared · " : "Active · ") + item.masked
+          ? (item.inherited ? "Shared · " : "Saved · ") + item.masked
           : "Not configured";
         element.className = "cred-state"
           + (item.configured ? " configured" : "")
@@ -3897,7 +3979,7 @@ function html(csrfToken = "") {
     }
 
     async function saveUploadTokens() {
-      if (busy) return;
+      if (busy || !statusAvailable || state?.uploadTokens?.blocked) return;
       if (!tokenForm.checkValidity()) {
         const invalid = tokenForm.querySelector(":invalid");
         invalid?.setAttribute("aria-invalid", "true");
@@ -3938,8 +4020,8 @@ function html(csrfToken = "") {
         });
         tokenFormDirty = false;
         render(data.status);
-        const message = data.result.message || "Upload tokens updated.";
-        setActionReadout(message, data.result.restartOk === false ? "error" : "");
+        const message = data.result.message;
+        setActionReadout(message);
         notify(message);
       } catch (error) {
         setActionReadout("Error: " + error.message, "error");

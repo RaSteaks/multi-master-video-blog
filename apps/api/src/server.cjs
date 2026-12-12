@@ -61,6 +61,7 @@ const { createDirectusClient } = require("./directus-client.cjs");
 const { createTaskLimiter, createKeyedQueue, waitForShared } = require("./task-limiter.cjs");
 const { createVideoUploadStore } = require("./video-upload-store.cjs");
 const { createVideoStorage } = require("./video-storage.cjs");
+const { parseBilibiliVideo } = require("../../../shared/bilibili-video.cjs");
 const { createContentArchive } = require("./content-archive.cjs");
 const { createCachedProbe } = require("./cached-probe.cjs");
 const { createAssetAuthorizer } = require("./asset-access.cjs");
@@ -145,8 +146,6 @@ const ARTICLE_API_TOKEN =
 const ARTICLE_USES_UPLOAD_TOKEN = !configuredArticleApiToken && Boolean(UPLOAD_API_TOKEN);
 const MEDIA_ROOT = path.resolve(ROOT, env.MEDIA_ROOT || "../../media");
 const VIDEO_UPLOAD_ROOT = path.resolve(env.VIDEO_UPLOAD_ROOT || path.join(MEDIA_ROOT, "..", ".private-media", "video-uploads"));
-const videoStorage = createVideoStorage({ mediaRoot: MEDIA_ROOT,
-  journalRoot: path.join(VIDEO_UPLOAD_ROOT, "..", "video-oss"), env });
 const contentArchive = createContentArchive({ config: sharedStorageConfig,
   journalRoot: path.join(VIDEO_UPLOAD_ROOT, "..", "content-archive"),
   request: async route => directusRequest(route, await directusLogin()) });
@@ -185,6 +184,8 @@ const FILM_SCAN_PROCESS_TIMEOUT_MS = positiveInteger(
 // Private work lives beside, never inside, the public media tree (same volume by default).
 const FILM_SCAN_ROOT = path.resolve(ROOT, env.FILM_SCAN_ROOT ||
   path.join(MEDIA_ROOT, "..", ".private-media", "film-scans"));
+const videoStorage = createVideoStorage({ mediaRoot: MEDIA_ROOT, privateRoots: [FILM_SCAN_ROOT, VIDEO_UPLOAD_ROOT],
+  journalRoot: path.join(VIDEO_UPLOAD_ROOT, "..", "video-oss"), env });
 const FFMPEG_PATH = env.FFMPEG_PATH || resolveOptionalPackage("ffmpeg-static") || "ffmpeg";
 const FFPROBE_PATH =
   env.FFPROBE_PATH || resolveOptionalPackage("ffprobe-static", "path") || "ffprobe";
@@ -1842,11 +1843,12 @@ async function moveSourceFile(file, metadata) {
     throw httpError(400, "Missing source video file.");
   }
 
-  const sourceDir = path.join(MEDIA_ROOT, metadata.slug, "source");
+  const root = videoStorage.workingRoot(metadata.storageTargetId);
+  const sourceDir = path.join(root, metadata.slug, "source");
   const sourcePath = path.join(sourceDir, `${Date.now()}-${crypto.randomUUID()}-${file.filename}`);
 
-  assertInside(MEDIA_ROOT, sourceDir);
-  assertInside(MEDIA_ROOT, sourcePath);
+  assertInside(root, sourceDir);
+  assertInside(root, sourcePath);
 
   await fsp.mkdir(sourceDir, { recursive: true });
   await moveUploadFile(file.tempPath, sourcePath);
@@ -1862,8 +1864,9 @@ async function moveMasterPackageFiles(files, metadata) {
   const sourceImf = metadata.sourceKind === "master_package"
     ? await inspectImfPackage(files.map(file => ({ ...file, filename: file.originalName || file.filename, packagePath: file.tempPath }))) : null;
   // Each source archive is immutable, including when replacing its playback rendition.
-  const packageDir = path.join(MEDIA_ROOT, metadata.slug, "source-package", crypto.randomUUID());
-  assertInside(MEDIA_ROOT, packageDir);
+  const root = videoStorage.workingRoot(metadata.storageTargetId);
+  const packageDir = path.join(root, metadata.slug, "source-package", crypto.randomUUID());
+  assertInside(root, packageDir);
 
   await fsp.mkdir(packageDir, { recursive: true });
 
@@ -1984,8 +1987,9 @@ async function prepareOutputDir(metadata) {
   const typeSegment = metadata.masterType.replace("_", "-");
   const labelSegment = safePathSegment(metadata.label || defaultLabel(metadata.masterType), "master");
   const versionSegment = `${Date.now()}-${labelSegment}`;
-  const outputDir = path.join(MEDIA_ROOT, metadata.slug, typeSegment, versionSegment);
-  assertInside(MEDIA_ROOT, outputDir);
+  const root = videoStorage.workingRoot(metadata.storageTargetId);
+  const outputDir = path.join(root, metadata.slug, typeSegment, versionSegment);
+  assertInside(root, outputDir);
 
   if (fs.existsSync(outputDir)) {
     const entries = await fsp.readdir(outputDir);
@@ -2012,17 +2016,18 @@ async function probeMediaStreams(sourcePath) {
 
 async function withLocalHlsInput(sourcePath, processInput) {
   if (path.extname(sourcePath).toLowerCase() !== ".m3u8") return processInput(sourcePath);
+  const root = videoStorage.rootForFile(sourcePath);
   const copies = new Map();
   const created = [];
   async function copyPlaylist(playlistPath) {
-    assertInside(MEDIA_ROOT, playlistPath);
+    assertInside(root, playlistPath);
     if (copies.has(playlistPath)) return copies.get(playlistPath);
     const text = await fsp.readFile(playlistPath, "utf8");
     const copyPath = path.join(path.dirname(playlistPath), `.hls-read-${crypto.randomUUID()}.m3u8`);
     copies.set(playlistPath, copyPath);
     async function localUri(uri) {
       if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(uri)) return uri;
-      const filePath = localHlsPath(playlistPath, uri, MEDIA_ROOT);
+      const filePath = localHlsPath(playlistPath, uri, root);
       const inputPath = path.extname(filePath).toLowerCase() === ".m3u8" ? await copyPlaylist(filePath) : filePath;
       // Local file protocols treat ?v=... as part of the filename. HTTP URIs stay intact.
       return path.relative(path.dirname(copyPath), inputPath).replace(/\\/g, "/");
@@ -2054,7 +2059,8 @@ async function probeContainerColor(sourcePath, video) {
     if (!video.container_format?.split(",").includes("mov")) return [];
     return readVideoSampleEntries(sourcePath, Number(video.id));
   }
-  const playlist = await primaryMediaPlaylistPath(sourcePath, MEDIA_ROOT);
+  const root = videoStorage.rootForFile(sourcePath);
+  const playlist = await primaryMediaPlaylistPath(sourcePath, root);
   const text = await fsp.readFile(playlist, "utf8");
   if (!text.includes("#EXT-X-MAP:")) return [];
   const lines = text.split(/\r?\n/);
@@ -2068,7 +2074,7 @@ async function probeContainerColor(sourcePath, video) {
     const map = line.startsWith("#EXT-X-MAP:") ? parseHlsAttributeList(line.slice(11)) : null;
     if (!line || (!map && line.startsWith("#"))) continue;
     if (map && !map.URI) throw httpError(422, "HLS initialization map is missing its URI.");
-    const file = localHlsPath(playlist, map ? map.URI : line, MEDIA_ROOT);
+    const file = localHlsPath(playlist, map ? map.URI : line, root);
     const bounds = map ? map.BYTERANGE : segmentRange;
     let range;
     if (bounds) {
@@ -2405,7 +2411,7 @@ async function createDolbySdrMaster(metadata, sourcePath, probe, sourceContract,
   } catch (error) {
     // An uncertain CMS write may already reference these files; preserve them for recovery.
     if (!registrationStarted) {
-      assertInside(MEDIA_ROOT, outputDir);
+      assertInside(videoStorage.workingRoot(metadata.storageTargetId), outputDir);
       await fsp.rm(outputDir, { recursive: true, force: true }).catch(() => {});
     }
     throw error;
@@ -2918,9 +2924,10 @@ function summarizeProbe(probe) {
 }
 
 function mediaUrlFromPath(filePath) {
-  assertInside(MEDIA_ROOT, filePath);
-  const relative = path.relative(MEDIA_ROOT, filePath).replace(/\\/g, "/");
-  return `/media/${relative}`;
+  const root = videoStorage.rootForFile(filePath);
+  assertInside(root, filePath);
+  const relative = path.relative(root, filePath).replace(/\\/g, "/");
+  return `/media/${root === MEDIA_ROOT ? "" : "_nas/"}${relative}`;
 }
 
 async function sha256File(filePath) {
@@ -7866,29 +7873,11 @@ async function findProjectBySlug(token, slug) {
   return data.data[0] || null;
 }
 
-async function createOrUpdateDirectusRecords(
-  metadata,
-  sourcePath,
-  playlistPath,
-  probe,
-  files,
-  sidecar = {},
-  verificationResult = {}
-) {
-  // Every rendition (primary, manual SDR and automatic SDR) reaches OSS before
-  // its CMS record can become playable. Keep local sources until derivatives finish.
-  const publication = await videoStorage.publish({ sourcePath, playlistPath, archiveDir: verificationResult.archiveDir });
-  const token = await directusLogin();
-  const existingProject = verificationResult.project || await findProjectBySlug(token, metadata.slug);
-  // Adding a rendition must not replace project metadata or upload an unused cover.
-  const coverImageId = verificationResult.project ? null
-    : await directusUploadFile(token, files.cover, `${metadata.title} cover`, { storageKind: "video" });
-  const dovi = extractDolbyVisionMetadata(probe);
-  const dolbyCompatibilityId = stringOrNull(dovi.compatibilityId);
-  const dolbyProfileVersion = normalizeDolbyProfileVersion(
-    stringOrNull(dovi.profile),
-    dolbyCompatibilityId
-  );
+async function saveVideoProject(token, metadata, files, project) {
+  // Appending a version must never modify the project or replace its cover.
+  if (project) return project;
+  const existingProject = await findProjectBySlug(token, metadata.slug);
+  const coverImageId = await directusUploadFile(token, files.cover, `${metadata.title} cover`, { storageKind: "video" });
   const projectPayload = {
     title: metadata.title,
     slug: metadata.slug,
@@ -7903,20 +7892,72 @@ async function createOrUpdateDirectusRecords(
     projectPayload.cover_image = coverImageId;
   }
 
-  const project = verificationResult.project || (existingProject
-    ? (
-        await directusRequest(`/items/video_projects/${existingProject.id}`, token, {
-          method: "PATCH",
-          body: projectPayload
-        })
-      ).data
-    : (
-        await directusRequest("/items/video_projects", token, {
-          method: "POST",
-          body: projectPayload
-        })
-      ).data);
+  const route = existingProject ? `/items/video_projects/${existingProject.id}` : "/items/video_projects";
+  return (await directusRequest(route, token, {
+    method: existingProject ? "PATCH" : "POST", body: projectPayload
+  })).data;
+}
 
+async function registerVideoLink(req, res) {
+  requireUploadAuth(req);
+  res.setHeader("Cache-Control", "no-store");
+  const parsed = await parseArticleMultipart(req, ["projectId", "url", "description", "label", "notes", "isDefault"]);
+  try {
+    const link = parseBilibiliVideo(parsed.fields.url);
+    if (!link) throw httpError(400, "请输入有效的 Bilibili BV 视频链接。");
+    if (parsed.files.inlineImages.length) throw httpError(400, "视频链接仅接受封面图片。");
+    if (parsed.files.cover) await assertArticleImageContents(parsed.files.cover);
+    const { metadata, project: existing } = await resolveVideoUploadProject({
+      ...parsed.fields, masterType: "custom", label: parsed.fields.label?.trim() || "标准版"
+    });
+    const token = await directusLogin();
+    if (existing) {
+      const query = new URLSearchParams({
+        "filter[project_id][_eq]": String(existing.id), "filter[label][_eq]": metadata.label,
+        fields: "id", limit: "1"
+      });
+      const matches = await directusRequest(`/items/video_masters?${query}`, token);
+      if (matches.data.length) throw httpError(409, "此作品已有同名版本，请更换版本名称。");
+    }
+    const project = await saveVideoProject(token, metadata, parsed.files, existing);
+    // A valid link is not evidence of a verified codec, HDR format or live availability.
+    const master = (await directusRequest("/items/video_masters", token, {
+      method: "POST",
+      body: {
+        project_id: project.id, type: "custom", processing_mode: "bilibili",
+        label: metadata.label, file_url: link.url, hls_url: null, status: "ready",
+        verification_status: null, is_default: metadata.isDefault ?? false,
+        notes: metadata.notes, uploaded_at: new Date().toISOString()
+      }
+    })).data;
+    if (master.is_default) await clearDefaultMasters(token, project.id, master.id);
+    sendJson(res, 201, { status: "ok", sourceKind: "bilibili", project, master });
+  } finally {
+    await fsp.rm(parsed.tempDir, { recursive: true, force: true });
+  }
+}
+
+async function createOrUpdateDirectusRecords(
+  metadata,
+  sourcePath,
+  playlistPath,
+  probe,
+  files,
+  sidecar = {},
+  verificationResult = {}
+) {
+  // A paired or derived version inherits the same destination as the primary.
+  const publication = videoStorage.target(metadata.storageTargetId) === "oss"
+    ? await videoStorage.publish({ sourcePath, playlistPath, archiveDir: verificationResult.archiveDir })
+    : null;
+  const token = await directusLogin();
+  const project = await saveVideoProject(token, metadata, files, verificationResult.project);
+  const dovi = extractDolbyVisionMetadata(probe);
+  const dolbyCompatibilityId = stringOrNull(dovi.compatibilityId);
+  const dolbyProfileVersion = normalizeDolbyProfileVersion(
+    stringOrNull(dovi.profile),
+    dolbyCompatibilityId
+  );
   const sourceContract = verificationResult.sourceContract || buildColorContract(probe, metadata, sidecar);
   const outputContract = verificationResult.outputContract || sourceContract;
   const verification = verificationResult.verification || {
@@ -7932,6 +7973,7 @@ async function createOrUpdateDirectusRecords(
     project_id: project.id,
     label: metadata.label,
     type: metadata.masterType,
+    storage_target: metadata.storageTargetId,
     hls_url: mediaUrlFromPath(playlistPath),
     file_url: mediaUrlFromPath(sourcePath),
     codec: prettyCodec(outputContract.codecName || probe.codec_name, metadata.masterType),
@@ -7980,7 +8022,7 @@ async function createOrUpdateDirectusRecords(
   };
 
   const existingMasters = metadata.overwrite
-    ? await findMastersByIdentity(token, project.id, metadata)
+    ? (await findMastersByIdentity(token, project.id, metadata)).filter(master => master.processing_mode !== "bilibili")
     : [];
   // Omission preserves an overwritten master's default; a newly appended master defaults to false.
   masterPayload.is_default = metadata.isDefault ?? existingMasters[0]?.is_default ?? false;
@@ -8244,6 +8286,8 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
     // A caller that left while queued must not start a costly conversion.
     if (!background && res.destroyed) return;
     const { metadata, project: existingProject } = await resolveVideoUploadProject(parsed.fields);
+    metadata.storageTargetId = videoStorage.target(parsed.fields.storageTargetId);
+    if (metadata.storageTargetId === "nas") await videoStorage.checkNas();
     await identifyPairedSources(parsed, metadata);
     if (metadata.sourceKind !== "master_package") validateProcessingPolicy(metadata);
     const packageInfo =
@@ -8332,6 +8376,7 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
       project: records.project,
       master: records.master,
       masters: [records.master],
+      storage: metadata.storageTargetId,
       companionSdr: null,
       sdrDerivative: null,
       sourceKind: metadata.sourceKind,
@@ -8382,9 +8427,10 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
     response.sdrDerivative = sdrDerivative;
     response.masters.push(...(companionSdr?.status === "ready" ? [companionSdr.master] : []),
       ...(sdrDerivative?.status === "ready" ? [sdrDerivative.master] : []));
-    if (videoStorage.enabled) {
-      response.storage = "oss";
+    if (metadata.storageTargetId !== "local") {
       response.sourcesRetained = companionSdr?.status === "failed" || sdrDerivative?.status === "failed";
+    }
+    if (metadata.storageTargetId === "oss") {
       response.localCleanupPending = true;
       // One atomic session write saves both the publication result and its cleanup work.
       await checkpoint("stored", response, publications);
@@ -8559,6 +8605,23 @@ async function handleRequest(req, res) {
   }
 
   if (req.method === "GET" && url.pathname === "/health") {
+    // A normal health response only proves liveness. After rotating credentials
+    // Manager must verify both scopes separately, including explicit vs shared
+    // article access when the two configured strings happen to be identical.
+    if (req.headers["x-verify-publishing"]) {
+      res.setHeader("Cache-Control", "private, no-store");
+      const mode = ARTICLE_USES_UPLOAD_TOKEN ? "shared" : "separate";
+      const uploadMatches = UPLOAD_API_TOKEN
+        ? tokenMatches(req.headers["x-upload-token"], UPLOAD_API_TOKEN) : !req.headers["x-upload-token"];
+      const articleMatches = ARTICLE_API_TOKEN
+        ? tokenMatches(req.headers["x-article-token"], ARTICLE_API_TOKEN) : !req.headers["x-article-token"];
+      if (!(UPLOAD_API_TOKEN || ARTICLE_API_TOKEN) || !uploadMatches || !articleMatches
+        || req.headers["x-verify-publishing"] !== mode) {
+        throw httpError(401, "Publishing configuration could not be confirmed.");
+      }
+      sendJson(res, 200, { publishingVerified: true });
+      return;
+    }
     const detailed = assetAccess(req).media;
     await handleHealth(res, detailed);
     return;
@@ -8651,6 +8714,18 @@ async function handleRequest(req, res) {
     return;
   }
 
+  if (req.method === "POST" && url.pathname === "/uploads/video-links") {
+    await registerVideoLink(req, res);
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/uploads/video-targets") {
+    requireUploadAuth(req);
+    res.setHeader("Cache-Control", "no-store");
+    sendJson(res, 200, { targets: videoStorage.targets });
+    return;
+  }
+
   if (url.pathname.startsWith("/uploads/video-sessions/")) {
     requireUploadAuth(req);
     res.setHeader("Cache-Control", "no-store");
@@ -8661,6 +8736,9 @@ async function handleRequest(req, res) {
       const body = await readJsonBody(req, 1024 * 1024);
       // Reject malformed project metadata before receiving large file bodies.
       if (!body.fields?.projectId) normalizeUpload(body.fields || {});
+      // Pin the server default in the durable manifest too, including for older clients.
+      body.fields.storageTargetId = videoStorage.target(body.fields.storageTargetId);
+      if (body.fields.storageTargetId === "nas") await videoStorage.checkNas();
       sendJson(res, 201, await videoUploads.create(id, body));
     } else if (req.method === "GET" && !action) sendJson(res, 200, videoUploads.status(id));
     else if (req.method === "GET" && fileIndex !== undefined) sendJson(res, 200, videoUploads.receipts(id, Number(fileIndex)));
@@ -8765,11 +8843,19 @@ async function handleMedia(req, pathname, res) {
   const controller = new AbortController();
   res.once("close", () => controller.abort());
   try {
-    const filePath = await publicMediaPath(MEDIA_ROOT, FILM_SCAN_ROOT,
-      pathname.replace(/^\/media\//, ""), { allowMissing: videoStorage.enabled });
+    // _nas cannot collide with a legal project slug. Never fall through to OSS
+    // when a mount is disconnected or a file is absent on that volume.
+    const nas = pathname.startsWith("/media/_nas/");
+    if (nas) await videoStorage.checkNas();
+    const root = nas ? videoStorage.nasRoot : MEDIA_ROOT;
+    const allowMissing = !nas && videoStorage.enabled;
+    const filePath = await publicMediaPath(root, FILM_SCAN_ROOT,
+      pathname.slice(nas ? "/media/_nas/".length : "/media/".length), { allowMissing });
 
     // Authorization precedes validators so unpublishing also revokes conditional/range reads.
-    const relative = path.relative(await fsp.realpath(MEDIA_ROOT), filePath).split(path.sep).join("/");
+    const canonical = path.relative(await fsp.realpath(root), filePath).split(path.sep).join("/");
+    if (!nas && canonical.startsWith("_nas/")) throw httpError(404, "Media file not found.");
+    const relative = nas ? `_nas/${canonical}` : canonical;
     const access = assetAccess(req);
     assetBudget.consume(requestAddress(req, TRUST_PROXY));
     const release = await assetSlots.acquire();
@@ -8782,7 +8868,7 @@ async function handleMedia(req, pathname, res) {
     // Existing local videos keep working during rollout. Only a missing file
     // falls back to OSS, after the same CMS publication/author checks above.
     const stat = await fsp.stat(filePath).catch(error => {
-      if (videoStorage.enabled && error.code === "ENOENT") return null;
+      if (allowMissing && error.code === "ENOENT") return null;
       throw error;
     });
     if (stat && !stat.isFile()) {

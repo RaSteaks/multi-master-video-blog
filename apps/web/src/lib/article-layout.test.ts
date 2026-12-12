@@ -18,6 +18,15 @@ function render(children: string) {
 }
 
 describe("parallel reading", () => {
+  it("keeps short bilingual titles paired when a glossary and prose use different Chinese locale tags", () => {
+    const source = "# 海岸 / The Shore\n\n" + repeated(en + "\n\n" + zh) +
+      "\n\n| English | 中文 |\n|---|---|\n| coast | 海岸 |";
+    const result = renderArticleMarkdown({ children: source }, false, undefined, "海岸");
+    expect(result.pairing.pairCount).toBe(6);
+    expect(result.translatedTitle?.texts).toEqual({ zh: "海岸", en: "The Shore" });
+    expect(result.duplicate).toBe(true);
+  });
+
   it("finds quote, list, heading and short bilingual labels without moving the heading or br", () => {
     const source = fixture("coastal-translation.md");
     const result = render(source);

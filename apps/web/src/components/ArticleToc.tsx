@@ -59,6 +59,7 @@ function handoffZone() {
  */
 export function ArticleToc({ label, items, collapsible }: { label: string; items: TocItem[]; collapsible: boolean }) {
   const controls = useReadingMode();
+  const language = controls && controls.mode !== "both" ? controls.languages[controls.mode === "original" ? 0 : 1] : undefined;
   const [open, setOpen] = useState(false);
   const [activeId, setActiveId] = useState<string | null>(null);
   const hasDeepOutline = useMemo(() => items.length > 12 && items.some(item => item.depth >= 2), [items]);
@@ -323,12 +324,12 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
       <nav className="page-tools-toc" aria-label="本页目录">
         <header><h2>本页目录</h2><span>{items.length} 节</span></header>
         <div className="page-tools-toc-links">
-          <TocLinks lang={controls && controls.mode !== "both" ? controls.languages[controls.mode === "original" ? 0 : 1] : undefined} items={items} activeBranch={activeBranch} activeId={activeId} className="action-menu-item"
+          <TocLinks lang={language} items={items} activeBranch={activeBranch} activeId={activeId} compact
             onSelect={(event, id) => select(event, id, dismiss)} />
         </div>
       </nav>
     ),
-  }), [items, activeBranch, activeId, select, controls]);
+  }), [items, activeBranch, activeId, select, language]);
   usePageTool(tool);
 
   return (
@@ -359,33 +360,35 @@ export function ArticleToc({ label, items, collapsible }: { label: string; items
         data-open={open}
       >
         <span ref={indicatorRef} className={styles.indicator} data-visible="false" aria-hidden="true" />
-        <TocLinks items={items} activeBranch={activeBranch} activeId={activeId} onSelect={select} />
+        <TocLinks lang={language} items={items} activeBranch={activeBranch} activeId={activeId} onSelect={select} />
       </nav>
     </>
   );
 }
 
 /** Both directories use the same anchors, hierarchy and reading position. */
-function TocLinks({ items, activeId, activeBranch, className, onSelect, lang }: {
+function TocLinks({ items, activeId, activeBranch, compact, onSelect, lang }: {
   lang?: string;
   items: TocItem[];
   activeId: string | null;
   activeBranch?: string;
-  className?: string;
+  compact?: boolean;
   onSelect: (event: MouseEvent<HTMLAnchorElement>, id: string) => void;
 }) {
-  return items.map(item => (
-    <a key={item.id} href={`#${encodeURIComponent(item.id)}`} className={className}
+  return items.map(item => {
+    const target = lang ? item.targets?.[lang] ?? item.id : item.id;
+    return <a key={item.id} href={`#${encodeURIComponent(target)}`} className={compact ? "action-menu-item" : undefined}
       data-toc-id={item.id} data-depth={Math.min(item.depth, 3)}
       hidden={Boolean(activeBranch && item.depth >= 2 && item.branch !== activeBranch)}
       data-inferred={item.kind !== "heading" || undefined}
       aria-current={activeId === item.id ? "location" : undefined}
-      onClick={event => onSelect(event, item.id)}>
-      {lang ? item.texts?.[lang] ?? item.text : <ReadingValue all={item.text} values={item.texts} />}
+      onClick={event => onSelect(event, target)}>
+      {/* The compact menu renders outside the article's reading-mode scope. */}
+      {compact && lang ? item.texts?.[lang] ?? item.text : <ReadingValue all={item.text} values={item.texts} />}
       {/* Chapters only: per-subsection figures are mostly "1" and crowd the list. */}
-      {item.id === item.chapter && <> <small className={styles.minutes}>{lang ? item.languageMinutes?.[lang] ?? item.minutes : <ReadingValue all={item.minutes} values={item.languageMinutes} />} 分钟</small></>}
-    </a>
-  ));
+      {item.id === item.chapter && <> <small className={styles.minutes}>{compact && lang ? item.languageMinutes?.[lang] ?? item.minutes : <ReadingValue all={item.minutes} values={item.languageMinutes} />} 分钟</small></>}
+    </a>;
+  });
 }
 
 /** Nearest ancestor that scrolls on its own; the document itself never qualifies. */

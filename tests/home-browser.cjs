@@ -228,7 +228,8 @@ async function main() {
     assert.ok(thumb.x + thumb.width <= disclosure.x && thumb.y < disclosure.y + disclosure.height
       && thumb.y + thumb.height > disclosure.y, "The cover and the disclosure share a row.");
     await toggle.tap();
-    await mobile.getByRole("link", { name: "第二节", exact: true }).tap();
+    // Progress ticks share the section name. The directory also shows reading time.
+    await mobile.locator(".article-toc").getByRole("link", { name: /^第二节(?:\s|$)/ }).tap();
     assert.ok(await mobile.locator("article h2").last().evaluate(element => element === document.activeElement));
     assert.equal(await toggle.getAttribute("aria-expanded"), "false");
     await phone.close();
@@ -788,23 +789,26 @@ async function main() {
     await checkGitHubContributions(page, browser, fixture);
     pass("the compact Halloween calendar aligns beneath the profile and above the dock, fitting the desktop year and scrolling to recent weeks on phones without JavaScript");
 
-    // The home layout hides the header; a home page that failed to load keeps it.
+    // A missing count must leave the profile and the other navigation links intact.
     const failed = await context.newPage();
     fixture.unavailableCollections.add("posts");
     try {
       await failed.goto(`${fixture.url}/`, { waitUntil: "networkidle" });
-      await failed.getByRole("heading", { name: "这一页暂时没能打开" }).waitFor();
-      await failed.getByRole("banner").waitFor({ state: "visible" });
-      assert.equal(await failed.getByRole("navigation", { name: "主要导航" }).isVisible(), true);
+      await failed.locator("#home-title").waitFor();
+      const posts = failed.locator('.collection-links a[href="/posts"]');
+      await posts.locator('[aria-label="数量暂不可用"]').waitFor();
+      assert.equal(await posts.isVisible(), true);
+      assert.equal(await failed.locator(".collection-links data").count(), 2);
+      assert.equal(await failed.locator('[data-route-status="error"]').count(), 0);
       fixture.unavailableCollections.delete("posts");
-      await failed.getByRole("button", { name: "重试", exact: true }).click();
-      await failed.locator(".profile-hub").waitFor();
+      await failed.reload({ waitUntil: "networkidle" });
+      await posts.locator("data").waitFor();
       await failed.waitForFunction(() => document.querySelector(".site-header").hidden);
     } finally {
       fixture.unavailableCollections.delete("posts");
       await failed.close();
     }
-    pass("a failed home page keeps the site header and the recovered home hides it again");
+    pass("a failed count leaves home navigation usable and recovers on the next visit");
 
     // Put a scrollport inside the viewport: the fourth card is partially visible,
     // while the fifth sits inside the window but outside the scrollport.

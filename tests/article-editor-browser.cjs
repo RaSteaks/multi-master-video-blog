@@ -661,7 +661,9 @@ async function verifyFolderImport(page, fixture, report) {
   const doc = path.join(root, "notes", "色彩笔记.md");
   const original = [
     "# 色彩笔记", '![日光](<../sdr/图 1.png> "原图")', "![暮色][hdr]", "![对照](../sdr/图%201.png)",
-    '[hdr]: <../hdr/图 1.png>', "`![示例](example.png)`", '<img width="180" src="../sdr/图%201.png" alt="HTML 配图">',
+    '[hdr]: <../hdr/图 1.png>', "`![示例](example.png)`", '> 引用里的控件 <button>不显示',
+    '<img width="180" src="../sdr/图%201.png" alt="HTML 配图">',
+    '<button><img src="../unused.png"></button>',
   ].join("\n\n");
   await fs.writeFile(doc, original);
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -752,6 +754,7 @@ async function verifyFolderImport(page, fixture, report) {
   assert.equal(persisted[0], persisted[2]);
   assert.equal(persisted[0], persisted[3]);
   assert.ok(post.content.includes(`<img width="180" src="/api/assets/${persisted[0]}" alt="HTML 配图">`));
+  assert.ok(post.content.includes('<button><img src="../unused.png"></button>'), "discarded HTML never creates an attachment");
   assert.notEqual(persisted[0], persisted[1]);
   assert.ok(post.content.includes("原图") && post.content.includes("`![示例](example.png)`"));
   assert.ok(post.content.replace(/\r\n/g, "\n").includes(literalExample), "Saving keeps attachment examples literal");

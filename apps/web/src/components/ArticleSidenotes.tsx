@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { articleFragmentId } from "@/lib/reading-scroll";
 
 /** Keep formatting, including lists, code and links, in the visual copy.
  * Only the canonical note owns fragment targets and interactive controls. */
@@ -18,7 +19,7 @@ export function ArticleSidenotes() {
       const notes = new Map(Array.from(article.querySelectorAll<HTMLElement>("section[data-footnotes] li[id]"))
         .map(note => [note.id, note]));
       const pairs = Array.from(article.querySelectorAll<HTMLAnchorElement>("sup > a[data-footnote-ref]")).flatMap(ref => {
-        const target = notes.get(ref.getAttribute("href")?.slice(1) ?? "");
+        const target = notes.get(articleFragmentId(ref.hash));
         if (!target) return [];
         const body = target.cloneNode(true) as HTMLElement;
         body.querySelectorAll("[data-footnote-backref], .paragraph-link, .code-block-bar").forEach(node => node.remove());

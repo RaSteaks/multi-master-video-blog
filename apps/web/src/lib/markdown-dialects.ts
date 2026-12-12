@@ -246,6 +246,9 @@ export function remarkCjkSoftBreaks() {
   return (tree: Root) => {
     visitProseText(tree, (node, index, parent) => {
       if (!node.value.includes("\n")) return;
+      // Multipart submission uses CRLF. Normalize only parsed prose so source
+      // offsets still address the saved document and code stays literal.
+      node.value = node.value.replaceAll("\r\n", "\n");
       let value = node.value.replace(/(.)[ \t]*\n[ \t]*(?=(.))/gu, (whole, left: string, right: string) =>
         cjkJoins(left, right) ? left : whole);
       const siblings = parent.children as RootContent[];

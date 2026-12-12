@@ -67,6 +67,69 @@ describe("illustrated Markdown import", () => {
     expect(parseMarkdownImages(unquoted.content).byKey.size).toBe(1);
   });
 
+  it("excludes images inside discarded HTML, even across Markdown nodes", async () => {
+    const hidden = [
+      '<button><img src="button.png"></button>',
+      'Before <button>![hidden](hidden.png)</button> after.',
+      '<form>',
+      '<figure><img src="form.png"></figure>',
+      '![omitted][original]',
+      '</form>',
+      '[original]: secret.png',
+    ].join("\n\n");
+    const document = file("post.md", hidden);
+    expect(await readMarkdown([document, file("button.png"), file("secret.png")]))
+      .toMatchObject({ content: hidden, images: [], missing: [] });
+
+    const source = hidden + '\n\n> <figure>\n> <img src="keep.png" alt="OK">\n> </figure>\n\n![also](keep.png)';
+    const result = await readMarkdown([file("post.md", source), file("keep.png")]);
+    expect(result.images).toHaveLength(1);
+    expect(result.missing).toEqual([]);
+    const placeholder = "article-image://" + result.images[0].key;
+    expect(result.content).toBe(source.replaceAll("keep.png", placeholder));
+    const wire = result.content.replaceAll("\n", "\r\n");
+    expect(parseMarkdownImages(wire).targets.map(range => wire.slice(range.start, range.end))).toEqual([placeholder, placeholder]);
+  });
+
+  it("ends discarded inline HTML at Markdown container boundaries without losing source offsets", async () => {
+    const source = [
+      "- A <button>example",
+      "- B ![keep](list.png)",
+      "",
+      "> text <button>![hidden](hidden.png)",
+      "",
+      'Photo <img alt="visible" src="outside.png">',
+      "",
+      "<form>", "", "- ![hidden](nested.png)", "", "</form>",
+    ].join("\n");
+    const document = file("post.md", source);
+    expect((await readMarkdown([document])).missing).toEqual(["list.png", "outside.png"]);
+    const result = await readMarkdown([document, file("list.png"), file("outside.png"), file("hidden.png"), file("nested.png")]);
+    expect(result.images.map(image => image.file.name)).toEqual(["list.png", "outside.png"]);
+    const [list, outside] = result.images.map(image => "article-image://" + image.key);
+    expect(result.content).toBe(source.replace("list.png", list).replace("outside.png", outside));
+    const wire = result.content.replaceAll("\n", "\r\n");
+    const index = parseMarkdownImages(wire);
+    expect(hasMisplacedImageTarget(wire, index)).toBe(false);
+    expect(index.targets.map(target => wire.slice(target.start, target.end))).toEqual([list, outside]);
+  });
+
+  it("keeps raw text in quotes and footnotes separate from later images and unused notes", () => {
+    const source = [
+      "> note <iframe>unclosed",
+      "![main](main.png)",
+      "[^one]: <form>",
+      "![after](after.png) See[^one]",
+      "[^unused]: ![pending](pending.png)",
+    ].join("\n\n");
+    expect(parseMarkdownImages(source).images.map(image => image.url)).toEqual(["main.png", "after.png", "pending.png"]);
+  });
+
+  it("keeps source order when the HTML parser moves a misplaced table image", () => {
+    const source = '<table><tr><td><img src="cell.png"></td></tr><img src="after.png"></table>';
+    expect(parseMarkdownImages(source).images.map(image => image.url)).toEqual(["cell.png", "after.png"]);
+  });
+
   it("reports missing and ambiguous paths without guessing or escaping the selected directory", async () => {
     const content = "![a](../x.png) ![b](sub/x.png) ![c](x.png) ![b](sub/x.png)";
     const result = await readMarkdown([file("post.md", content), file("x.png"), file("x.png")]);
@@ -132,6 +195,13 @@ describe("editing local attachment references", () => {
       "![file](article-image://one) and article-image://one"]) {
       expect(hasMisplacedImageTarget(source, parseMarkdownImages(source))).toBe(true);
     }
+  });
+
+  it("does not authorize attachments used only inside discarded HTML", () => {
+    const source = '<button><img src="article-image://hidden"></button> ![ok](article-image://visible)';
+    const index = parseMarkdownImages(source);
+    expect([...index.byKey.keys()]).toEqual(["visible"]);
+    expect(hasMisplacedImageTarget(source, index)).toBe(true);
   });
 
   it("keeps newer edits and attachments when applying a completed upload", () => {

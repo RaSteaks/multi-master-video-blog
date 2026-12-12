@@ -20,6 +20,8 @@ async function startFixture({ oss = false } = {}) {
     include: ["../../apps/web/src/**/*.ts", "../../apps/web/src/**/*.tsx", "../../apps/web/next-env.d.ts"]
   }));
   const temp = await fsp.mkdtemp(path.join(os.tmpdir(), "video-upload-browser-"));
+  const nas = path.join(temp, "nas");
+  await fsp.mkdir(nas);
   const token = "isolated-video-upload-test";
   const collections = { video_projects: [], video_masters: [] };
   const stats = { patches: [], creates: 0, lostResponses: 0, rate: 0, loseNext: false };
@@ -41,6 +43,9 @@ async function startFixture({ oss = false } = {}) {
           const match = key.match(/^filter\[(\w+)\]\[_(eq|neq)\]$/);
           if (match) selected = selected.filter(row => match[2] === "eq"
             ? String(row[match[1]]) === value : String(row[match[1]]) !== value);
+        }
+        if (collection === "video_projects" && url.searchParams.get("fields")?.includes("masters.")) {
+          selected = selected.map(row => ({ ...row, masters: collections.video_masters.filter(master => master.project_id === row.id) }));
         }
         return json(res, { data: id ? selected[0] : selected });
       }
@@ -93,7 +98,7 @@ async function startFixture({ oss = false } = {}) {
     await listen(cms, 18055);
     const apiEnv = { HOST: "127.0.0.1", PORT: "18060", DIRECTUS_URL: "http://127.0.0.1:18055",
       DIRECTUS_EMAIL: "fixture@example.invalid", DIRECTUS_PASSWORD: "fixture-only", UPLOAD_API_TOKEN: token,
-      MEDIA_ROOT: path.join(temp, "media"), FILM_SCAN_ROOT: path.join(temp, "private/film"),
+      MEDIA_ROOT: path.join(temp, "media"), VIDEO_NAS_ROOT: nas, FILM_SCAN_ROOT: path.join(temp, "private/film"),
       VIDEO_UPLOAD_ROOT: path.join(temp, "private/video"), RESOURCE_PROFILE: "low-2gb",
       ...(oss ? { CMS_ENV_FILE: path.join(temp, "cms.env") } : { STORAGE_LOCATIONS: "local", VIDEO_STORAGE: "local" }),
       FFMPEG_PATH: process.env.FFMPEG_PATH || "/opt/homebrew/bin/ffmpeg",
@@ -140,7 +145,7 @@ async function startFixture({ oss = false } = {}) {
       "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709",
       "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
       "-chroma_sample_location", "left", video]);
-    return { output, temp, token, video, stats, collections, cloud, close, url: "http://127.0.0.1:13000/upload" };
+    return { output, temp, nas, token, video, stats, collections, cloud, close, url: "http://127.0.0.1:13000/upload" };
   } catch (error) { await close(); throw error; }
 }
 

@@ -50,6 +50,7 @@ Vulkan. These capabilities are not guaranteed by the bundled static binaries.
 ## Endpoints
 
 - `GET /health`
+- `GET /uploads/video-targets` and `POST /uploads/video-links` ([versions and storage](../../docs/upload-api.md#video-versions-and-storage-targets))
 - `POST /uploads/videos`
 - `POST /articles`
 - `GET /albums/manage`
@@ -98,8 +99,8 @@ Use the deployed `STORAGE_LOCATIONS=oss,local` and `STORAGE_OSS_*` values in the
 environment (`apps/cms/directus/.env`, or `/etc/video-blog/cms.env` on systemd)
 to store article, album and video assets under `article/`, `album/`
 and `videos/`. Article Markdown and content/file metadata are mirrored to OSS
-through a durable outbox. Video processing stays local; verified video artifacts
-reach OSS before publication and successful jobs release local bytes. Existing
+through a durable outbox. The API still handles FFmpeg. When OSS is selected,
+verified video artifacts reach OSS before publication and successful jobs release local bytes. Existing
 asset/media URLs remain in use; existing local media is not automatically moved.
 See [unified OSS storage](../../docs/upload-api.md#unified-oss-content-storage).
 

@@ -4535,6 +4535,14 @@ body:has(main[data-route-status]) .create-menu {
 /* MediaPlayer owns delayed loading feedback; the frame line only marks playback.
    Keep the loading state quiet instead of flashing a second, global indicator. */
 
+.video-embed {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  border: 0;
+  background: #000;
+}
+
 .video-player {
   dynamic-range-limit: no-limit;
   width: 100%;

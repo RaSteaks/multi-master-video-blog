@@ -19,16 +19,11 @@ type HomeWidgetStyle = CSSProperties & Record<`--${string}`, string | number>;
 const lowMemory = process.env.RESOURCE_PROFILE === "low-2gb";
 const HomeLink = lowMemory ? IntentLink : Link;
 
-export default async function Home() {
+export default function Home() {
   // Three count queries fill the small CMS pool. Start the optional strip after
   // they finish on 2 GB hosts; larger profiles can overlap both sets of reads.
   const counts = getCounts();
-  const frames = lowMemory ? undefined : getContactSheet();
-  const {
-    posts: postCount,
-    videos: videoCount,
-    albums: albumCount,
-  } = await counts;
+  const frames = lowMemory ? Promise.all(Object.values(counts)).then(() => getContactSheet()) : getContactSheet();
 
   return (
     <main className="orbital-home" aria-label={siteConfig.home.profileName}>
@@ -48,18 +43,13 @@ export default async function Home() {
             <GitHubWidget />
             <BilibiliWidget />
           </div>
-          <CollectionCard
-            layout={homeLayout.widgets.collection}
-            postCount={postCount}
-            videoCount={videoCount}
-            albumCount={albumCount}
-          />
+          <CollectionCard layout={homeLayout.widgets.collection} counts={counts} />
         </div>
       </div>
       <HomeDiagram />
       <div className="home-contact-slot">
         <Suspense fallback={null}>
-          <HomeContactStrip frames={frames ?? getContactSheet()} />
+          <HomeContactStrip frames={frames} />
         </Suspense>
       </div>
     </main>
@@ -113,18 +103,19 @@ function ProfileHub({
   );
 }
 
+async function CollectionCount({ count }: { count: Promise<number | null> }) {
+  const value = await count;
+  return value === null ? <strong aria-label="数量暂不可用">—</strong> : <data value={value}>{value}</data>;
+}
+
 function CollectionCard({
   className = "",
   layout,
-  postCount,
-  videoCount,
-  albumCount,
+  counts,
 }: {
   className?: string;
   layout?: HomeWidgetLayout;
-  postCount: number;
-  videoCount: number;
-  albumCount: number;
+  counts: ReturnType<typeof getCounts>;
 }) {
   return (
     <section
@@ -134,19 +125,19 @@ function CollectionCard({
     >
       <h2>{siteConfig.home.collectionTitle}</h2>
       <p>{siteConfig.home.collectionSummary}</p>
-      {/* Counts for the collections; the laboratory has its own entry beside the social links. */}
+      {/* The links remain in the initial HTML even while a single count is pending. */}
       <div className="collection-links">
         <HomeLink href="/videos">
           <span>{siteConfig.home.collectionBlogLabel}</span>
-          <data value={videoCount}>{videoCount}</data>
+          <Suspense fallback={<strong>…</strong>}><CollectionCount count={counts.videos} /></Suspense>
         </HomeLink>
         <HomeLink href="/posts">
           <span>{siteConfig.home.collectionPostLabel}</span>
-          <data value={postCount}>{postCount}</data>
+          <Suspense fallback={<strong>…</strong>}><CollectionCount count={counts.posts} /></Suspense>
         </HomeLink>
         <HomeLink href="/albums">
           <span>{siteConfig.home.collectionAlbumLabel}</span>
-          <data value={albumCount}>{albumCount}</data>
+          <Suspense fallback={<strong>…</strong>}><CollectionCount count={counts.albums} /></Suspense>
         </HomeLink>
         <HomeLink href="/about">
           <span>{siteConfig.home.collectionAboutLabel}</span>

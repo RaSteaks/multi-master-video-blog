@@ -9,13 +9,13 @@ export const REMOVED_HTML_TAGS = [
 ];
 const skipImages = new Set([...REMOVED_HTML_TAGS, "code", "pre"]);
 
-/** parse5 supplies decoded attributes and the exact spans for editing the
- * original tag. Markdown strips quote/list prefixes on continuation lines. */
-export function htmlImageReferences(node, source) {
-  if (!/<img\b/i.test(node.value)) return [];
+/** Recover the original attribute spans for edits. Markdown strips quote/list
+ * prefixes on continuation lines, so line offsets need separate corrections. */
+export function collectHtmlImages(node, source, images) {
+  if (!/<img\b/i.test(node.value)) return;
   const start = node.position.start.offset;
   const raw = source.slice(start, node.position.end.offset);
-  const lineEnds = text => [...text.matchAll(/\r\n?|\n/g)].map(match => match.index).concat(text.length);
+  const lineEnds = text => Array.from(text.matchAll(/\r\n?|\n|$/g), match => match.index);
   let shifts;
   if (raw !== node.value) {
     const original = lineEnds(raw);
@@ -23,7 +23,6 @@ export function htmlImageReferences(node, source) {
   }
   const at = (offset, line) => start + offset + (shifts?.[line - 1] ?? 0);
   const range = loc => ({ start: at(loc.startOffset, loc.startLine), end: at(loc.endOffset, loc.endLine) });
-  const images = [];
   function collect(el) {
     if (skipImages.has(el.tagName)) return;
     if (el.tagName === "img") {
@@ -38,12 +37,13 @@ export function htmlImageReferences(node, source) {
       const valueLine = src.startLine + (prefix[0].match(/\r\n?|\n/g)?.length ?? 0);
       const tag = range(location.startTag);
       const srcRange = { start: at(valueStart, valueLine), end: at(src.endOffset - prefix[1].length, src.endLine) };
-      images.push({ ...tag, url: attrs.src, alt: attrs.alt ?? "", title: attrs.title,
+      // rehype-raw addresses the parsed fragment before quote/list prefixes
+      // are restored. Use that offset for matching, and source offsets for edits.
+      images.set(start + location.startOffset, { ...tag, url: attrs.src, alt: attrs.alt ?? "", title: attrs.title,
         html: { src: srcRange, unquotedSrc: !prefix[1], alt: location.attrs.alt && range(location.attrs.alt) } });
       return;
     }
     el.childNodes?.forEach(collect);
   }
-  collect(parseFragment(node.value, { sourceCodeLocationInfo: true }));
-  return images;
+  collect(parseFragment(node.value, { sourceCodeLocationInfo: true, scriptingEnabled: false }));
 }

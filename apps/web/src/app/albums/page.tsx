@@ -3,9 +3,10 @@ import Image from "next/image";
 import Link from "next/link";
 import { AlbumsToolbar } from "@/components/AlbumsToolbar";
 import { ListHeader } from "@/components/ListHeader";
+import { LIST_PAGE_SIZE, ListPagination, listPageNumber } from "@/components/ListPagination";
 import { MediaCard } from "@/components/MediaCard";
 import { SortableGrid } from "@/components/SortableGrid";
-import { assetUrl, getAlbums } from "@/lib/directus";
+import { assetUrl, getAlbumOptions, getAlbums } from "@/lib/directus";
 import { siteConfig } from "@/lib/site-config";
 
 export const metadata: Metadata = {
@@ -16,10 +17,15 @@ export const metadata: Metadata = {
 export default async function AlbumsPage({
   searchParams,
 }: {
-  searchParams: Promise<{ dialog?: string | string[] }>;
+  searchParams: Promise<{ dialog?: string | string[]; page?: string | string[] }>;
 }) {
-  const { dialog } = await searchParams;
-  const albums = await getAlbums();
+  const query = await searchParams;
+  const dialog = query.dialog;
+  const page = listPageNumber(query.page);
+  const offset = (page - 1) * LIST_PAGE_SIZE;
+  const { albums, hasNext } = await getAlbums(LIST_PAGE_SIZE, offset);
+  const targets = (dialog === "upload" || dialog === "film") && (page > 1 || hasNext)
+    ? await getAlbumOptions() : albums;
 
   return (
     <main className="shell page-stack album-index">
@@ -28,7 +34,7 @@ export default async function AlbumsPage({
           initialDialog={
             dialog === "upload" || dialog === "create" || dialog === "film" ? dialog : null
           }
-          albums={albums.map((album) => ({
+          albums={targets.map((album) => ({
             id: album.id,
             title: album.title,
             slug: album.slug,
@@ -40,6 +46,7 @@ export default async function AlbumsPage({
 
       {albums.length ? (
         <SortableGrid section="albums" label="相簿" className="content-grid content-grid--wide"
+          listProps={{ start: offset + 1, style: { counterReset: `album-frame ${offset}` } }}
           items={albums.map((album, index) => {
             const photos = album.photos ?? [];
             const coverId =
@@ -89,6 +96,8 @@ export default async function AlbumsPage({
                 </Link>
             ) };
           })} />
+      ) : page > 1 ? (
+        <div className="empty-state" role="status">这一页没有相簿了。</div>
       ) : (
         <section className="album-empty-state" role="status">
           <span className="album-empty-mark" aria-hidden="true">
@@ -100,6 +109,7 @@ export default async function AlbumsPage({
           </div>
         </section>
       )}
+      <ListPagination basePath="/albums" page={page} hasNext={hasNext} />
     </main>
   );
 }

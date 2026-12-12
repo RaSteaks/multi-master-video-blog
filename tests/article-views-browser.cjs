@@ -7,7 +7,11 @@ const { startFixture } = require("./helpers/create-menu-fixture.cjs");
 async function main() {
   const showDrafts = process.argv.includes("--preview");
   const name = showDrafts ? "article-views-preview" : "article-views";
+  let secondaryReads;
   const fixture = await startFixture({ name, showDrafts, production: process.argv.includes("--production"),
+    beforeCmsRead: url => {
+      if (url.pathname === "/items/analytics_items" || url.searchParams.get("fields") === "id,title,slug") return secondaryReads?.promise;
+    },
     cmsPort: showDrafts ? 18231 : 18221, apiPort: showDrafts ? 18232 : 18222, webPort: showDrafts ? 13231 : 13221 });
   let browser, page;
   const requests = [];
@@ -26,6 +30,27 @@ async function main() {
       fixture.collections.analytics_items.push({ id: 1, item_key: "post:2", view_count: 1247, last_event_id: 0 });
     }
     browser = await webkit.launch({ headless: true });
+    if (!showDrafts) {
+      // Force the count and neighbours into separate segments after the article.
+      const noScript = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 390, height: 844 },
+        extraHTTPHeaders: { "cache-control": "no-cache" } });
+      secondaryReads = Promise.withResolvers();
+      try {
+        await noScript.goto(fixture.url + "/posts/second", { waitUntil: "commit" });
+        await noScript.locator("article.markdown-body").waitFor({ timeout: 6000 });
+        secondaryReads.resolve();
+        await noScript.waitForLoadState("load");
+        assert.equal(await noScript.getByText("1,247 次阅读", { exact: true }).isVisible(), true);
+        assert.equal(await noScript.getByText(/… 次阅读/).isVisible(), false);
+        assert.equal(await noScript.locator('.article-neighbours a[href="/posts/fixture-post"]').isVisible(), true);
+        assert.equal(await noScript.getByRole("link", { name: "全部文章", exact: true }).isVisible(), true);
+        await noScript.screenshot({ path: path.join(fixture.output, "no-script.png"), fullPage: true });
+      } finally {
+        secondaryReads.resolve();
+        secondaryReads = undefined;
+        await noScript.close();
+      }
+    }
     page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.on("request", request => {
       if (new URL(request.url()).pathname === "/api/analytics/events") requests.push(request.postDataJSON());

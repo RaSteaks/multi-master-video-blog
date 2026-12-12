@@ -1,13 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import type { OutlineItem } from "@/lib/article-outline";
 import { parseReadingPosition, resolveReadingPosition, type ReadingBlock, type ReadingPosition } from "@/lib/reading-position";
 import { scrollPageToElement } from "@/lib/reading-scroll";
-import { revealArticleTarget, useReadingMode, visibleReadingBlock } from "./ArticleReadingMode";
+import { ReadingValue, revealArticleTarget, useReadingMode, visibleReadingBlock } from "./ArticleReadingMode";
 import styles from "./ArticleReading.module.css";
 
-type Resume = { id: string; label: string; fraction: number };
+type Resume = { id: string; section?: OutlineItem; fraction: number };
 
 /** Articles shorter than this get no resume prompt. */
 const RESUME_MIN_MINUTES = 5;
@@ -36,6 +36,7 @@ export function ArticleReadingAids({ articleId, items, minutes, languageMinutes 
   const [resume, setResume] = useState<Resume | null>(null);
   const [message, setMessage] = useState("");
   const dismiss = useRef<() => void>(() => {});
+  const badgeText = useEffectEvent((item: OutlineItem) => language ? item.texts?.[language] ?? item.text : item.text);
 
   useEffect(() => {
     const article = document.querySelector<HTMLElement>("article.markdown-body");
@@ -62,7 +63,7 @@ export function ArticleReadingAids({ articleId, items, minutes, languageMinutes 
       try {
         const saved = parseReadingPosition(localStorage.getItem(storeKey));
         const target = saved && resolveReadingPosition(saved, blocks);
-        if (target) offer = { ...target, label: byId.get(target.sectionId)?.text ?? "开篇" };
+        if (target) offer = { ...target, section: byId.get(target.sectionId) };
       } catch { storageEnabled = false; }
     }
     let waiting = Boolean(offer);
@@ -142,7 +143,7 @@ export function ArticleReadingAids({ articleId, items, minutes, languageMinutes 
     function labelBadge(index: number) {
       if (!badge.current || index < 0) return;
       const item = byId.get(headings[index].id)!;
-      badge.current.textContent = byId.get(item.chapter)?.text ?? item.text;
+      badge.current.textContent = badgeText(byId.get(item.chapter) ?? item);
     }
     function hideBadge() { if (badge.current) badge.current.dataset.visible = "false"; }
     function update(now: number) {
@@ -172,8 +173,9 @@ export function ArticleReadingAids({ articleId, items, minutes, languageMinutes 
       if (target instanceof HTMLElement && (target.isContentEditable ||
         target.closest('input, textarea, select, [role="textbox"], [role="dialog"], dialog, video, audio'))) return;
       const current = crossed(sections, window.scrollY + line);
-      const next = headings[current + (event.key === "j" ? 1 : -1)];
-      if (!next) return;
+      const section = headings[current + (event.key === "j" ? 1 : -1)];
+      if (!section) return;
+      const next = visibleReadingBlock(section);
       event.preventDefault();
       revealArticleTarget(next);
       next.focus({ preventScroll: true });
@@ -240,8 +242,11 @@ export function ArticleReadingAids({ articleId, items, minutes, languageMinutes 
 
   return <>
     {items.length > 0 && <nav ref={ticks} className={styles.ticks} aria-label="阅读进度章节">
-      {items.filter(item => item.id === item.chapter).map(item => <a key={item.id} href={`#${encodeURIComponent(item.id)}`}
-        data-section={item.id} title={item.text} aria-label={item.text} />)}
+      {items.filter(item => item.id === item.chapter).map(item => {
+        const id = language ? item.targets?.[language] ?? item.id : item.id;
+        const text = language ? item.texts?.[language] ?? item.text : item.text;
+        return <a key={item.id} href={`#${encodeURIComponent(id)}`} data-section={item.id} title={text} aria-label={text} />;
+      })}
     </nav>}
     <span ref={badge} className={styles.fastChapter} aria-hidden="true" />
     {remember && resume && <div className={styles.resume}>
@@ -250,7 +255,7 @@ export function ArticleReadingAids({ articleId, items, minutes, languageMinutes 
         const target = saved && visibleReadingBlock(saved);
         if (target) { revealArticleTarget(target); target.focus({ preventScroll: true }); scrollPageToElement(target, resume.fraction); }
         dismiss.current();
-      }}>继续阅读：{resume.label}</button>
+      }}>继续阅读：<ReadingValue all={resume.section?.text ?? "开篇"} values={resume.section?.texts} /></button>
       <button type="button" aria-label="关闭继续阅读提示" onClick={() => dismiss.current()}>×</button>
     </div>}
     <span role="status" className={styles.copyStatus}>{message}</span>

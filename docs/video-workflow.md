@@ -74,6 +74,19 @@ The frontend player uses Shaka Player and only exposes masters with `verificatio
 
 ## Automated Upload Workflow
 
+The upload form supports Bilibili BV links and file-backed versions. A link can
+be previewed before saving and plays in the official iframe. The viewer sees a
+single row of version labels when embedded and uploaded versions coexist. Switching
+between the iframe and HLS unloads the previous player. The iframe does not expose
+its current position to the host, so playback position is preserved only between
+HLS masters. Platform links never enter HDR probing or verified SDR fallback.
+See [storage targets and schema upgrade](upload-api.md#video-versions-and-storage-targets).
+
+For a project with both HLS and Bilibili versions, copying a timestamp includes
+the active HLS master ID, for example `?t=42&master=7`. If the ID is absent or
+the master is no longer playable, the player selects an available HLS version
+automatically. A regular page link opens the project's default version.
+
 The browser uses resumable upload sessions, then a persistent background job;
 see `upload-api.md` for the session endpoints, limits and restart behavior.
 Scripted clients can continue using the legacy multipart upload API:

@@ -35,6 +35,18 @@ async function receive(store, id) {
   }
 }
 
+test("a resumed upload cannot switch its chosen storage target", async t => {
+  const upload = await fixture(t);
+  const id = crypto.randomUUID();
+  const input = manifest();
+  input.fields.storageTargetId = "nas";
+  await upload.store.create(id, input);
+  await upload.restart();
+  assert.equal(upload.store.status(id).fields.storageTargetId, "nas");
+  input.fields.storageTargetId = "oss";
+  await assert.rejects(upload.store.create(id, input), { statusCode: 409 });
+});
+
 test("manifest IDs are idempotent, reject rebinding, traversal and credential persistence", async t => {
   const { store } = await fixture(t);
   const id = crypto.randomUUID();

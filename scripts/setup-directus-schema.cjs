@@ -637,7 +637,8 @@ const verificationStatusTypes = [
 
 const processingModeTypes = [
   { text: "Copy / Remux", value: "copy" },
-  { text: "Transcode", value: "transcode" }
+  { text: "Transcode", value: "transcode" },
+  { text: "Bilibili embed", value: "bilibili" }
 ];
 
 const displayGamutTypes = [
@@ -777,8 +778,10 @@ const fields = {
     integerField("project_id", { required: true }),
     stringField("label", true, { width: "half" }),
     selectField("type", masterTypes, true),
-    stringField("hls_url", true),
+    // Embedded versions have a canonical page in file_url and no HLS manifest.
+    stringField("hls_url"),
     stringField("file_url"),
+    stringField("storage_target"),
     stringField("codec", false, { width: "half" }),
     integerField("resolution_width"),
     integerField("resolution_height"),
@@ -1663,9 +1666,22 @@ async function repairSiteColorValidation(token) {
   }
 }
 
+async function ensureVideoVersions(token) {
+  const endpoint = "/fields/video_masters/hls_url";
+  const { data } = await request(endpoint, { token });
+  if (data.schema?.is_nullable === false || data.meta?.required) {
+    await request(endpoint, {
+      method: "PATCH", token,
+      body: { meta: { required: false }, schema: { is_nullable: true } }
+    });
+  }
+  await ensureSelectChoice(token, "/fields/video_masters/processing_mode",
+    processingModeTypes.find(choice => choice.value === "bilibili"));
+}
+
 async function main() {
   const args = process.argv.slice(2);
-  const narrow = ["--home-portfolio-only", "--video-source-format-only", "--external-projects-only", "--content-order-only", "--project-layouts-only", "--image-reuse-only", "--upgrade-only"];
+  const narrow = ["--home-portfolio-only", "--video-source-format-only", "--video-versions-only", "--external-projects-only", "--content-order-only", "--project-layouts-only", "--image-reuse-only", "--upgrade-only"];
   if (args.length > 1 || args.some((arg) => !narrow.includes(arg))) {
     throw new Error(`Usage: node scripts/setup-directus-schema.cjs [${narrow.join(" | ")}]`);
   }
@@ -1724,6 +1740,12 @@ async function main() {
     return;
   }
 
+  if (args.includes("--video-versions-only")) {
+    await ensureField(token, "video_masters", fields.video_masters.find(field => field.field === "storage_target"));
+    await ensureVideoVersions(token);
+    return;
+  }
+
   if (args.includes("--video-source-format-only")) {
     await ensureField(token, "video_masters", fields.video_masters.find((field) => field.field === "source_format"));
     await verifyVideoSourceFormat(token);
@@ -1741,6 +1763,7 @@ async function main() {
   }
 
   await ensureSelectChoice(token, "/fields/film_scan_jobs/status", { text: "Resource blocked", value: "resource_blocked" });
+  await ensureVideoVersions(token);
   await ensureSelectChoice(token, "/fields/album_photo_renditions/kind", renditionKinds[0]);
   await ensureFilmScanSourceSizeType(token);
   await ensureImageSizeIndex(token);

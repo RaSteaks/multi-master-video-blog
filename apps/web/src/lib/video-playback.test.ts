@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { getDefaultMaster, getSdrFallback, isPlayableMaster, playbackErrorMessage } from "./video-playback";
+import { embeddedVideo, getDefaultMaster, getSdrFallback, isPlayableMaster, playbackErrorMessage } from "./video-playback";
+import { parseBilibiliVideo } from "../../../../shared/bilibili-video.cjs";
 
 function master(id: number, type: "sdr" | "dolby_vision" | "custom", overrides = {}) {
   return {
@@ -9,6 +10,30 @@ function master(id: number, type: "sdr" | "dolby_vision" | "custom", overrides =
 }
 
 describe("video master selection and automatic SDR fallback", () => {
+  it("rebuilds the official player from a BV page, preserving parts but not share or player overrides", () => {
+    const link = parseBilibiliVideo(" www.bilibili.com/video/BV1B7411m7LV?p=2&t=65.8&spm=tracking&autoplay=1 ");
+    expect(link?.url).toBe("https://www.bilibili.com/video/BV1B7411m7LV/?p=2&t=65");
+    expect(link?.embedUrl).toBe("https://player.bilibili.com/player.html?bvid=BV1B7411m7LV&p=2&t=65&autoplay=0&danmaku=0");
+    expect(parseBilibiliVideo("https://m.bilibili.com/video/BV1B7411m7LV/?p=2&cid=123")?.url)
+      .toBe("https://www.bilibili.com/video/BV1B7411m7LV/?cid=123");
+    for (const input of ["https://bilibili.com.invalid/video/BV1B7411m7LV", "https://evil@www.bilibili.com/video/BV1B7411m7LV",
+      "https://www.bilibili.com/video/BVbad", "javascript:alert(1)", "bilibili.com/video/BV1B7411m7LV?p=-5",
+      "www.bilibili.com/video/BV1B7411m7LV?t=abc", null]) {
+      expect(parseBilibiliVideo(input)).toBeNull();
+    }
+  });
+
+  it("allows an official embed as the default without claiming SDR verification or trusting a CMS URL", () => {
+    const link = { ...master(5, "custom"), file_url: "https://www.bilibili.com/video/BV1B7411m7LV/",
+      processing_mode: "bilibili", hls_url: null, verification_status: null, status: "ready", is_default: true };
+    expect(getDefaultMaster([master(1, "sdr"), link])).toBe(link);
+    expect(embeddedVideo(link)?.bvid).toBe("BV1B7411m7LV");
+    const dolby = master(1, "dolby_vision");
+    expect(getSdrFallback([link, dolby], dolby)).toBeUndefined();
+    expect(isPlayableMaster({ ...link, file_url: "https://example.com/video/BV1B7411m7LV" })).toBe(false);
+    expect(isPlayableMaster({ ...link, status: "archived" })).toBe(false);
+    expect(isPlayableMaster({ ...link, verification_status: "quarantine" })).toBe(false);
+  });
   it("retains Shaka diagnostics even though Shaka errors are not native Error instances", () => {
     const error = { message: "Shaka Error 3015", code: 3015, severity: 2 };
     expect(error instanceof Error).toBe(false);

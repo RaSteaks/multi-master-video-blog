@@ -79,6 +79,28 @@ describe("article reading outline and body", () => {
     for (const item of doc.items) expect(doc.html).toContain(`id="${item.id}"`);
   });
 
+  it("provides one translated destination per generated section without losing either paragraph anchor", () => {
+    const source = Array.from({ length: 5 }, (_, i) =>
+      `<p lang="en-US" id="en-${i}">Route ${i}. ${"word ".repeat(410)}</p>\n<p id="zh-${i}">路线${i}。${"海岸".repeat(210)}</p>`).join("\n");
+    const doc = render(source);
+    expect(doc.items).toHaveLength(5);
+    expect(doc.items[1]).toMatchObject({
+      kind: "segment", texts: { en: "Route 1.", zh: "路线1。" },
+      targets: { en: "user-content-en-1", zh: "user-content-zh-1" }, languageMinutes: { en: 3, zh: 2 },
+    });
+    expect(doc.html).toContain('id="segment-');
+    expect(doc.html).toMatch(/<p id="user-content-zh-1"[^>]*tabindex="-1"/);
+    expect(render(source, true).items).toEqual(doc.items);
+  });
+
+  it("counts a bilingual inferred heading once and accepts its second paragraph's numbering", () => {
+    const source = Array.from({ length: 5 }, (_, i) =>
+      `<p lang="en">Part ${i}</p>\n<p lang="zh">第${i}章 旅程</p>`).join("\n");
+    const doc = render(source);
+    expect(doc.items).toHaveLength(5);
+    expect(doc.items[2]).toMatchObject({ kind: "inferred", texts: { en: "Part 2", zh: "第2章 旅程" } });
+  });
+
   it("keeps copy controls textless and preserves explicit or inherited block language", () => {
     const doc = render("<div lang='fr'>\n<p>This is the entire introduction to our book.</p>\n</div>\n\nThis is the final paragraph of the article.");
     expect(doc.html).toContain('lang="fr"');

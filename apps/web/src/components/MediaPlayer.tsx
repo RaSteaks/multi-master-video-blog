@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { trackAnalyticsEvent } from "@/components/AnalyticsTracker";
 import type { VideoMaster } from "@/lib/directus";
 import { masterResolution, mediaUrl } from "@/lib/directus";
-import { getDefaultMaster, getSdrFallback, hasDolbySignal, isPlayableMaster, isSdrMaster, playbackErrorMessage } from "@/lib/video-playback";
+import { embeddedVideo, getDefaultMaster, getSdrFallback, hasDolbySignal, isPlayableMaster, isSdrMaster, playbackErrorMessage } from "@/lib/video-playback";
 import { isHdrVideo, selectAutomaticMaster } from "@/lib/video-capabilities";
 import { playbackFormat } from "@/lib/video-format";
 import {
@@ -20,13 +20,14 @@ import { MediaSaveNotice } from "./MediaSaveNotice";
 import { PlayGlyph, PlayerControls, useVideoClock } from "./PlayerControls";
 import { playerKeyAction, runPlayerKeyAction, seekTarget, togglePlayback } from "@/lib/player-controls";
 import { usePlayerViewing } from "@/lib/player-viewing";
-import { playbackLinkTime } from "@/lib/viewing";
 import { useAuthorDevice, useAuthorSession } from "@/lib/author-session";
 
 type MediaPlayerProps = {
   masters: VideoMaster[];
   poster?: string | null;
   videoProjectId?: number;
+  startTime?: number;
+  linkedMaster?: string;
   addMaster?: { href: string; label: string };
 };
 
@@ -74,8 +75,59 @@ type ShakaNamespace = {
   };
 };
 
-export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: MediaPlayerProps) {
-  const playableMasters = useMemo(() => masters.filter(isPlayableMaster), [masters]);
+type VersionPickerProps = {
+  versions: VideoMaster[];
+  activeId?: number;
+  onSelect: (master: VideoMaster) => void;
+  addMaster: MediaPlayerProps["addMaster"];
+};
+
+function VersionPicker({ versions, activeId, onSelect, addMaster }: VersionPickerProps) {
+  const device = useAuthorDevice();
+  if (versions.length < 2 && !(device && addMaster)) return null;
+  return <div className={styles.versions} role="group" aria-label="播放版本">
+    {versions.length > 1 ? <>
+      <span>播放版本</span>
+      {versions.map(version => <button key={version.id} type="button"
+        aria-pressed={version.id === activeId} onClick={() => onSelect(version)}>
+        {version.label}
+      </button>)}
+    </> : null}
+    {device && addMaster ? <Link href={addMaster.href}>{addMaster.label}</Link> : null}
+  </div>;
+}
+
+export function MediaPlayer(props: MediaPlayerProps) {
+  const versions = useMemo(() => props.masters.filter(isPlayableMaster), [props.masters]);
+  const streams = useMemo(() => versions.filter(master => master.processing_mode !== "bilibili"), [versions]);
+  const [chosen, setChosen] = useState<number>();
+  // Only the local player can issue timed links. Old links without a master
+  // (or with a retired one) still use automatic HLS selection, even if an
+  // embed is now the default. An explicit switch takes precedence thereafter.
+  const selected = chosen === undefined
+    ? streams.find(master => String(master.id) === props.linkedMaster)
+    : versions.find(version => version.id === chosen);
+  const initial = selected || getDefaultMaster(props.startTime !== undefined && streams.length ? streams : versions);
+  const link = initial && embeddedVideo(initial);
+  // Switching engines unmounts the previous player, including its audio and in-flight loads.
+  // Only self-hosted HLS streams enter capability probing and the verified SDR fallback path.
+  if (initial && link) {
+    return <section className="player-shell" aria-label="视频播放器">
+      <div className="player-frame">
+        <iframe className="video-embed" title={`视频：${initial.label}`} src={link.embedUrl}
+          allow="fullscreen; picture-in-picture" allowFullScreen />
+      </div>
+      <VersionPicker versions={versions} activeId={initial.id} onSelect={version => setChosen(version.id)} addMaster={props.addMaster} />
+    </section>;
+  }
+  return <HlsPlayer {...props} startTime={chosen === undefined ? props.startTime : undefined}
+    versions={versions} playableMasters={streams} initialSelection={selected}
+    openEmbed={setChosen} />;
+}
+
+function HlsPlayer({ masters, poster, videoProjectId, addMaster, versions, playableMasters, initialSelection, openEmbed, startTime }:
+  MediaPlayerProps & { versions: VideoMaster[]; playableMasters: VideoMaster[]; initialSelection?: VideoMaster; openEmbed: (id: number) => void }) {
+  const mixed = versions.length !== playableMasters.length;
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const shellRef = useRef<HTMLElement | null>(null);
   const device = useAuthorDevice();
@@ -94,7 +146,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
   const trackedPlaysRef = useRef(new Set<number>());
   const playbackErrorHandlerRef = useRef<(error: unknown) => Promise<void>>(async () => {});
   const manualSelectionRef = useRef(false);
-  const [selectionReady, setSelectionReady] = useState(false);
+  const [selectionReady, setSelectionReady] = useState(Boolean(initialSelection));
   // Switch feedback. Everything is tied to a load request id so an older request can never
   // release a newer request's freeze frame or announce a switch that has not happened.
   const freezeRef = useRef<HTMLCanvasElement | null>(null);
@@ -108,7 +160,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
   const [loadingHint, setLoadingHint] = useState(false);
   const [statusChip, setStatusChip] = useState<{ text: string; kind: "busy" | "done" } | null>(null);
 
-  const [activeMasterId, setActiveMasterId] = useState(() => getDefaultMaster(playableMasters)?.id);
+  const [activeMasterId, setActiveMasterId] = useState(() => initialSelection?.id ?? getDefaultMaster(playableMasters)?.id);
   // The latest requested master, updated synchronously so several switches inside one event
   // batch compare against each other rather than against the last rendered state.
   const intendedMasterIdRef = useRef(activeMasterId);
@@ -166,10 +218,10 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
   useEffect(() => {
     // Navigating to a different project starts a fresh automatic selection.
     linkTimeConsumed.current = false;
-    manualSelectionRef.current = false;
+    manualSelectionRef.current = Boolean(initialSelection);
     fallbackAttemptedRef.current = false;
     setStandardRange(false);
-  }, [videoProjectId]);
+  }, [videoProjectId, initialSelection]);
 
   useEffect(() => {
     if (manualSelectionRef.current) return;
@@ -369,9 +421,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
           ? pendingSnapshot
           : capturePlaybackSnapshot(activeMaster.id);
       // Feed deep-link seeks into the same bounded load/seek correction as master switches.
-      if (!linkTimeConsumed.current) {
-        snapshot.time = playbackLinkTime(new URLSearchParams(location.search).get("t"));
-      }
+      if (!linkTimeConsumed.current) snapshot.time = startTime ?? 0;
       const source = mediaUrl(activeMaster.hls_url);
 
       if (pendingSnapshot?.targetMasterId === activeMaster.id) {
@@ -540,7 +590,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
       cancelled = true;
       controller.abort();
     };
-  }, [activeMaster, capturePlaybackSnapshot, completeUserSwitch, handleFatalPlaybackError, releaseFreezeFrame, reloadNonce, selectionReady]);
+  }, [activeMaster, capturePlaybackSnapshot, completeUserSwitch, handleFatalPlaybackError, releaseFreezeFrame, reloadNonce, selectionReady, startTime]);
 
   useEffect(() => {
     return () => {
@@ -598,6 +648,10 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
   }, [activeMasterId, releaseFreezeFrame, userSwitch]);
 
   const switchMaster = useCallback((master: VideoMaster) => {
+    if (master.processing_mode === "bilibili") {
+      openEmbed(master.id);
+      return;
+    }
     // A slow automatic probe must never override an explicit user choice.
     manualSelectionRef.current = true;
     setSelectionReady(true);
@@ -621,7 +675,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
       setReloadNonce((value) => value + 1);
     }
     setActiveMasterId(master.id);
-  }, [capturePlaybackSnapshot, holdFreezeFrame]);
+  }, [capturePlaybackSnapshot, holdFreezeFrame, openEmbed]);
 
   const retry = useCallback(() => {
     if (activeMaster) {
@@ -672,7 +726,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
             : masters.length ? "母版还在处理或验证中，暂时没有可以播放的版本。"
               : "这个作品还没有上传母版。"}
         </p>
-        {playableMasters.map(master => <button key={master.id} type="button" onClick={() => switchMaster(master)}>{master.label}</button>)}
+        {versions.map(master => <button key={master.id} type="button" onClick={() => switchMaster(master)}>{master.label}</button>)}
         {addMaster && device ? (
     <Link className="master-add" href={addMaster.href}>
       <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.25" strokeLinecap="round" aria-hidden="true">
@@ -724,10 +778,10 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
         setPointerAway(false);
         // 1–3 pick a master while focus is inside the player, and close the menu as a
         // click on an option does (the menu itself returns focus it held to the trigger).
-        const shortcut = masterShortcutIndex(event.nativeEvent, playableMasters.length);
+        const shortcut = masterShortcutIndex(event.nativeEvent, versions.length);
         if (shortcut !== null) {
           event.preventDefault();
-          switchMaster(playableMasters[shortcut]);
+          switchMaster(versions[shortcut]);
           setMenuOpen(false);
           return;
         }
@@ -757,6 +811,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
                 fullscreen button; whole-player fullscreen keeps the bar and the masters. */}
             <video
               ref={videoRef}
+              data-master-id={mixed ? activeMaster.id : undefined}
               className="video-player"
               data-media-save={visitor ? "surface" : undefined}
               draggable={visitor || undefined}
@@ -834,7 +889,8 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
               heldTime={userSwitch?.time ?? null}
               onSeek={seekTo}
               visible={controlsVisible}
-              masters={playableMasters}
+              masters={versions}
+              showMasterMenu={!mixed || viewing.fullscreen || viewing.immersive}
               activeMaster={activeMaster}
               hdrUnsupported={(master) => Boolean(capabilities && !capabilities.hdr && isHdrVideo(master))}
               onSelect={switchMaster}
@@ -847,6 +903,8 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
               onToggleFullscreen={() => void viewing.toggleFullscreen()}
             />
           </div>
+          {mixed && !viewing.fullscreen && !viewing.immersive ? <VersionPicker
+            versions={versions} activeId={activeMaster.id} onSelect={switchMaster} addMaster={addMaster} /> : null}
           <p className={styles.srOnly} role="status" aria-live="polite">
             {announcement}
           </p>
@@ -969,7 +1027,7 @@ export function MediaPlayer({ masters, poster, videoProjectId, addMaster }: Medi
               role="alert"
             >
               {/* Say what happened and what to do; the decoder's own message is the detail. */}
-              <p>{playableMasters.length > 1 ? "这个母版暂时无法播放。可以重试，或在播放器右下角的母版菜单里换一个。" : "这个母版暂时无法播放。可以重试。"}</p>
+              <p>{versions.length > 1 ? "这个版本暂时无法播放。可以重试，或切换到其他版本。" : "这个母版暂时无法播放。可以重试。"}</p>
               <p className="player-error-detail">{error}</p>
               {playbackState === "error" ? (
                 <button

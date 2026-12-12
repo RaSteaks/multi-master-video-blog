@@ -30,7 +30,7 @@ const RECORDER = () => {
   window.__works = () => [...document.querySelectorAll('[class*="artwork"] > [data-slide]')].map(slide => ({
     src: slide.querySelector("[data-work]").src, alpha: alpha(slide), fit: slide.dataset.fit,
   }));
-  window.__record = (ms, actions = []) => new Promise(resolve => {
+  window.__record = (ms, actions = [], from = "start") => new Promise(resolve => {
     const frames = [], todo = actions.map(action => ({ ...action })), t0 = document.timeline.currentTime;
     let since = null;
     // Time each sample by its frame (the animation timeline), not by when the callback ran.
@@ -47,7 +47,10 @@ const RECORDER = () => {
         s.action = action.do;
         q(action.do === "open" ? 'button[aria-label="展示作品"]' : 'button[aria-label="返回个人首页"]').click();
       }
-      if (document.timeline.currentTime - t0 < ms) requestAnimationFrame(tick); else resolve(frames);
+      // A cold entry may spend part of the recording waiting for the first
+      // image. Measure that animation from its first frame, bounded by the load timeout.
+      const elapsed = from === "mode" ? s.since ?? 0 : s.rel;
+      if (elapsed < ms && s.rel < 10000) requestAnimationFrame(tick); else resolve(frames);
     })();
   });
 };
@@ -93,24 +96,72 @@ async function main() {
       const page = await browser.newPage({ viewport: { width: 1280, height: 880 } });
       await page.addInitScript(RECORDER);
       const errors = [];
-      page.on("pageerror", error => errors.push(error.message));
+      let currentStep = "";
+      page.on("pageerror", error => errors.push(currentStep + ": " + error.message));
       const open = page.getByRole("button", { name: "展示作品", exact: true });
       const close = page.getByRole("button", { name: "返回个人首页", exact: true });
       const waitMode = mode => page.waitForFunction(mode => (document.documentElement.dataset.portfolio || "") === mode, mode, { timeout: 15000 });
       const notice = () => page.evaluate(() => [...document.querySelectorAll('span[role="status"]')].map(el => el.textContent).join("|"));
       const step = async (label, run) => {
+        currentStep = label;
         try { await run(); } catch (error) { error.message = `${name} · ${label}: ${error.message}`; throw error; }
       };
       try {
         await step("empty selection", async () => {
           const saved = settings.home_portfolio;
           settings.home_portfolio = null;
+          await page.setViewportSize({ width: 390, height: 560 });
           await page.goto(fixture.url, { waitUntil: "networkidle" });
           await page.waitForTimeout(1500);
           assert.ok(!(await notice()).includes("点头像看作品"), "no invitation without selected works");
+          const nativeScroll = async () => {
+            assert.equal(await open.getAttribute("aria-keyshortcuts"), null);
+            assert.ok(await page.evaluate(() => document.scrollingElement.scrollHeight > innerHeight));
+            await page.evaluate(() => scrollTo({ top: 0, behavior: "instant" }));
+            await page.mouse.move(4, 320);
+            await page.mouse.wheel(0, 120);
+            await page.waitForFunction(() => scrollY > 0);
+            await page.evaluate(() => scrollTo({ top: 0, behavior: "instant" }));
+            // WebKit needs the key held through the first native scroll frame.
+            await page.keyboard.down("ArrowDown");
+            await page.waitForFunction(() => scrollY > 0);
+            await page.keyboard.up("ArrowDown");
+            assert.equal(await open.getAttribute("aria-expanded"), "false");
+          };
+          await nativeScroll();
           await open.click();
           await page.getByText("暂无可展示的作品").waitFor();
           settings.home_portfolio = saved;
+          // A returning visitor still needs the availability check, even after seeing the hint.
+          await page.evaluate(() => sessionStorage.setItem("home-portfolio-hint", "1"));
+          await page.mouse.move(4, 320);
+          await page.route("**/api/home-portfolio", route => route.fulfill({ status: 503, json: {} }));
+          await page.reload({ waitUntil: "networkidle" });
+          await nativeScroll();
+          await page.unroute("**/api/home-portfolio");
+          await page.evaluate(() => dispatchEvent(new Event("online")));
+          await page.waitForFunction(() => document.querySelector('button[aria-label="展示作品"]').getAttribute("aria-keyshortcuts") === "ArrowDown");
+          await page.evaluate(() => sessionStorage.removeItem("home-portfolio-hint"));
+          await page.setViewportSize({ width: 1280, height: 880 });
+        });
+
+        await step("appearance settings retain their arrow keys and wheel scrolling", async () => {
+          await page.setViewportSize({ width: 1080, height: 520 });
+          await page.getByRole("button", { name: "外观设置", exact: true }).click();
+          const panel = page.getByRole("dialog", { name: "外观设置" });
+          await panel.getByRole("radio", { name: "液体流动" }).click();
+          const speed = panel.getByRole("slider", { name: "流动速度" });
+          const before = Number(await speed.inputValue());
+          await speed.press("ArrowDown");
+          assert.ok(Number(await speed.inputValue()) < before);
+          await speed.press("ArrowUp");
+          await panel.hover();
+          const top = await panel.evaluate(el => el.scrollTop);
+          await page.mouse.wheel(0, 170);
+          await page.waitForFunction(top => document.querySelector(".bg-control-panel").scrollTop > top, top);
+          assert.equal(await open.getAttribute("aria-expanded"), "false");
+          await panel.getByRole("button", { name: "关闭外观设置" }).click();
+          await page.setViewportSize({ width: 1280, height: 880 });
         });
 
         await step("album author picks save themselves", async () => {
@@ -162,7 +213,10 @@ async function main() {
           fixture.collections.album_photos.find(photo => photo.id === 4).published = false;
           assert.equal((await setLegacy()).status, 200);
           assert.deepEqual(await ids(), [1, 3], "a settings write preserves the saved picks");
-          assert.equal((await put(1, [4])).status, 400, "a draft photo cannot be selected");
+          const withDraft = await put(1, [1, 3, 4]);
+          assert.equal(withDraft.status, 200);
+          assert.deepEqual((await withDraft.json()).photoIds, [1, 3, 4], "author picks can retain a draft");
+          assert.deepEqual(await ids(), [1, 3], "visitors only see the published picks");
           assert.equal((await put(1, [5])).status, 400, "a photo in another album cannot be selected");
           assert.deepEqual(await ids(), [1, 3]);
           assert.equal(await box(2).isChecked(), false);
@@ -188,6 +242,18 @@ async function main() {
           await page.waitForFunction(() => [...document.querySelectorAll('span[role="status"]')].some(el => el.textContent === "点头像看作品"), null, { timeout: 5000 });
         });
 
+        await step("finish author setup", async () => {
+          const menu = page.locator(".author-menu");
+          const trigger = page.getByRole("button", { name: "工具", exact: true });
+          await trigger.click();
+          assert.equal(await menu.getByText(/^首页(作品)?展示$/).count(), 0);
+          // Playback is a visitor flow. Signing out stops author task polling across reloads
+          // while the remembered device still exposes the real tool menu for keyboard checks.
+          await menu.getByRole("button", { name: "退出", exact: true }).click();
+          await menu.getByRole("button", { name: "作者登录", exact: true }).waitFor();
+          await trigger.click();
+        });
+
         let start, film0, filmScroll0;
         await step("pointer entry geometry", async () => {
           await page.evaluate(() => document.querySelector(".contact-strip")?.scrollBy({ left: -60, behavior: "instant" }));
@@ -196,7 +262,7 @@ async function main() {
           film0 = before.film; filmScroll0 = before.filmScroll;
           const c0 = center(before.coll);
           const C = [start.x + start.width / 2, start.y + start.height / 2];
-          const recording = page.evaluate(() => window.__record(1600));
+          const recording = page.evaluate(() => window.__record(1600, [], "mode"));
           await open.click();
           const frames = (await recording).filter(f => f.mode);
           assert.equal(frames.at(-1).mode, "showing");
@@ -445,11 +511,56 @@ async function main() {
           await close.click(); await waitMode("");
         });
 
+        await step("directional keys take priority over the calendar and menu", async () => {
+          async function enterFrom(control) {
+            await control.focus();
+            // A bubbling shortcut could still open the works after the widget moved focus.
+            // Observe the first focus transfer, before the native dialog takes over.
+            const transfer = await control.evaluateHandle(el => {
+              const result = { movedWithinWidget: false };
+              el.addEventListener("blur", event => {
+                result.movedWithinWidget = Boolean(event.relatedTarget?.closest("[data-day], .action-menu-item"));
+              }, { once: true });
+              return result;
+            });
+            await page.keyboard.down("ArrowDown");
+            await page.keyboard.down("ArrowDown");
+            await waitMode("showing");
+            assert.equal((await transfer.jsonValue()).movedWithinWidget, false);
+            await transfer.dispose();
+            await page.keyboard.up("ArrowDown");
+            await page.keyboard.press("ArrowUp");
+            await waitMode("");
+          }
+          const day = page.locator('button[data-day="14"]');
+          await day.press("ArrowUp");
+          assert.equal(await page.locator('button[data-day="13"]').evaluate(el => document.activeElement === el), true,
+            "the calendar still handles ArrowUp on the homepage");
+          await enterFrom(day);
+          await page.getByRole("button", { name: "工具", exact: true }).click();
+          await enterFrom(page.locator(".author-menu .action-menu-item").first());
+        });
+
+        await step("vertical trackpad gestures and inertia", async () => {
+          const wheel = (target, deltas) => target.evaluate((el, samples) => samples.map(([deltaX, deltaY, ctrlKey = false]) => {
+            const event = new WheelEvent("wheel", { deltaX, deltaY, ctrlKey, bubbles: true, cancelable: true });
+            return el.dispatchEvent(event);
+          }), deltas);
+          const strip = page.locator(".contact-strip");
+          assert.deepEqual(await wheel(strip, [[0, 8, true]]), [true], "pinch zoom stays native");
+          assert.deepEqual(await wheel(strip, [[14, 2], [0, 1]]), [true, true], "horizontal scrolling and its tail stay native");
+          await page.waitForTimeout(250); // Lift the fingers before starting a new vertical gesture.
+          assert.deepEqual(await wheel(strip, [[1, 4], [0, 3], [0, -1]]), [false, false, false]);
+          await waitMode("showing");
+          assert.deepEqual(await wheel(close, [[0, -5], [0, -3], [0, 1]]), [false, false, false]);
+          await waitMode("");
+        });
+
         await step("scroll lock", async () => {
           await page.setViewportSize({ width: 390, height: 560 });
           await page.goto(fixture.url, { waitUntil: "networkidle" });
           await page.evaluate(() => scrollTo({ top: 0, behavior: "instant" }));
-          await open.click(); await waitMode("showing");
+          await page.mouse.move(200, 400); await page.mouse.wheel(0, 120); await waitMode("showing");
           await page.mouse.move(200, 400); await page.mouse.wheel(0, 300); await page.waitForTimeout(400);
           assert.equal(await page.evaluate(() => scrollY), 0, "the page does not scroll under the works");
           const cover = await page.evaluate(() => { const r = document.querySelector('[class*="artwork"]').getBoundingClientRect(); return [r.left, r.top, r.right - innerWidth, r.bottom - innerHeight]; });
@@ -471,8 +582,27 @@ async function main() {
           await page.setViewportSize({ width: 390, height: 560 });
           await page.waitForFunction(() => window.__works()[0]?.fit === "whole");
           await close.click(); await waitMode("");
-          await page.mouse.wheel(0, 300); await page.waitForTimeout(600);
-          assert.ok(await page.evaluate(() => scrollY) > 0, "scrolling works again after the return");
+          const offset = await page.evaluate(() => {
+            scrollTo({ top: (document.scrollingElement.scrollHeight - innerHeight) / 2, behavior: "instant" });
+            return scrollY;
+          });
+          assert.ok(offset > 0, "the short homepage has more than one screen");
+          await page.mouse.move(200, 400); await page.mouse.wheel(0, 120); await waitMode("showing");
+          await page.mouse.wheel(0, -120); await waitMode("");
+          assert.equal(await page.evaluate(() => scrollY), offset, "wheel navigation restores the entry position");
+          const bottom = await page.evaluate(() => {
+            scrollTo({ top: document.scrollingElement.scrollHeight, behavior: "instant" });
+            return scrollY;
+          });
+          assert.ok(bottom > offset);
+          await page.keyboard.press("ArrowDown"); await waitMode("showing");
+          await page.keyboard.down("ArrowUp"); await waitMode("");
+          await page.keyboard.down("ArrowUp"); await page.keyboard.up("ArrowUp");
+          await page.waitForTimeout(250);
+          assert.equal(await page.evaluate(() => scrollY), bottom, "a held return key does not scroll the restored page");
+          // Use a real wheel to check the scroll lock was released in both engines.
+          await page.mouse.move(4, 320); await page.mouse.wheel(0, -120);
+          await page.waitForFunction(bottom => scrollY < bottom, bottom);
         });
 
         await step("scrolled phone and rotation", async () => {
@@ -555,9 +685,6 @@ async function main() {
           assert.equal(await open.getAttribute("aria-busy"), null);
           await page.unrouteAll({ behavior: "wait" });
         });
-        const authorMenu = page.getByRole("button", { name: "工具", exact: true });
-        await authorMenu.click();
-        assert.equal(await page.locator(".author-menu").getByText(/^首页(作品)?展示$/).count(), 0);
         assert.deepEqual(errors, []);
         results.push(name);
       } catch (error) {
@@ -587,14 +714,18 @@ async function main() {
     assert.equal(editor.status, 200);
 
     await fs.writeFile(path.join(fixture.output, "report.json"), JSON.stringify({ passed: results, checks: [
-      "No invitation for an empty selection", "Album author multi-select in both workspaces, legacy defaults, cancel, retry, empty selection and explicit save",
+      "No invitation for an empty selection, native scrolling on empty or unavailable feeds and shortcut recovery on reconnect", "Album author multi-select in both workspaces, legacy defaults, cancel, retry, empty selection and explicit save",
       "Avatar, proportional travel and film strip geometry sampled every frame during real playback",
       "Two shuffled rounds without neighbouring repeats", "Exit freezes the dissolve mix; single film overshoot on return",
       "Re-entry starts on the prepared work without waiting", "Continuous reversal during entry and return", "Rapid click parity",
       "Pointer entries draw no keyboard ring; keyboard entries do", "Tab containment and repeated Escape keep the glass avatar",
       "Withdrawing the last static work closes the show", "Unpublished and deselected works leave a running show",
       "Feed failures hold the current work until recovery",
-      "Scroll lock and full-viewport works", "Rotation keeps the glass on the avatar and returns without a jump",
+      "Appearance settings keep native slider keys and panel scrolling while the portfolio is available",
+      "Arrow keys open from the contribution calendar and open menu before either moves focus",
+      "One switch per vertical trackpad gesture, with native horizontal scrolling and pinch zoom",
+      "Vertical navigation from the top, middle and bottom of a short viewport and return to the entry position",
+      "Rotation keeps the glass on the avatar and returns without a jump",
       "Reduced motion and keyboard focus restoration", "Cancel slow first load; wait announced",
       "Unpublished selected album filtered; hand-edited settings sanitized",
     ] }, null, 2));

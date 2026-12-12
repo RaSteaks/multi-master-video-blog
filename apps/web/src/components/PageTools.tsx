@@ -65,8 +65,12 @@ export function PageTools() {
 
   function copy(timed = false) {
     const url = new URL(location.href);
-    if (timed) url.searchParams.set("t", String(Math.floor(document.querySelector<HTMLVideoElement>(".player-shell video")?.currentTime || 0)));
-    else url.searchParams.delete("t");
+    const player = timed ? document.querySelector<HTMLVideoElement>(".player-shell video") : null;
+    if (video) url.searchParams.delete("master");
+    if (player) {
+      url.searchParams.set("t", String(Math.floor(player.currentTime)));
+      if (player.dataset.masterId) url.searchParams.set("master", player.dataset.masterId);
+    } else url.searchParams.delete("t");
     if (!navigator.clipboard?.writeText) { setNotice("复制失败，请从地址栏复制链接。"); return; }
     void navigator.clipboard.writeText(url.href).then(() => setNotice("已复制"))
       .catch(() => setNotice("复制失败，请从地址栏复制链接。"));

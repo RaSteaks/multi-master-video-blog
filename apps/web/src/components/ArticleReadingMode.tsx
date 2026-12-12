@@ -1,7 +1,7 @@
 "use client";
 
 import { createContext, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { cancelReadingScroll, readingLine } from "@/lib/reading-scroll";
+import { articleFragmentId, cancelReadingScroll, readingLine } from "@/lib/reading-scroll";
 import { usePageTool } from "@/lib/page-tools-registry";
 import { TitlePhrases } from "./TitlePhrases";
 
@@ -67,16 +67,20 @@ function positionAnchor(root: HTMLElement, scroller: HTMLElement | null) {
   let anchor: HTMLElement | undefined;
   let top = -Infinity;
   let height = 0;
-  for (const node of body.querySelectorAll<HTMLElement>("[data-fingerprint][id]")) {
+  // Lists have a single shareable ID. Inside a pair, use the paragraph's own
+  // height even when its first line coincides with the start of the list.
+  const anchors = body.querySelectorAll<HTMLElement>('[data-fingerprint][id], [data-pair-layout="blocks"] > [data-pair-role]');
+  for (const node of anchors) {
     if (node.closest("[hidden]")) continue;
     const box = node.getBoundingClientRect();
+    if (!box.height || box.top > line + 1 || box.top < top) continue;
+    if (!node.hasAttribute("data-fingerprint") && box.bottom < line) continue;
     // Parallel blocks can start together; the taller one still contains the
     // reading line after its shorter neighbour has ended.
-    if (box.height && box.top <= line + 1 && (box.top > top || (box.top === top && box.height > height))) {
-      anchor = node;
-      top = box.top;
-      height = box.height;
-    }
+    if (box.top === top && !anchor?.contains(node) && box.height <= height) continue;
+    anchor = node;
+    top = box.top;
+    height = box.height;
   }
   if (!anchor) return;
   const node = anchor;
@@ -129,9 +133,7 @@ export function ArticleReader({ children, languages, articleKey, revision, class
     }
     function fragment() {
       if (!location.hash || preview) return;
-      let id = location.hash.slice(1);
-      try { id = decodeURIComponent(id); } catch { /* Literal percent in an id. */ }
-      const target = document.getElementById(id);
+      const target = document.getElementById(articleFragmentId(location.hash));
       if (target && scope.contains(target) && revealArticleTarget(target)) target.scrollIntoView({ behavior: "instant" });
     }
     const folds = Array.from(scope.querySelectorAll<HTMLDetailsElement>("details[data-reading-fold]"));
@@ -194,11 +196,17 @@ export function ArticleReader({ children, languages, articleKey, revision, class
   } : null, [controls, preview]);
   usePageTool(tool);
   return <Mode.Provider value={controls}><div ref={root} className={className} data-reading-languages={signature} suppressHydrationWarning>
-    {/* A streamed App Router page arrives in a hidden React segment. With no JS
-        its reveal instruction cannot run; expose the delivered article and retire the skeleton. */}
+    {/* Without the React reveal scripts, late segments stay at the end of the
+        document. Show the article, count and navigation there, without the
+        pending placeholders or the inline separator on a detached count. */}
     {!preview && <noscript><style>{`
-      body > div[hidden]:has([data-reading-languages]) { display: block !important; }
+      body > div[hidden]:has([data-reading-languages], [data-article-views], .article-neighbours) { display: block !important; }
       @supports not selector(:has(*)) { body > div[hidden][id^="S:"] { display: block !important; } }
+      body > div[hidden] > :is([data-article-views], .article-neighbours) {
+        position: relative; z-index: 1; width: min(780px, calc(100% - 40px)); margin: 0 auto 32px;
+      }
+      body > div[hidden] > [data-article-views] { display: block; }
+      body > div[hidden] > [data-views-separator], [data-views-pending],
       [data-route-loading], .reading-language { display: none !important; }
     `}</style></noscript>}
     {signature && !preview ? <script dangerouslySetInnerHTML={{ __html: bootstrap }} /> : null}

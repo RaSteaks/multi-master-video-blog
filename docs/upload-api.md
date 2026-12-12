@@ -18,6 +18,46 @@ Nginx should expose the API through:
 
 Do not expose `8060` directly to the public internet.
 
+## Video versions and storage targets
+
+For an existing installation run `node scripts/setup-directus-schema.cjs --video-versions-only`
+against the intended CMS before updating the API and Web services. Full schema setup and
+`--upgrade-only` also apply this change. It adds `video_masters.storage_target`, makes
+`hls_url` nullable for embeds and adds the Bilibili processing mode. Existing HLS URLs
+and default versions remain unchanged.
+
+All three upload routes below accept the same upload credentials or author session as
+resumable uploads. Paths are relative to the public `/api` prefix.
+
+- `POST /uploads/video-links` accepts multipart `url`, `label`, `isDefault`, optional
+  `notes`, and either `projectId` or new-project metadata including `title`, `slug`,
+  `published` and an optional `cover`. A matching slug appends to the existing project.
+  A duplicate label returns 409. The API stores a canonical Bilibili BV page in
+  `file_url` with optional `cid` or `p` and start time `t`. It never downloads the video.
+  Only the official player is embedded. Private/unavailable videos and platform restrictions
+  can still prevent playback. A valid link has no HLS or FFprobe verification claim.
+- `GET /uploads/video-targets` returns configured IDs in default-first order. Local disk
+  is always available. The existing OSS configuration enables `oss` as the default.
+  Set `VIDEO_NAS_ROOT` in the API environment to add `nas`. The endpoint never returns
+  mount paths or storage credentials.
+- `PUT /uploads/video-sessions/:id` and legacy `POST /uploads/videos` accept the optional
+  field `storageTargetId`. New resumable sessions persist the selection. The original,
+  HLS, verification report and paired or generated SDR use the selected target. Covers
+  and the CMS metadata archive still use the shared content storage policy.
+
+For NAS storage, mount the share on the API host and create a dedicated subdirectory
+on the share, e.g. `/mnt/studio/video-blog`. Give the API user read/write access and
+set `VIDEO_NAS_ROOT=/mnt/studio/video-blog`. Keep it separate from public media,
+film scans and upload staging. Use a subdirectory absent from the unmounted host
+filesystem. Do not place other files or symlinks in this directory. With Docker,
+bind-mount this directory into the API container only and set the container path in
+the API environment. Restart the API after configuration changes.
+
+File reception and FFmpeg still run on the API host. NAS outputs go directly to the
+mounted directory. URLs under `/media/_nas/<slug>/...` keep the same CMS access checks
+and byte-range support. Keep the mount available for existing playback. Successful NAS
+publication releases the receive spool. A missing NAS is never redirected to OSS.
+
 ## Resumable browser uploads
 
 The video form uses a durable upload session. Each file is transferred sequentially
@@ -205,7 +245,7 @@ The video API streams bounded multipart uploads (two 8 MiB parts at a time) and
 supplies Content-MD5 on each PUT/part so OSS validates transferred bytes. Each
 file's size and SHA-256 metadata are confirmed through HEAD before CMS publication.
 Segments precede playlists. Conflicting immutable objects are never overwritten.
-The original source/package, HLS tree including verification reports, and successful
+For the OSS target, the original source/package, HLS tree including verification reports, and successful
 manual/automatic SDR renditions are uploaded. Original `/media/...` URLs retain
 CMS publication/author checks, Range, HEAD and conditional requests. Keep the
 bucket private; playback still passes through the API.

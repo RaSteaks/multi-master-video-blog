@@ -180,6 +180,58 @@ async function verifyPost(browser, engine, base, width, screenshots) {
   } finally { await ctx.close(); }
 }
 
+async function verifyPairedNavigation(browser, base) {
+  const page = await browser.newPage({ viewport: {width:1280,height:900}, reducedMotion:"reduce" });
+  try {
+    page.on("pageerror", error => report.errors.push(error.message));
+    await page.goto(base + "/posts/paired-sections");
+    await page.locator("[data-reading-ready]").waitFor();
+    const links = page.locator(".article-toc a[data-toc-id]");
+    const ticks = page.getByRole("navigation", { name:"阅读进度章节" }).locator("a");
+    assert.equal(await role(page), "translation");
+    const second = links.nth(1);
+    assert.match(await second.innerText(), /我们在最后一站/);
+    assert.equal(await ticks.nth(1).getAttribute("href"), await second.getAttribute("href"));
+    await second.click();
+    const focused = () => page.evaluate(() => document.activeElement.id);
+    const target = link => link.evaluate(a => decodeURIComponent(a.hash.slice(1)));
+    assert.equal(await focused(), await target(second));
+    assert.equal(await page.evaluate(() => document.activeElement.lang.split("-")[0]), "zh");
+    await page.keyboard.press("j");
+    assert.equal(await focused(), await target(links.nth(2)));
+    await page.keyboard.press("k");
+    assert.equal(await focused(), await target(second));
+    assert.equal(await role(page), "translation");
+    await page.locator('.article-meta input[value="original"]').evaluate(el => el.click());
+    assert.match(await second.innerText(), /We left the train/);
+    await ticks.nth(1).click();
+    await page.waitForFunction(() => location.hash === document.querySelectorAll(".article-toc a[data-toc-id]")[1].hash);
+    assert.equal(await role(page), "original");
+    ok("Generated sections, ticks and keyboard navigation follow the selected language");
+
+    // Vary the lengths in opposite directions so preserving the fraction of
+    // the entire list would land several entries away from the current pair.
+    await page.setViewportSize({width:390,height:844});
+    await page.goto(base + "/posts/paired-list");
+    await page.locator("[data-reading-ready]").waitFor();
+    assert.equal(await role(page), "original");
+    const pair = page.locator('article li [data-pair-layout="blocks"]').nth(4);
+    const line = await pair.locator('[data-pair-role="original"]').evaluate(el => {
+      const line = parseFloat(getComputedStyle(document.querySelector("article h2")).scrollMarginTop);
+      const box = el.getBoundingClientRect();
+      scrollTo({top: scrollY + box.top + box.height / 2 - line, behavior:"instant"});
+      return line;
+    });
+    await page.locator('.article-meta input[value="translation"]').evaluate(el => el.click());
+    const fraction = await pair.locator('[data-pair-role="translation"]').evaluate((el, line) => {
+      const box = el.getBoundingClientRect();
+      return (line - box.top) / box.height;
+    }, line);
+    assert.ok(Math.abs(fraction - .5) < .05, "same list entry and paragraph fraction: " + fraction);
+    ok("Language switching keeps the reader halfway through the fifth list item");
+  } finally { await page.close(); }
+}
+
 async function verifyFallback(browser, base) {
   const ctx = await browser.newContext({ viewport: {width:390,height:844} });
   try {
@@ -286,14 +338,21 @@ async function verifyEditor(browser, fixture) {
     assert.equal(draft.published, false);
     // The browser serializes string fields in multipart/form-data with CRLF.
     assert.equal(draft.content, marker.replaceAll("\n", "\r\n"));
-    const content = marker + "正文。";
+    const content = marker + "我在海边\n看见了潮汐。";
     await editor.fill(content);
+    const paragraph = preview.locator(".markdown-flow p").first();
+    await paragraph.waitFor();
+    const previewId = await paragraph.getAttribute("id");
     const published = page.waitForResponse(res => res.url().endsWith("/api/articles") && res.request().method() === "POST");
     await publish.click();
     assert.ok((await published).ok());
     const post = fixture.collections.posts.find(post => post.id === draft.id);
     assert.equal(post.published, true);
     assert.equal(post.content, content.replaceAll("\n", "\r\n"));
+    await page.goto(fixture.url + "/posts/" + slug);
+    const publishedParagraph = page.locator("article.markdown-body p").first();
+    assert.equal(await publishedParagraph.innerText(), "我在海边看见了潮汐。");
+    assert.equal(await publishedParagraph.getAttribute("id"), previewId);
     ok("Marker-only drafts round-trip, both publishing checks require a body, and publication preserves the directive");
   } finally { await page.close(); }
 }
@@ -303,6 +362,13 @@ async function verifyEditor(browser, fixture) {
   const fixture = await startFixture({name:"article-reading-modes", production:true, cmsPort:18671,apiPort:18672,webPort:13671});
   try {
     fixture.collections.posts.push({...fixture.collections.posts[0], id:55,slug:"coastal-reading",title,content:source});
+    const en = "We left the train at the last station and waited for the next boat. ";
+    const zh = "我们在最后一站下了火车，走到码头，等候下一艘进港的小船。";
+    fixture.collections.posts.push({...fixture.collections.posts[0], id:57, slug:"paired-sections",
+      content:Array.from({length:8}, (_, i) => i + " " + en.repeat(8) + "\n\n" + i + " " + zh.repeat(8)).join("\n\n")});
+    fixture.collections.posts.push({...fixture.collections.posts[0], id:58, slug:"paired-list",
+      content:"## Notebook\n\n" + Array.from({length:10}, (_, i) =>
+        "- " + i + " " + en.repeat(i < 5 ? 3 : 6) + "\n\n  " + i + " " + zh.repeat(i < 5 ? 6 : 3)).join("\n\n")});
     const table = "| 中文 | English |\n|---|---|\n" + Array.from({length:5}, (_,i) => `| <a id="term-${i}">海岸</a> | Coast |`).join("\n");
     fixture.collections.posts.push({...fixture.collections.posts[0], id:56,slug:"diagram-reading",title:"Diagram",
       content:"- [Image](#image)\n- [End](#end)\n\n## Image\n\n![图](/diagram.svg)\n\n" + table + "\n\n## End\n\n" +
@@ -313,6 +379,7 @@ async function verifyEditor(browser, fixture) {
       const browser = await engine.launch({headless:true});
       try {
         for (const width of engine === webkit ? [1440,1920,390] : [1440]) await verifyPost(browser, engine.name(), fixture.url, width, engine === webkit);
+        await verifyPairedNavigation(browser, fixture.url);
         if (engine === webkit) {
           await verifyFallback(browser, fixture.url);
           await verifyEditor(browser, fixture);

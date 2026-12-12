@@ -1,6 +1,6 @@
 # 海边的观察手记 / Notes from the shore
 
-> Before we started recording, we waited for the first boat to cross the harbour.[^boat]
+> Before we started recording, we waited for the first boat to cross the harbour.[^小船]
 
 开机之前，我们先在堤岸上等候，直到第一艘小船横穿港口。
 
@@ -34,5 +34,5 @@
 | --- | --- | --- | --- | --- | --- |
 | The morning crossing<br>清晨的航行 | The lighthouse<br>灯塔 | Before sunrise<br>日出之前 | To the east<br>向东 | On the shore<br>岸边 | At low tide<br>低潮 |
 
-[^boat]: 这是当天记录到的第一艘小船。我们记下了它经过的时间，方便稍后把影像和手写笔记对应起来。
+[^小船]: 这是当天记录到的第一艘小船。我们记下了它经过的时间，方便稍后把影像和手写笔记对应起来。
 [^tide]: 水位以堤岸最低的一个台阶为参照，每次观察都使用同一位置。

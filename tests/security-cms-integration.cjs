@@ -159,6 +159,12 @@ async function port() {
     const project = await request("/items/video_projects", "POST", { title: "Video fixture", slug: "film", published: true });
     await request("/items/video_masters", "POST", { project_id: project.id, label: "SDR", type: "sdr",
       hls_url: "/media/film/sdr/v1/master.m3u8", status: "ready", verification_status: "ready", is_default: true });
+    // Exercise the legacy NOT NULL upgrade with an existing published HLS version.
+    await request("/fields/video_masters/hls_url", "PATCH", { meta: { required: true }, schema: { is_nullable: false } });
+    await command("video-versions-upgrade", [path.join(root, "scripts/setup-directus-schema.cjs"), "--video-versions-only"]);
+    const hlsField = await request("/fields/video_masters/hls_url");
+    assert.equal(hlsField.schema.is_nullable, true);
+    assert.equal(hlsField.meta.required, false);
     const media = path.join(dir, "media"); await fsp.mkdir(path.join(media, "film/sdr/v1"), { recursive: true });
     await fsp.writeFile(path.join(media, "film/sdr/v1/master.m3u8"), "#EXTM3U\n");
     const apiChild = start("api", [path.join(root, "apps/api/src/server.cjs")], { PORT: String(apiPort),
@@ -171,6 +177,26 @@ async function port() {
     assert.equal((await fetch(cms + `/assets/${file.id}`)).status, 403);
     checks.push("Anonymous CMS collections/files denied; public health is minimal");
     const headers = { Authorization: "Bearer fixture-upload" };
+    const link = new FormData();
+    link.set("projectId", String(project.id));
+    link.set("label", "公开版");
+    link.set("url", "https://www.bilibili.com.evil.invalid/video/BV1B7411m7LV");
+    const register = () => fetch(api + "/uploads/video-links", { method: "POST", headers, body: link });
+    assert.equal((await fetch(api + "/uploads/video-links", { method: "POST", body: link })).status, 401);
+    assert.equal((await register()).status, 400);
+    link.set("url", "www.bilibili.com/video/BV1B7411m7LV/?p=2&t=16&spm_id_from=share");
+    const registered = await register();
+    assert.equal(registered.status, 201, await registered.text());
+    assert.equal((await register()).status, 409);
+    const versions = await request("/items/video_masters?sort=id");
+    assert.equal(versions.length, 2);
+    assert.equal(versions[0].hls_url, "/media/film/sdr/v1/master.m3u8");
+    assert.equal(versions[0].is_default, 1); // SQLite stores Directus booleans as integers.
+    assert.equal(versions[1].file_url, "https://www.bilibili.com/video/BV1B7411m7LV/?p=2&t=16");
+    assert.equal(versions[1].hls_url, null);
+    assert.equal(versions[1].verification_status, null);
+    assert.equal(versions[1].processing_mode, "bilibili");
+    checks.push("Existing HLS survives the schema upgrade; authorized, canonical Bilibili versions need no HLS");
     const listing = await (await fetch(api + "/albums/manage", { headers })).json();
     assert.equal(listing.albums[0].photoCount, 1); assert.equal(listing.albums[0].photos.length, 0);
     const detail = await (await fetch(api + `/albums/${album.id}/manage`, { headers })).json();

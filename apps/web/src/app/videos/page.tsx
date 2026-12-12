@@ -21,7 +21,7 @@ export default async function VideosPage({
 
   return (
     <main className="shell page-stack">
-      <ListHeader title="视频与作品集" lead="同一作品的多个母版，切换对比。" />
+      <ListHeader title="视频与作品集" lead="切换同一作品的不同播放版本。" />
 
       {videos.length > 0 ? (
         <SortableGrid section="videos" label="视频作品" className="content-grid"
@@ -38,7 +38,7 @@ export default async function VideosPage({
                 className="content-card"
                 data-coverless={cover ? undefined : ""}
                 href={`/videos/${video.slug}`}
-                aria-label={`${video.title}，${masterCount ? `${masterCount} 个母版：${formats.join("、")}` : video.masters?.length ? "母版处理中" : "还没有母版"}`}
+                aria-label={`${video.title}，${masterCount ? `${masterCount} 个版本：${formats.join("、")}` : video.masters?.length ? "版本处理中" : "还没有版本"}`}
               >
                 <MediaCard
                   morphTitle

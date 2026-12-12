@@ -302,13 +302,30 @@ Public PageTools no longer contain login/upload actions. The author icon lives
 beside Appearance (home: to its left), and the global file-drop layer is enabled
 only with a valid session. Page management affordances use the same device hint.
 
-The homepage has one fixed laboratory link to `/project`, so project edits never
-need to invalidate it. Failed CMS reads propagate to ISR, which retains the last
-successful homepage. A cold build requires a reachable CMS. `CMS_RUNTIME_ONLY=true` continues to opt deployments into runtime
-rendering intentionally; normal builds with positive cache revalidation retain a
-static homepage. `node tests/phase6-cache.cjs` verifies a production build, failed
-CMS revalidation retaining good data, and recovery after project invalidation.
-The former home upload-link environment overrides are removed.
+The home profile and navigation stream independently of the three collection
+counts. With `CMS_RUNTIME_ONLY=true`, an unavailable count falls back to its
+last successful total in the Web process when caching is enabled, or a dash if
+none is available. Normal builds with positive revalidation require a reachable
+CMS for the static homepage. Failed background regeneration preserves the last
+successful page even after Web restarts. Article counters and neighbouring
+links stream separately from the text.
+
+The contact strip includes laboratory projects. After deploying Web, update
+the Directus Flows with `node scripts/setup-revalidate-flows.cjs` from the
+repository root. For an external configuration set `CMS_ENV_FILE` and
+`WEB_ENV_FILE` to the CMS and Web environment files. The installer expects
+the CMS on loopback port 8055 and uses port 3000 for Web callbacks from the CMS.
+On separate hosts or networks, configure a private reachable callback instead.
+The installer adds missing create, update and delete Flows for the collections
+in `shared/revalidate-collections.json`. Check existing Flows separately because
+same-name entries are left unchanged. Upgrading the original five collections
+adds nine Flows for external sites, video masters and photo renditions.
+
+Project and rendition changes, deletes and updates carrying a publication
+flag expire affected reads on the next request. Other edits may refresh in
+the background. Keep a short TTL as fallback if events are unavailable.
+`node tests/phase6-cache.cjs` verifies streaming, warm-cache recovery and
+the first response after a project is published or withdrawn.
 
 Whole-player fullscreen retains master controls. Standard native-video fullscreen
 is promoted to the whole player when the browser permits; Firefox's stacked
@@ -330,10 +347,19 @@ hints and cross-window logout regressions. It uses a disposable persistent WebKi
 profile; `AUTHOR_BROWSER=firefox` selects Firefox. Evidence is saved under
 `test-results/author-session-<browser>`.
 
-API process termination revokes every author session. Manager saves token
-settings before restarting the API: if it reports `restartOk: false`, confirm
-the old process has stopped before treating all sessions as revoked. Signing
-out revokes only the current browser session (shared by its tabs).
+API process termination revokes every author session. Signing out revokes only
+the current browser session (shared by its tabs).
+
+Deploy the API and Manager together for publishing credential rotation.
+Manager displays fingerprints of saved settings. It checks both credential
+scopes and the article sharing mode on the loopback API after a restart.
+To stop sharing the upload token, enter an independent article token in the
+same save. Manager rejects an incomplete change before writing or restarting.
+Only a verified response confirms activation. A failed restart or an older
+API returns a failed operation while the file remains saved. Check the
+running unit and its environment before treating old credentials as revoked.
+On Windows, remove inherited token overrides at their source before editing
+`apps/api/.env` through Manager. New files use private permissions on Unix.
 
 For proxied browser login, enable `TRUST_PROXY=true` only while the API is
 private. Nginx must overwrite `X-Forwarded-Host` (including the public port)

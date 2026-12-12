@@ -2,11 +2,12 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { parseEnv } = require("node:util");
+const collectionTags = require("../shared/revalidate-collections.json");
 const root = path.resolve(__dirname, "..");
-const env = (p) => parseEnv(fs.readFileSync(path.join(root, p), "utf8"));
+const env = (p) => parseEnv(fs.readFileSync(path.resolve(root, p), "utf8"));
 async function main() {
-  const cms = env("apps/cms/directus/.env");
-  const web = env("apps/web/.env.production.local");
+  const cms = env(process.env.CMS_ENV_FILE || "apps/cms/directus/.env");
+  const web = env(process.env.WEB_ENV_FILE || "apps/web/.env.production.local");
   if (!web.REVALIDATE_SECRET) throw new Error("Production REVALIDATE_SECRET is required");
   const base = "http://127.0.0.1:8055";
   let token;
@@ -20,7 +21,7 @@ async function main() {
   }
   token = (await request("/auth/login", "POST", { email: cms.ADMIN_EMAIL, password: cms.ADMIN_PASSWORD })).access_token;
   const existing = await request("/flows?fields=id,name&limit=-1");
-  for (const collection of ["posts", "video_projects", "albums", "album_photos", "site_settings"]) {
+  for (const collection of Object.keys(collectionTags)) {
     for (const action of ["create", "update", "delete"]) {
       const name = "Web cache: " + collection + ":" + action;
       let flow = existing.find((f) => f.name === name);

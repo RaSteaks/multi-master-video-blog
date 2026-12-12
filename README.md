@@ -256,7 +256,9 @@ npm run manager                # 启动本地服务管理面板
 
 ## 首页作品展示
 
-作者在相簿的管理工作区（`/albums/<slug>?manage`）勾选照片左下角的「首页」开关，勾选即保存，可在顶部撤销。「整本展示」会自动包含之后新发布的作品；「全部移出首页」让本簿退出首页轮播。已有整本配置首次打开时默认全选，现有停留时间和构图焦点继续生效。访客点头像观看：头像变成玻璃后停靠在左下角，旁边显示作品说明、相簿名和倒计时；点玻璃头像或按 Esc 返回。
+作者在相簿的管理工作区（`/albums/<slug>?manage`）勾选照片左下角的「首页」开关，勾选即保存，可在顶部撤销。「整本展示」会自动包含之后新发布的作品；「全部移出首页」让本簿退出首页轮播。已有整本配置首次打开时默认全选，现有停留时间和构图焦点继续生效。
+
+访客可以点击首页头像打开作品。确认有作品可展示后，也可以用触控板或鼠标滚轮向下滚动，或按 ↓ 从当前位置进入，包括首页超过一屏时。此时即使焦点在贡献日历或已打开的工具菜单里，↓ 也优先打开作品。作品列表为空、还在读取或读取失败时，滚轮和 ↓ 保留原有功能，点击头像可以重试。头像变成玻璃后停靠在左下角，旁边显示作品说明、相簿名和倒计时。向上滚动、按 ↑ 或 Esc，或点击玻璃头像，即可返回首页。
 
 已有部署更新本版本时，先在目标 CMS 执行 `node scripts/setup-directus-schema.cjs --upgrade-only`，再切换 API 和 Web。已有相簿结构的实例也可用 `--home-portfolio-only` 单独安装首页设置、选片所需的照片版本字段和展示图预设。API 服务账号需能读写首页设置并读取相簿、照片及版本字段。详见[首页作品展示方案](docs/home-portfolio-plan.md)。
 
@@ -281,21 +283,14 @@ npm run manager                # 启动本地服务管理面板
 
 ## 视频上传与播放流程
 
-```
-① /upload 页面  ──▶  输入令牌 + 元数据，选择视频文件或 DV Master Package
-         │
-         ▼
-② Upload API    ──▶  保存到 media/  ──▶  调用 FFmpeg 生成 HLS + 提取技术元数据
-         │
-         ▼
-③ Directus CMS  ──▶  写入 video_projects + video_masters
-         │
-         ▼
-④ 前端详情页    ──▶  读取 Directus 数据  ──▶  Shaka Player 播放 HLS
-         │
-         ▼
-⑤ 播放器        ──▶  用户切换 SDR / HDR10 / HLG / Dolby Vision / Custom 母版
-```
+在 `/upload` 新建作品或为已有作品添加版本，输入上传令牌或使用作者会话。
+
+- **Bilibili 链接**。粘贴 BV 视频页地址，确认分 P、起播时间和版本名称，按需预览后保存。本站通过官方播放器嵌入视频，无需下载或转码。
+- **上传文件**。选择视频、母版包或已验证的 HLS 包，再选择本地磁盘、已启用的 OSS 或挂载的 NAS。API 执行 FFmpeg / FFprobe 处理与校验，同一任务的原片、HLS 及 SDR 版本使用相同目标。封面沿用 CMS 文件存储。
+
+两种方式共用 `video_projects` 和 `video_masters`。播放页按版本名称切换，保留现有 HLS 母版间的进度同步。切入或离开平台播放器时无法同步进度。
+
+已有部署更新前，在目标 CMS 环境运行 `node scripts/setup-directus-schema.cjs --video-versions-only`。NAS 可在 API 环境文件设置 `VIDEO_NAS_ROOT=/mnt/studio/video-blog`，指向挂载点下已存在的独立可写子目录。详见[存储目标与升级说明](docs/upload-api.md#video-versions-and-storage-targets)。
 
 ---
 

@@ -1,6 +1,6 @@
 import type { Element, Root } from "hast";
 import { EXIT, SKIP, visit } from "unist-util-visit";
-import { articleBlockText, articleOutline, type OutlineItem } from "../lib/article-outline";
+import { articleBlockText, articleOutline, segmentLabel, type OutlineItem } from "../lib/article-outline";
 import { detectArticlePairs, applyArticlePairs, type PairSummary } from "../lib/article-pairs";
 import { annotateArticleWidths } from "../lib/article-media";
 import type { AssetDimensions } from "../lib/directus";
@@ -110,11 +110,8 @@ export function renderArticleMarkdown(props: MarkdownContentProps, preview = fal
   }
   function annotate() {
     return (tree: Root, file: VFile) => {
-      const outline = articleOutline(tree, props.children, preview);
-      items = outline.items;
-      long = outline.long;
       // Decide on the author tree before inferred block languages or navigation
-      // controls are added. Heading IDs and fingerprints have already been computed.
+      // controls are added.
       if (kept.size) visit(tree, "element", node => {
         if (kept.has(node.position?.start.offset ?? -1)) {
           visit(node, "element", child => { child.properties.dataReadingKeep = true; });
@@ -122,7 +119,6 @@ export function renderArticleMarkdown(props: MarkdownContentProps, preview = fal
         }
       });
       const result = detectArticlePairs(tree, preview);
-      for (const [node, attributes] of outline.attributes) Object.assign(node.properties, attributes);
       hasFootnotes = tree.children.some(node => node.type === "element" && node.properties.dataFootnotes !== undefined);
       pairing = result.summary;
       // An opt-out keeps both halves together, including the original separator.
@@ -132,15 +128,32 @@ export function renderArticleMarkdown(props: MarkdownContentProps, preview = fal
           pair.first.properties.dataReadingKeep = pair.second.properties.dataReadingKeep = true;
         }
       }
+      const partners = new Map<Element, Element>();
+      if (pairing.confidence >= .9) for (const pair of result.pairs) {
+        if (pair.kind === "blocks" && !pair.first.properties.dataReadingKeep) partners.set(pair.first, pair.second);
+      }
+      const outline = articleOutline(tree, props.children, preview, partners);
+      items = outline.items;
+      long = outline.long;
+      for (const [node, attributes] of outline.attributes) Object.assign(node.properties, attributes);
       applyArticlePairs(result);
       if (pairing.confidence >= .9) {
         const byId = new Map(items.map(item => [item.id, item]));
         for (const pair of result.pairs) {
-          if (pair.kind !== "heading" || pair.parent.type !== "element" || pair.first.properties.dataReadingKeep) continue;
-          const item = byId.get(String(outline.headingAliases.get(pair.parent)?.properties.id ?? pair.parent.properties.id));
-          if (item) item.texts = Object.fromEntries([pair.first, pair.second].map(node => [
-            String(node.properties.lang).toLowerCase().split("-")[0], articleBlockText(node),
-          ]));
+          if (pair.first.properties.dataReadingKeep) continue;
+          if (pair.kind === "blocks" && typeof pair.first.properties.id === "string" && typeof pair.second.properties.id === "string") {
+            const item = byId.get(pair.first.properties.id);
+            if (!item) continue;
+            const [first, second] = pair.languages.map(lang => lang.split("-")[0]);
+            item.targets = { [first]: item.id, [second]: pair.second.properties.id };
+            item.texts = { [first]: item.text, [second]: segmentLabel(articleBlockText(pair.second).replace(/\s+/gu, " ").trim()) };
+            pair.second.properties.tabIndex = -1;
+          } else if (pair.kind === "heading" && pair.parent.type === "element") {
+            const item = byId.get(String(outline.headingAliases.get(pair.parent)?.properties.id ?? pair.parent.properties.id));
+            if (item) item.texts = Object.fromEntries([pair.first, pair.second].map(node => [
+              String(node.properties.lang).toLowerCase().split("-")[0], articleBlockText(node),
+            ]));
+          }
         }
       }
       annotateArticleWidths(tree, dimensions);
