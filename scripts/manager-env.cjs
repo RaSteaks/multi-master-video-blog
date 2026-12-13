@@ -1,0 +1,209 @@
+const crypto = require("node:crypto");
+const { catalog, impact, profileDefaults, validate } = require("./manager-env-schema.cjs");
+const { conflict, diffEnv, invalid, parseEnvFile, rewriteEnv, versionPattern } = require("./manager-env-store.cjs");
+
+const etagKey = crypto.randomBytes(32);
+function etag(source, content, shared) {
+  // A plain file hash can be an offline password oracle for a one-key file.
+  return crypto.createHmac("sha256", etagKey).update(JSON.stringify([source, shared])).update(content).digest("hex");
+}
+
+// Unknown settings are replaceable as strings, but their sensitivity cannot
+// be inferred reliably (custom Directus adapters, vendor connection strings).
+function masked(field, parsed) {
+  return !field || field.type === "secret" || parsed.inlineNotes.has(field.key) ||
+    /:\/\/[^/\s]*@|[?&][^?&=]*=/.test(parsed.values.get(field.key) || "");
+}
+
+function describe(source, parsed, processEnv, shared) {
+  if (!parsed) return { source, fields: [], raw: "" };
+  const defaults = profileDefaults(parsed.values.get("RESOURCE_PROFILE") ?? shared.RESOURCE_PROFILE);
+  const inputDimension = parsed.values.get("ASSETS_TRANSFORM_IMAGE_MAX_DIMENSION") || shared.ASSETS_TRANSFORM_IMAGE_MAX_DIMENSION;
+  if (/^\d+$/.test(inputDimension)) defaults.ASSETS_TRANSFORM_IMAGE_MAX_OUTPUT_DIMENSION = inputDimension;
+  const entries = new Map(catalog[source.file].filter(field => !field.systemOnly || source.systemd || parsed.values.has(field.key))
+    .map(field => [field.key, field]));
+  const fields = [...new Set([...entries.keys(), ...parsed.values.keys()])].map(key => {
+    const field = entries.get(key);
+    const value = parsed.values.get(key);
+    const inherited = !source.systemd && Object.hasOwn(processEnv, key);
+    const details = field || { key, group: "未托管 / Unmanaged", label: "原始字符串，当前值已隐藏 / Custom setting", type: "string", clearable: true, unmanaged: true };
+    const data = { ...details, inherited, present: value !== undefined };
+    if (field?.systemOnly && !source.systemd) data.readOnly = true;
+    if (field && Object.hasOwn(defaults, key)) data.default = defaults[key];
+    // Only show shared defaults for the explicitly public resource controls.
+    if (field && Object.hasOwn(shared, key) && catalog.resources.some(item => item.key === key) &&
+        (/^\d+$/.test(shared[key]) || field.choices?.includes(shared[key]) ||
+          (field.type === "boolean" && ["true", "false"].includes(shared[key])))) {
+      data.default = shared[key];
+      data.shared = true;
+    }
+    if (masked(field, parsed)) return { ...data, secret: { set: Boolean(value), hint: value ? "•••" : "未设置" } };
+    return { ...data, value };
+  });
+  // Comments sometimes contain disabled passwords. Preserve them on disk,
+  // but omit their text along with inline notes from the read-only view.
+  const raw = parsed.lines.map(line => {
+    if (!line.key) return line.raw.trim() ? "# …" + line.eol : line.raw;
+    if (masked(entries.get(line.key), parsed)) return line.prefix + "•••" + line.eol;
+    return line.raw.slice(0, line.raw.length - line.suffix.length - line.eol.length) + line.eol;
+  }).join("");
+  return { source, fields, raw, etag: etag(source, parsed.content, shared) };
+}
+
+async function mediaActivity(token, request = fetch) {
+  if (!token) return null;
+  try {
+    // Same private counters as maintenance.cjs check. Never send a credential
+    // to a URL or port selected in an editable environment file.
+    const response = await request("http://127.0.0.1:8060/health", {
+      signal: AbortSignal.timeout(4000), redirect: "error", cache: "no-store",
+      headers: { Authorization: "Bearer " + token }
+    });
+    if (!response.ok) { await response.body?.cancel(); return null; }
+    const { resources } = await response.json();
+    const counts = [resources?.activeWrites, resources?.filmControllers, resources?.queue?.active,
+      resources?.queue?.pending, resources?.videoQueue?.active, resources?.videoQueue?.pending,
+      resources?.filmQueue?.pending, resources?.videoUploads?.queued];
+    if (counts.some(count => !Number.isSafeInteger(count) || count < 0) ||
+        typeof resources.filmQueue.active !== "boolean" || typeof resources.videoUploads.active !== "boolean") return null;
+    // Durable work can already be active before it acquires a processing slot.
+    const active = Math.max(resources.filmControllers, Number(resources.filmQueue.active)) +
+      Math.max(resources.queue.active + resources.videoQueue.active, Number(resources.videoUploads.active));
+    const pending = resources.queue.pending + resources.videoQueue.pending + resources.filmQueue.pending + resources.videoUploads.queued;
+    return { writes: resources.activeWrites, active, pending };
+  } catch { return null; } // Unavailable is never equivalent to idle.
+}
+
+function createEnvManager({ files, processEnv, activity = mediaActivity, checkBuild, restart }) {
+  async function read(file) {
+    const current = await files.open(file);
+    current.shared = {};
+    if (current.source.shared && current.parsed) {
+      const resources = await files.open("resources");
+      if (resources.parsed) current.shared = Object.fromEntries(resources.parsed.values);
+      else current.source.blocked ||= "无法核对共享资源配置。";
+    }
+    return current;
+  }
+
+  async function view(file) {
+    const current = await read(file);
+    return describe(current.source, current.parsed, processEnv, current.shared);
+  }
+
+  async function history(file) {
+    const current = await files.open(file);
+    if (!current.history) return [];
+    return (await current.history.list()).map(record => ({
+      id: record.id, time: new Date(Number(record.id.split("-")[0])).toISOString(),
+      keys: record.keys, count: record.keys.length
+    }));
+  }
+
+  async function prepare(payload, saving = false) {
+    if (Object.keys(payload).some(key => !["file", "changes", "version", "etag", "apply", "force"].includes(key)) ||
+        typeof payload.etag !== "string" || (payload.apply !== undefined && typeof payload.apply !== "boolean") ||
+        (payload.force !== undefined && typeof payload.force !== "boolean")) throw invalid("请求参数或文件版本无效。");
+    const file = payload.file;
+    const current = await read(file);
+    const { source, parsed } = current;
+    if (source.blocked) throw conflict(source.blocked);
+    if (etag(source, parsed.content, current.shared) !== payload.etag) throw conflict("配置或加载来源已更改，请刷新后重新预览。");
+    const fields = new Map(catalog[file].map(field => [field.key, field]));
+    let content;
+    if (payload.version !== undefined) {
+      if (typeof payload.version !== "string" || !versionPattern.test(payload.version) || payload.changes !== undefined) throw invalid("无效的历史版本。");
+      content = await current.history.version(payload.version);
+    } else {
+      const changes = payload.changes;
+      if (!changes || typeof changes !== "object" || Array.isArray(changes)) throw invalid("请提供要修改的变量。");
+      for (const [key, value] of Object.entries(changes)) {
+        if (!fields.has(key) && !parsed.values.has(key)) throw invalid("仅允许目录中或文件中已有的变量。");
+        if (value !== null && (typeof value !== "string" || /[\0\r\n]/.test(value))) throw invalid(key + " 请使用单行字符串。");
+      }
+      content = rewriteEnv(parsed, changes);
+    }
+    const next = parseEnvFile(content, source.systemd, file);
+    if (next.duplicates.length) throw invalid("目标版本存在重复变量。");
+    const diff = diffEnv(parsed.values, next.values, key => masked(fields.get(key), parsed) || masked(fields.get(key), next));
+    const keys = diff.map(change => change.key);
+    if (!keys.length) throw invalid("没有需要保存的改动。");
+    if (!source.systemd && keys.some(key => Object.hasOwn(processEnv, key))) throw conflict("进程环境已覆盖所选变量，请在注入来源修改。");
+    if (keys.some(key => fields.get(key)?.readOnly || (fields.get(key)?.systemOnly && !source.systemd))) {
+      throw invalid("所选变量由启动器管理，不能在此文件修改。");
+    }
+    // Local launchers merge inherited variables last. A required sibling
+    // setting (e.g. the DB host) may be injected instead of present on disk.
+    const effective = source.systemd ? next.values : new Map([...next.values, ...Object.entries(processEnv)]);
+    validate(file, effective, keys, current.shared);
+    const action = impact(file, keys, source.consumers);
+    const apply = saving && payload.apply === true;
+    let manual = "";
+    if (file === "manager") manual = "请在原进程管理器中重启 Manager，重新登录后生效。";
+    else if (!source.canApply) manual = "当前平台仅支持保存，请自行重启开发进程。";
+    else if (keys.some(key => ["HOST", "PORT"].includes(key))) manual = "监听地址变更后需同步调整代理和健康检查，请手动重启。";
+    if (apply && manual) throw conflict(manual);
+    let jobs, api, token;
+    const busy = counts => !counts || counts.active || counts.pending || counts.writes;
+    if (!manual && action.services.includes("api") && (!saving || apply)) {
+      api = file === "api" ? current : await read("api");
+      token = !api.source.systemd && Object.hasOwn(processEnv, "UPLOAD_API_TOKEN")
+        ? processEnv.UPLOAD_API_TOKEN : api.parsed?.values.get("UPLOAD_API_TOKEN") ?? api.shared.UPLOAD_API_TOKEN;
+      jobs = await activity(token);
+      if (apply && busy(jobs) && !payload.force) {
+        throw conflict("API 忙碌或无法确认写入状态。请重新预览，等待完成或明确选择仍要应用。");
+      }
+    }
+    const cms = file === "resources" && action.services.includes("cms") ? await files.open("cms") : null;
+    if (cms?.parsed) validate("cms", cms.parsed.values, [], Object.fromEntries(next.values));
+    if (apply && action.rebuild) action.rebuild = await checkBuild(source);
+    const preview = { file, path: source.path, diff, ...action, jobs, manual };
+    // The returned closure is server-only. Re-checks and admission happen
+    // inside the Manager operation lock, before any service is interrupted.
+    async function commit() {
+      const audit = file + " · " + keys.join(", ") + "。";
+      await current.write(parsed.content, content, keys, { version: payload.version });
+      if (!apply) return { message: "已保存 " + audit + (manual || "重启对应服务后生效。") };
+      const attempted = [];
+      let reason;
+      try {
+        for (const service of action.services) {
+          // CMS readiness can take minutes. An idle API during admission
+          // may have accepted work since then. Leave it running in that case.
+          if (service === "api" && attempted.length && !payload.force && busy(await activity(token))) {
+            reason = "API 活动状态已改变或无法确认，已取消 API 重启";
+            throw conflict(reason);
+          }
+          attempted.push(service);
+          await restart(service, action.rebuild && service === "web", serviceValues(service, next), keys);
+        }
+      } catch {
+        const failed = reason || attempted.at(-1) + " 重启或健康检查失败";
+        try { await current.write(content, parsed.content, keys, { rollback: true }); }
+        catch {
+          // Services already attempted may be stopped or running the new values.
+          throw new Error(failed + "，无法自动还原文件，" + attempted.join(", ") + " 可能已停止或使用新配置。请立即检查历史、当前配置和服务状态。" + audit);
+        }
+        const unhealthy = [];
+        for (const service of attempted) {
+          try { await restart(service, action.rebuild && service === "web", serviceValues(service, parsed), keys); }
+          catch { unhealthy.push(service); }
+        }
+        if (unhealthy.length) throw new Error(failed + "，文件已还原，以下服务恢复失败：" + unhealthy.join(", ") + "。" + audit);
+        throw new Error(failed + "。已自动还原旧配置并重启，恢复检查通过。" + audit);
+      }
+      return { message: "已保存并应用，健康检查通过。" + audit };
+    }
+    function serviceValues(service, version) {
+      if (file === service) return new Map([...Object.entries(current.shared), ...version.values]);
+      if (file !== "resources") return;
+      const overrides = service === "cms" ? cms : api;
+      if (service !== "web" && overrides?.parsed) return new Map([...version.values, ...overrides.parsed.values]);
+    }
+    return { preview, commit };
+  }
+
+  return { view, history, prepare };
+}
+
+module.exports = { createEnvManager, mediaActivity };

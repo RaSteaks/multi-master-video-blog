@@ -96,6 +96,8 @@ Docker 的周期探针和 Manager 面板轮询通过 Web 端口请求 `HEAD /fav
 
 ### 原生更新与回滚
 
+从管理员审核并控制的源码目录执行更新脚本。不要以 root 身份运行 `current`、`releases` 或 Manager 可写目录里的脚本。保持 `/opt/video-blog` 及其父目录由 root 控制，只有 `releases` 子目录和应用数据目录交给 `video-blog`。升级旧部署时先按上文第 1 步核对并补齐持久目录。更新脚本以服务账号解包、构建和创建数据链接，root 负责切换 `current` 和控制服务。
+
 ```bash
 sudo bash deployment/linux/update-native.sh /path/to/repository COMMIT_OR_TAG
 ```
@@ -299,6 +301,46 @@ sudo systemctl restart video-blog-manager
 ```
 
 若 Manager 使用其他账号，先把模板中的 admin 改为该服务账号并校验。受控单元文件及其根权限启动脚本必须只允许可信管理员修改；CMS/API/Web 单元使用非 root 用户运行。Manager 单元需允许 sudo 提权；不要为它启用 `NoNewPrivileges=true`。sudoers 授权四个服务的启停、固定 Web 构建单元的 start，以及 Manager 单元自身的 `--no-block restart`。Manager 账号需要能写仓库 logs 目录。CMS/API/Web 单元把输出写入 journald，面板的 **Live output** 通过 `journalctl -u <单元>` 读取；这些单元以其他系统账号运行时，Manager 账号需加入 `systemd-journal` 组（`sudo usermod -aG systemd-journal admin`，再重启 Manager 单元），否则只能看到 journalctl 的权限提示。数据库和 CMS 健康检查读取项目的 Directus 配置，部署在 /etc 的配置应通过 Manager 单元的 EnvironmentFile 提供相应的数据库及健康检查凭据。
+
+#### 通过 Manager 管理环境配置
+
+Manager 只监听本机（默认 `127.0.0.1:8070/manager`）。从本机或受信任的 SSH 隧道登录，禁止直接开放到公网。**Configuration / 配置** 按服务显示文件来源和加载顺序。先选文件，搜索变量名或中英文说明，再点 **预览改动**。每次处理一个文件。空白输入框中的默认值只是提示，未编辑的项目不会写入文件。
+
+| 配置 | 生效范围 |
+| --- | --- |
+| `api.env` | 重启 API。发布令牌变更还会检查文章令牌是否共享 |
+| `cms.env` | 重启 CMS。API 通过 `CMS_ENV_FILE` 读取 `STORAGE_*`，这些改动还需要重启 API |
+| `web.env` | 重启 Web。`NEXT_PUBLIC_*`、`SITE_*`、`API_INTERNAL_URL`、构建设置等需要重新构建生产版 |
+| `resources.env` | 依照 systemd 实际加载关系依次重启 CMS、API、Web。服务专用文件中的同名设置优先 |
+| Manager 根目录 `.env` | 只保存，由原进程管理器重启。进程中已经注入的设置显示为只读 |
+
+**安装可选的受限助手**。默认 `/etc/video-blog` 为 `root:video-blog 0750`，四个配置文件为 `root:video-blog 0640`。保持这些权限。助手使用系统 Python 3 标准库，独立安装在 root 控制的目录。先审阅受信任版本的助手和 sudoers，并同步更新 `update-native.sh`。不得让 sudo 执行工作区、release 或任何普通用户能改动的脚本，不要授权通用 Python、shell、文件复制命令或通配路径。
+
+```bash
+# 从已审阅的版本安装。确认 /usr/local 和 libexec 均由 root 控制。
+sudo install -d -o root -g root -m 0755 /usr/local/libexec
+sudo install -o root -g root -m 0755 deployment/linux/video-blog-env-writer /usr/local/libexec/video-blog-env-writer
+sudo visudo -cf deployment/linux/manager.sudoers &&
+sudo install -o root -g root -m 0440 deployment/linux/manager.sudoers /etc/sudoers.d/video-blog-manager &&
+sudo visudo -c
+for name in api cms web resources; do
+  sudo -u admin sudo -n -l /usr/local/libexec/video-blog-env-writer "$name"
+done
+systemctl show video-blog-{api,cms,web}.service -p User -p EnvironmentFiles
+```
+
+授权只涵盖助手后接 `api`、`cms`、`web`、`resources` 四种确切参数。请求和内容由标准输入传递，关闭这四条命令的 sudo 输入输出记录。助手可为 Manager 读取这四个文件和历史版本，因此 **admin 是受信任的配置管理员**。该账号可以接触服务密钥并影响服务账号执行的程序。不要在终端或日志中打印助手返回的数据。不要让 root 进程加载这些可编辑的环境变量，包括构建与维护任务。助手按文件独立限制可新增的键，已删除的未托管键只能随完整历史版本恢复。更新 release 不会自动更新助手，变量清单或助手变更后需单独审阅并重新安装。未安装助手且没有直接写权限、单元由 root 运行、加载顺序无法确认或使用自定义路径时，面板会解释只读原因。
+
+**预览与应用**。容量按二进制单位换算，例如 8 GiB 写成 `8589934592`。时间按各变量的毫秒、秒或小时原始单位写回。原文只读，隐藏注释内容、密钥及未托管变量的原值。未托管项只能替换已有键或移除，不能任意新增。密钥留空表示不更换，可清除的项目有单独按钮。清除 `ARTICLE_API_TOKEN` 会恢复继承上传令牌。只支持 UTF-8 单行赋值，每个文件最多 1 MiB，单次编辑请求最多 256 KiB。重复键、跨行或不支持的引号需先在受控环境修正。
+
+- **仅保存** 会先备份旧版，再同目录原子替换，不重启服务。若文件或加载来源已经变化，重新读取并核对差异。监听地址和端口变更还要同步代理、探针和 Manager 的固定服务端口，需手动重启。
+- **保存并应用** 与其他服务操作共用互斥锁。重启 API 前用原上传令牌查询本机健康接口的写入、处理、胶片与续传队列。若要先重启 CMS，在 CMS 就绪后再次检查 API。繁忙或计数不可用时默认阻止应用，优先等待任务结束。只有明确勾选 **仍要应用** 才继续，可能中断上传或处理。此检查不会自动开启维护模式，正式维护窗口可先使用上文的维护流程阻止新写入。
+- 生产 Web 构建沿用下文的构建单元、同账号同工作目录及 swap 检查，开发模式直接重启。等待各服务 HTTP 健康检查，进度见 **当前任务**。若失败，自动恢复写入前的文件，再次启动已尝试的服务，必要时重建旧配置的 Web。恢复失败或期间文件又被改动时，查看任务提示，核对当前配置和服务状态。回滚只涉及配置，不会恢复数据库、媒体文件或外部账号。
+- **历史 → 预览恢复** 显示修改前的版本、时间与变更键名。恢复经过相同校验、预览、保存与应用流程。Linux 助手在 `/etc/video-blog/.history/`（0700）保留含原始配置的 0600 记录。每个文件在写入时只保留最近 30 个版本，本地开发也采用这个上限。历史不包含在面板的加密配置导出和 Docker 构建上下文中。
+
+本地开发直接管理 `apps/api/.env`、`apps/cms/directus/.env`、`apps/web/.env.local` 和根目录 `.env`，历史放在 Git 忽略的 `.manager-env-history/`。Windows 请用 NTFS 权限保护该目录，macOS 只保存并提示手动重启。Next.js 的模式专用 `.env.*.local` 和已有进程环境仍可覆盖文件内容。面板输入按字面值保存，会为本地 Next.js 文件转义美元符号。Manager 根配置和 systemd 文件请用独立行写注释，行内 `#` 属于值。由 Node 和 systemd 共同读取的字段若解析不一致，需先手动修正引号或转义。检测到 Docker 容器或当前工作区的 Compose 环境文件时只显示提示，容器仍由 Compose 管理。
+
+具体键名、默认值、类型和影响范围见 `scripts/manager-env-schema.cjs`。例如 `FFMPEG_THREADS` 经 `resolveResourceProfile` 限制为可用 CPU 数，再由 API 传给媒体进程。Docker 专用的 `SERVICE_EMAIL`、`SERVICE_PASSWORD`、`DIRECTUS_KEY`、`DIRECTUS_SECRET` 等由 Compose 映射，不作为原生服务变量。
 
 #### Manager 的发布令牌
 

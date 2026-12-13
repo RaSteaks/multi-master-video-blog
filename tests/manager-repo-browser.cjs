@@ -122,7 +122,7 @@ async function main() {
     else assert.match(await dialog.innerText(), new RegExp("Fast-forward main from \\w{7} to " + first.slice(0, 7) + " \\(1 commit from origin/main\\)\\?.*keep running.*1 local modification will be kept.*restart Manager afterwards", "s"));
     await page.locator("#actionDialogConfirm").click();
     await waitForResult("Completed · Fast-forwarded main");
-    assert.match(await page.locator("#operationSummary").innerText(), linux ? /Restarted api.*Restart Manager/ : /Run Update API \+ Web.*Restart Manager/);
+    assert.match(await page.locator("#operationSummary").innerText(), linux ? /Restarted and verified healthy in order: api\. Restart Manager/ : /Run Update API \+ Web.*Restart Manager/);
     assert.equal(git(checkout, "rev-parse", "HEAD"), first);
     assert.equal(await fs.readFile(path.join(checkout, "deployment/docker/compose.yaml"), "utf8"), "server customization\n");
     assert.equal(calls(), linux ? "verify,pull,api:stop,api:start" : "verify,pull");
@@ -137,7 +137,7 @@ async function main() {
       await dialog.waitFor();
       assert.match(await dialog.innerText(), /restart affected running checkout services \(web\).*Rebuild Production Web/);
       await page.locator("#actionDialogConfirm").click();
-      await waitForResult("Rebuilt production Web. Restarted web.");
+      await waitForResult("Rebuilt production Web. Restarted and verified healthy in order: web.");
       assert.equal(git(checkout, "rev-parse", "HEAD"), second);
       assert.equal(calls(), "verify,check-build,pull,web:stop,build,web:start");
       await page.screenshot({ path: path.join(output, "production-web-updated.png"), fullPage: true });

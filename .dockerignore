@@ -1,4 +1,5 @@
 .git
+.manager-env-history
 **/node_modules
 **/.next
 **/.env

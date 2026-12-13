@@ -7,6 +7,10 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { createManagerAuth } = require("./manager-auth.cjs");
 const { loginHtml } = require("./manager-login.cjs");
+const { createEnvManager } = require("./manager-env.cjs");
+const { createEnvFiles, environmentFiles } = require("./manager-env-files.cjs");
+const { conflict, setEnvValues } = require("./manager-env-store.cjs");
+const { envSection, envStyles, envScript } = require("./manager-env-ui.cjs");
 const { createOperationJournal } = require("./service-operations.cjs");
 const { MODE_FILE, readWebMode, writeWebMode } = require("./systemd-web-mode.cjs");
 const { createRepoUpdater, COMMIT_ID, SCHEMA_FILES } = require("./manager-repo.cjs");
@@ -124,6 +128,14 @@ if (systemd) {
 }
 
 const serviceMap = new Map(services.map((service) => [service.id, service]));
+const envManager = createEnvManager({
+  files: createEnvFiles({
+    root: ROOT, config: configTransfer, platform: process.platform, processEnv: process.env,
+    systemd: systemd && fs.existsSync("/run/systemd/system"),
+    managerUnit: MANAGER_UNIT, readUnit: (...args) => readUnit(...args)
+  }),
+  processEnv: process.env, checkBuild: checkEnvBuild, restart: restartForEnv
+});
 const operationJournal = createOperationJournal(ROOT);
 // Manager runs the code it loaded at startup; a Git update changes only the files on disk.
 const loadedCode = new Map();
@@ -153,7 +165,7 @@ async function lockServiceOperations() {
   }
 }
 
-async function withOperation(label, operation, onStarted) {
+async function withOperation(label, operation, onStarted, prepare) {
   if (managerRestart?.state === "pending") {
     throw Object.assign(new Error("Manager is restarting. Sign in again after it returns."), { statusCode: 409 });
   }
@@ -168,10 +180,13 @@ async function withOperation(label, operation, onStarted) {
     release = await lockServiceOperations();
     // A CLI invocation may have changed the persisted mode since Manager started.
     currentWebMode = coerceWebMode(process.env[WEB_MODE_ENV_KEY] || loadEnvFile(path.join(ROOT, ".env"))[WEB_MODE_ENV_KEY] || managerEnv("WEB_MODE", "development"));
+    // Validate the reviewed revision and maintenance state under the lock,
+    // before acknowledging a long-running restart or build to the browser.
+    const prepared = await prepare?.();
     const accepted = await operationJournal.begin(label);
     onStarted?.(accepted);
     try {
-      const result = await operation();
+      const result = await operation(prepared);
       await operationJournal.finish(null, result);
       return result;
     } catch (error) {
@@ -184,15 +199,22 @@ async function withOperation(label, operation, onStarted) {
   }
 }
 
-async function beginManagedOperation(label, task) {
+async function beginManagedOperation(label, task, prepare) {
   // Acknowledge only after acquiring the same lock used by startup scripts.
   // Work survives navigation and no longer depends on a long proxy request.
   return new Promise((resolve, reject) => {
-    withOperation(label, task, resolve).catch(reject);
+    withOperation(label, task, resolve, prepare).catch(reject);
   });
 }
 
 function serviceStep(service, phase, task) {
+  if (activeOperation?.startsWith("env:")) {
+    // Build/process errors can quote settings. Persist only the failing phase.
+    return operationJournal.step(service.id, phase, async () => {
+      try { await task(); }
+      catch { throw new Error(service.id + " " + phase + " failed."); }
+    });
+  }
   return operationJournal.step(service.id, phase, task);
 }
 
@@ -267,68 +289,9 @@ function managerEnv(name, fallback = "") {
   return fallback;
 }
 
-function setEnvValues(filePath, updates) {
-  const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
-  if (stat && !stat.isFile()) throw new Error("Expected a regular environment file.");
-  const existing = stat ? fs.readFileSync(filePath, "utf8") : "";
-  const eol = existing.includes("\r\n") ? "\r\n" : "\n";
-  const content = existing.replace(/(?:\r?\n)+$/, "");
-  const lines = content ? content.split(/\r?\n/) : [];
-  const values = new Map(
-    Object.entries(updates).map(([name, value]) => [name, String(value)])
-  );
-  const updated = new Set();
-
-  const nextLines = lines.map((line) => {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) return line;
-
-    const separator = line.indexOf("=");
-    if (separator === -1) return line;
-
-    const key = line.slice(0, separator).trim().replace(/^export\s+/, "");
-    if (!values.has(key)) return line;
-
-    const nextLine = `${key}=${formatEnvValue(values.get(key))}`;
-    updated.add(key);
-    return nextLine;
-  });
-
-  const pending = [...values].filter(([name]) => !updated.has(name));
-  if (pending.length > 0 && nextLines.length > 0 && nextLines.at(-1) !== "") {
-    nextLines.push("");
-  }
-
-  for (const [name, value] of pending) {
-    nextLines.push(`${name}=${formatEnvValue(value)}`);
-  }
-
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  // Do not expose a partial file or let the host umask create world-readable
-  // credentials. Retain a deliberately assigned service group's read access.
-  const temporary = filePath + "." + crypto.randomUUID();
-  try {
-    fs.writeFileSync(temporary, `${nextLines.join(eol)}${eol}`, { flag: "wx", mode: 0o600 });
-    if (stat && process.platform !== "win32") {
-      fs.chownSync(temporary, stat.uid, stat.gid);
-      fs.chmodSync(temporary, stat.mode & 0o640);
-    }
-    fs.renameSync(temporary, filePath);
-  } finally {
-    fs.rmSync(temporary, { force: true });
-  }
-}
-
 function setRootEnvValue(name, value) {
-  setEnvValues(path.join(ROOT, ".env"), { [name]: value });
+  setEnvValues(path.join(ROOT, ".env"), { [name]: value }, false, "manager");
   ROOT_ENV[name] = String(value);
-}
-
-function formatEnvValue(value) {
-  const text = String(value);
-  if (!text) return "";
-  if (/^[A-Za-z0-9_./:-]+$/.test(text)) return text;
-  return `"${text.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
 function configuredToken(value) {
@@ -350,7 +313,7 @@ function maskedToken(token) {
 function apiUsesTokenFile(unit) {
   // systemctl show lists EnvironmentFiles in load order. Later files can
   // override earlier assignments, so require our file to be the last one.
-  const last = unit.EnvironmentFiles?.replace(/\s*\(ignore_errors=(?:yes|no)\)/g, "").trim().split(/\s+/).at(-1);
+  const last = environmentFiles(unit).at(-1);
   return unit.LoadState === "loaded" && last === API_ENV_PATH;
 }
 
@@ -369,7 +332,10 @@ function tokenFileBlockReason(unitMatches) {
 
 function readPublishingTokens(updates = {}) {
   const saved = fs.existsSync(API_ENV_PATH) ? require("node:util").parseEnv(fs.readFileSync(API_ENV_PATH, "utf8")) : {};
-  const env = { ...saved, ...updates };
+  return publishingTokens({ ...saved, ...updates });
+}
+
+function publishingTokens(env) {
   const upload = configuredToken(env.UPLOAD_API_TOKEN);
   // A nonempty article placeholder disables publishing, whereas a blank
   // article setting inherits the upload token. The API distinguishes both.
@@ -649,11 +615,11 @@ async function getPortProcessTree(port) {
   return Array.isArray(parsed) ? parsed : [parsed];
 }
 
-async function checkHttp(url, timeoutMs = 3000, method = "GET") {
+async function checkHttp(url, timeoutMs = 3000, method = "GET", cmsEnv) {
   const started = Date.now();
   try {
     if (url.endsWith("/server/health")) {
-      const health = await directusHealth(loadDirectusEnv(process.env.CMS_ENV_FILE), url.replace(/\/server\/health$/, ""), timeoutMs);
+      const health = await directusHealth(cmsEnv || loadDirectusEnv(process.env.CMS_ENV_FILE), url.replace(/\/server\/health$/, ""), timeoutMs);
       return { ...health, elapsed: Date.now() - started };
     }
     const response = await fetch(url, { method, cache: "no-store", signal: AbortSignal.timeout(timeoutMs) });
@@ -678,12 +644,12 @@ function pollServiceHealth(service) {
   return checkHttp(service.healthUrl);
 }
 
-async function waitForProcessHealth(service) {
+async function waitForProcessHealth(service, cmsEnv) {
   const started = Date.now();
   let lastError = null;
 
   while (Date.now() - started < WAIT_MS) {
-    const status = await checkHttp(service.healthUrl, Math.max(1, Math.min(3000, WAIT_MS - (Date.now() - started))));
+    const status = await checkHttp(service.healthUrl, Math.max(1, Math.min(3000, WAIT_MS - (Date.now() - started))), "GET", cmsEnv);
     if (status.ok) return status;
     lastError = status.error || `HTTP ${status.status}`;
     await delay(900);
@@ -706,10 +672,10 @@ async function waitForPortStopped(service) {
   throw new Error(`${service.name} did not stop on port ${service.port}.`);
 }
 
-async function startProcessService(service) {
+async function startProcessService(service, cmsEnv) {
   const owners = await getPortOwners(service.port);
   if (owners.length > 0) {
-    await waitForProcessHealth(service);
+    await waitForProcessHealth(service, cmsEnv);
     return {
       ok: true,
       message: `${service.name} is already running.`,
@@ -741,7 +707,7 @@ async function startProcessService(service) {
     ].join(" ")
   );
 
-  await waitForProcessHealth(service);
+  await waitForProcessHealth(service, cmsEnv);
   return {
     ok: true,
     message:
@@ -958,12 +924,23 @@ async function getWindowsServiceStatus(service, databaseStatus) {
 }
 
 async function readUnit(unit, properties) {
-  const { stdout } = await execFileAsync("/usr/bin/systemctl", ["show", "--property=" + properties, unit], { timeout: 5000 });
+  const { stdout } = await execFileAsync("/usr/bin/systemctl", ["show", "--property=" + properties, unit], { timeout: 5000 })
+    .catch(error => {
+      // An optional build unit may be absent. Some systemctl versions return
+      // a nonzero status along with an explicit not-found property.
+      if (/^LoadState=not-found$/m.test(error.stdout)) return { stdout: error.stdout };
+      throw error;
+    });
   // ExecStart itself contains '=' signs. Keep everything after the first delimiter.
-  return Object.fromEntries(stdout.trim().split("\n").filter(Boolean).map(line => {
+  const result = {};
+  for (const line of stdout.trim().split("\n").filter(Boolean)) {
     const delimiter = line.indexOf("=");
-    return [line.slice(0, delimiter), line.slice(delimiter + 1)];
-  }));
+    const key = line.slice(0, delimiter);
+    // Some versions print EnvironmentFiles once per directive, in load order.
+    const prefix = key === "EnvironmentFiles" && result[key] ? result[key] + " " : "";
+    result[key] = prefix + line.slice(delimiter + 1);
+  }
+  return result;
 }
 
 const WEB_BUILD_UNIT = "video-blog-web-build.service";
@@ -1009,11 +986,11 @@ async function getSystemdStatus(service, database) {
   return status;
 }
 
-async function controlSystemd(service, action) {
+async function controlSystemd(service, action, cmsEnv) {
   // sudoers grants these exact commands only; never launch a second process on the port.
   await execFileAsync("/usr/bin/sudo", ["-n", "/usr/bin/systemctl", action, service.serviceName],
     { timeout: Math.max(WAIT_MS, 120000) });
-  if (action !== "stop" && service.healthUrl) await waitForProcessHealth(service);
+  if (action !== "stop" && service.healthUrl) await waitForProcessHealth(service, cmsEnv);
   return { message: `${service.serviceName}: ${action} completed.` };
 }
 
@@ -1033,6 +1010,46 @@ async function checkWebBuildUnit(unit) {
 
 function buildSystemdWeb() {
   return execFileAsync("/usr/bin/sudo", ["-n", "/usr/bin/systemctl", "start", WEB_BUILD_UNIT], { timeout: 31 * 60_000 });
+}
+
+async function checkEnvBuild(source) {
+  if (!systemd) return currentWebMode === "production";
+  try {
+    const web = await readUnit(serviceMap.get("web").serviceName, "LoadState,User,WorkingDirectory,ExecStart,EnvironmentFiles");
+    const { mode } = await systemdWebMode(web);
+    if (mode === "development") return false;
+    const build = await readUnit(WEB_BUILD_UNIT, "EnvironmentFiles");
+    const runtimeFiles = environmentFiles(web);
+    const buildFiles = environmentFiles(build);
+    if (mode !== "production" || !runtimeFiles.includes(source.path) || runtimeFiles.length !== buildFiles.length ||
+        runtimeFiles.some((file, index) => file !== buildFiles[index])) throw conflict(WEB_MODE_SETUP);
+    await checkWebBuildUnit(web);
+    return true;
+  } catch {
+    throw conflict("Web 构建预检失败，请核对运行模式、构建单元的环境文件、sudoers 和 swap。");
+  }
+}
+
+async function restartForEnv(id, rebuild, values, keys) {
+  if (rebuild && systemd) {
+    await handleAction("web", "stop");
+    await serviceStep(serviceMap.get("web"), "build", buildSystemdWeb);
+    await handleAction("web", "start");
+    return;
+  }
+  // The helper may be the only reader of cms.env. Probe the credentials
+  // from the version being activated, including during automatic recovery.
+  let cmsEnv;
+  if (id === "cms" && values) {
+    const saved = Object.fromEntries(values);
+    cmsEnv = systemd ? { ...process.env, ...saved } : { ...saved, ...process.env };
+  }
+  await handleAction(id, rebuild ? "rebuild-restart" : "restart", cmsEnv);
+  if (id === "api" && values && keys.some(key => ["UPLOAD_API_TOKEN", "ARTICLE_API_TOKEN"].includes(key))) {
+    const saved = Object.fromEntries(values);
+    const tokens = publishingTokens(systemd ? saved : { ...saved, ...process.env });
+    if (tokens.upload || tokens.article) await verifyPublishing(serviceMap.get(id), tokens);
+  }
 }
 
 async function switchSystemdWeb(web, nextMode) {
@@ -1313,7 +1330,7 @@ async function allStatus() {
   };
 }
 
-async function handleAction(serviceId, action) {
+async function handleAction(serviceId, action, cmsEnv) {
   const service = serviceMap.get(serviceId);
   if (!service) {
     const error = new Error(`Unknown service: ${serviceId}`);
@@ -1322,7 +1339,7 @@ async function handleAction(serviceId, action) {
   }
 
   if (systemd && ["start", "stop", "restart"].includes(action)) {
-    return serviceStep(service, action, () => controlSystemd(service, action));
+    return serviceStep(service, action, () => controlSystemd(service, action, cmsEnv));
   }
 
   if (service.kind === "windows-service") {
@@ -1339,7 +1356,7 @@ async function handleAction(serviceId, action) {
     if (action === "stop") return serviceStep(service, "stop", () => stopProcessService(service));
     if (action === "restart") {
       await serviceStep(service, "stop", () => stopProcessService(service));
-      return serviceStep(service, "start", () => startProcessService(service));
+      return serviceStep(service, "start", () => startProcessService(service, cmsEnv));
     }
     if (action === "rebuild-restart" && service.id === "web") {
       if (currentWebMode !== "production") {
@@ -1448,13 +1465,25 @@ async function handleUploadTokenChange(payload) {
   if (Object.keys(updates).length === 0) {
     throw Object.assign(new Error("Enter at least one new token or enable token sharing."), { statusCode: 400 });
   }
-  setEnvValues(API_ENV_PATH, updates);
+  setEnvValues(API_ENV_PATH, updates, systemd);
   try {
     await handleAction("api", "restart");
   } catch (error) {
     throw Object.assign(new Error("Token settings were saved, but the Upload API could not restart: " + cleanPowerShellError(error)),
       { statusCode: 502, restartOk: false });
   }
+  await verifyPublishing(api, tokens);
+
+  return {
+    ok: true,
+    restartOk: true,
+    verified: true,
+    message: "Token settings saved. Upload API restarted and publishing credentials verified.",
+    uploadTokens: uploadTokenStatus(matches)
+  };
+}
+
+async function verifyPublishing(api, tokens) {
   // Never follow redirects or forward credentials to a client-selected URL.
   // Older API versions only return liveness, which is not proof of rotation.
   try {
@@ -1475,14 +1504,6 @@ async function handleUploadTokenChange(payload) {
     throw Object.assign(new Error("Token settings saved and API restarted, but activation is unconfirmed. Check the API version and environment overrides.", { cause }),
       { statusCode: 502, restartOk: true });
   }
-
-  return {
-    ok: true,
-    restartOk: true,
-    verified: true,
-    message: "Token settings saved. Upload API restarted and publishing credentials verified.",
-    uploadTokens: uploadTokenStatus(matches)
-  };
 }
 
 async function handleStackAction(action, options = {}) {
@@ -1996,6 +2017,28 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
       const options = stackMatch[1] === "pull-update" ? { target: parseRepoTarget((await readJsonBody(req)).target, true) } : {};
       const operation = await beginManagedOperation(stackMatch[1], () => handleStackAction(stackMatch[1], options));
       sendJson(res, 202, { ok: true, operation });
+      return;
+    }
+
+    if (req.method === "GET" && ["/api/env", "/api/env/history"].includes(pathname)) {
+      const file = url.searchParams.get("file");
+      const data = pathname.endsWith("/history") ? { versions: await envManager.history(file) } : await envManager.view(file);
+      sendJson(res, 200, { ok: true, ...data });
+      return;
+    }
+
+    if (req.method === "POST" && ["/api/env/preview", "/api/env/save"].includes(pathname)) {
+      const payload = await readJsonBody(req, 256 * 1024);
+      const prepare = () => envManager.prepare(payload, true);
+      if (pathname.endsWith("/preview")) {
+        sendJson(res, 200, { ok: true, preview: (await envManager.prepare(payload)).preview });
+      } else if (payload.apply === true) {
+        const operation = await beginManagedOperation("env:apply", plan => plan.commit(), prepare);
+        sendJson(res, 202, { ok: true, operation });
+      } else {
+        const result = await withOperation("env:save", plan => plan.commit(), undefined, prepare);
+        sendJson(res, 200, { ok: true, ...result });
+      }
       return;
     }
 
@@ -2705,7 +2748,7 @@ function html(csrfToken = "") {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="light dark" />
   <title>Service Manager</title>
-  <style>${managerStyles()}</style>
+  <style>${managerStyles()}${envStyles()}</style>
 </head>
 <body>
   <div class="progress" aria-hidden="true"></div>
@@ -2860,6 +2903,7 @@ function html(csrfToken = "") {
       </div>
     </div>
 
+    ${envSection()}
     <section class="settings" aria-labelledby="settingsTitle">
       <div class="section-head">
         <h2 id="settingsTitle">Settings</h2>
@@ -3162,6 +3206,7 @@ function html(csrfToken = "") {
       const names = { postgres: "PostgreSQL", cms: "CMS", api: "API", web: "web", "app-dependencies": "API 与 Web 依赖", schema: "CMS 数据结构", repo: "Git 仓库" };
       const actions = { start: "启动", stop: "停止", restart: "重启", "rebuild-restart": "构建并重启" };
       const labels = { "start-all": "启动全部服务", "stop-all": "停止全部服务", "restart-all": "重启全部服务", "refresh-app": "更新 API 和 web", "upload-tokens": "保存令牌并重启 API",
+        "env:save": "保存配置", "env:apply": "保存并应用配置",
         "repo:fetch": "检查仓库更新", "repo:pull": "拉取仓库更新", "pull-update": "拉取仓库并更新 API 和 web" };
       const phases = { install: "安装依赖", start: "启动并检查健康状态", stop: "停止并等待退出", build: "构建生产版本", "recovery-stop": "停止服务以恢复", "recovery-build": "重新构建原模式", "recovery-start": "恢复原模式",
         migrate: "升级数据结构", fetch: "获取并检查远程提交", pull: "快进到目标提交" };
@@ -3187,6 +3232,7 @@ function html(csrfToken = "") {
         if (!latestOperationStartedAt) renderCurrentTasks(null);
         return;
       }
+      if (operation.label.startsWith("env:") && typeof onEnvOperation === "function") onEnvOperation(operation);
       if (operation.startedAt < latestOperationStartedAt) return;
       latestOperationStartedAt = operation.startedAt || latestOperationStartedAt;
       // An older status request must not resurrect a completed operation.
@@ -3200,6 +3246,7 @@ function html(csrfToken = "") {
       const phases = { install: "Install dependencies", start: "Start and verify", stop: "Stop and wait", build: "Build production Web", "recovery-stop": "Stop for recovery", "recovery-build": "Rebuild previous mode", "recovery-start": "Restore previous mode",
         migrate: "Upgrade schema", fetch: "Fetch and check", pull: "Fast-forward" };
       const labels = { "start-all": "Start all services", "stop-all": "Stop all services", "restart-all": "Restart all services", "refresh-app": "Update API + Web", "upload-tokens": "Save tokens and restart API",
+        "env:save": "Save configuration", "env:apply": "Save and apply configuration",
         "repo:fetch": "Check for updates", "repo:pull": "Pull repository updates", "pull-update": "Pull + Update API + Web" };
       const parts = operation.label.split(":");
       const label = labels[operation.label] || (parts[0] === "web-mode" ? "Switch Web to " + parts[1] : (names[parts[0]] || parts[0]) + (parts[1] ? " · " + parts[1] : ""));
@@ -4450,6 +4497,7 @@ function html(csrfToken = "") {
       }
     });
   </script>
+  <script>${envScript()}</script>
 </body>
 </html>`;
 }

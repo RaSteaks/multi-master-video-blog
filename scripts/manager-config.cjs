@@ -40,12 +40,14 @@ function createConfigTransfer(root, systemDir = process.platform === "linux" ? "
 
   async function inspect(name) {
     const file = target(name);
+    if (!file) throw invalid("Unsupported configuration target.");
     // Resolve only fixed deployment slots. Reject linked files and linked subdirectories.
+    if (name.startsWith("systemd/") && !(await fs.lstat(systemDir)).isDirectory()) throw invalid("Linked configuration directory.");
     const base = await fs.realpath(name.startsWith("systemd/") ? systemDir : root);
     const parent = path.dirname(file);
     if (await fs.realpath(parent) !== path.resolve(base, path.relative(name.startsWith("systemd/") ? systemDir : root, parent))) throw invalid("Linked configuration directories are unsupported: " + name);
     const stat = await fs.lstat(file).catch(error => { if (error.code !== "ENOENT") throw error; });
-    if (stat && (!stat.isFile() || stat.size > maxBytes)) throw invalid("Unsupported configuration file: " + name);
+    if (stat && (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes)) throw invalid("Unsupported configuration file: " + name);
     return stat;
   }
 
@@ -123,6 +125,6 @@ function createConfigTransfer(root, systemDir = process.platform === "linux" ? "
     }
     return Object.keys(files);
   }
-  return { exportConfig, importConfig };
+  return { exportConfig, importConfig, target, inspect };
 }
-module.exports = { createConfigTransfer };
+module.exports = { createConfigTransfer, maxBytes };
