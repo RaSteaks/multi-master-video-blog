@@ -73,10 +73,12 @@
 .retry { width: 100%; height: 100%; font-size: .72rem; }
 
 @media (min-width: 820px) {
-  :global(.album-drop-grid):has(> .gallery) {
+  :global(.album-drop-grid):has(> .gallery),
+  :global(.upload-assets-grid):has(> .gallery) {
     grid-template-columns: repeat(2, minmax(0, 1fr)) minmax(200px, .9fr);
   }
 }
 @media (max-width: 819px) {
-  :global(.album-drop-grid) > .gallery { grid-column: 1 / -1; }
+  :global(.album-drop-grid) > .gallery,
+  :global(.upload-assets-grid) > .gallery { grid-column: 1 / -1; }
 }

@@ -3719,7 +3719,7 @@ async function rollbackDirectusFiles(token, fileIds, remove = imageLibrary.remov
   }
 }
 
-async function readImageCheck(req, forArticle, types) {
+async function readImageCheck(req, maxBytes, types) {
   if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw httpError(415, "图片核对请求需要 JSON。");
   }
@@ -3728,7 +3728,7 @@ async function readImageCheck(req, forArticle, types) {
       (file.sha256 !== undefined && (typeof file.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(file.sha256)))) {
     throw httpError(400, "图片大小或 SHA-256 无效。");
   }
-  if (file.size > (forArticle ? MAX_ARTICLE_IMAGE_BYTES : MAX_ALBUM_IMAGE_BYTES)) throw httpError(413, "图片超过上传大小限制。");
+  if (file.size > maxBytes) throw httpError(413, "图片超过上传大小限制。");
   if (!types.has(file.mimeType)) {
     throw httpError(415, "此上传入口不支持该图片格式。");
   }
@@ -3738,12 +3738,16 @@ async function readImageCheck(req, forArticle, types) {
 
 async function handleImageLibrary(req, res, url) {
   res.setHeader("Cache-Control", "private, no-store");
-  const forArticle = url.pathname.startsWith("/articles/");
-  if (forArticle) requireArticleAuth(req);
-  else requireAlbumAuth(req);
+  const videoCovers = url.pathname.startsWith("/uploads/");
+  const forAlbum = url.pathname.startsWith("/albums/");
+  if (videoCovers) requireUploadAuth(req);
+  else if (forAlbum) requireAlbumAuth(req);
+  else requireArticleAuth(req);
   const access = assetAccess(req);
-  const types = forArticle ? ARTICLE_IMAGE_MIME_EXTENSIONS : SDR_IMAGE_MIME_EXTENSIONS;
-  const file = req.method === "POST" ? await readImageCheck(req, forArticle, types) : null;
+  // Video covers use upload credentials but share the article image format and size limits.
+  const types = forAlbum ? SDR_IMAGE_MIME_EXTENSIONS : ARTICLE_IMAGE_MIME_EXTENSIONS;
+  const maxBytes = forAlbum ? MAX_ALBUM_IMAGE_BYTES : MAX_ARTICLE_IMAGE_BYTES;
+  const file = req.method === "POST" ? await readImageCheck(req, maxBytes, types) : null;
   if (!file && url.searchParams.has("offset")) throw httpError(400, "请使用图库游标翻页。");
   const cursor = file ? null : parseGalleryCursor(url.searchParams.get("cursor"));
   const controller = new AbortController();
@@ -3758,8 +3762,8 @@ async function handleImageLibrary(req, res, url) {
     // Keep those incidental denials out of the thumbnail endpoint's negative cache.
     const canPreview = id => authorizeAsset(id, access, { cacheMiss: false, signal });
     const result = file
-      ? await imageLibrary.check(token, file, signal, file.preview ? canPreview : undefined)
-      : await imageLibrary.browse(token, cursor, LIBRARY_IMAGE_TYPES, access, signal);
+      ? await imageLibrary.check(token, file, signal, file.preview ? canPreview : undefined, { videoCovers })
+      : await imageLibrary.browse(token, cursor, LIBRARY_IMAGE_TYPES, access, signal, { videoCovers });
     sendJson(res, 200, result);
   } catch (error) {
     // The author was already verified. A denied CMS field, e.g. during schema
@@ -7921,17 +7925,27 @@ async function registerVideoLink(req, res) {
     }
     const project = await saveVideoProject(token, metadata, parsed.files, existing);
     // A valid link is not evidence of a verified codec, HDR format or live availability.
-    const master = (await directusRequest("/items/video_masters", token, {
+    const createVersion = hlsUrl => directusRequest("/items/video_masters", token, {
       method: "POST",
       body: {
         project_id: project.id, type: "custom", processing_mode: "bilibili",
-        label: metadata.label, file_url: link.url, hls_url: null, status: "ready",
+        label: metadata.label, file_url: link.url, hls_url: hlsUrl, status: "ready",
         verification_status: null, is_default: metadata.isDefault ?? false,
         notes: metadata.notes, uploaded_at: new Date().toISOString()
       }
-    })).data;
+    });
+    const { data: master } = await createVersion(null).catch(error => {
+      // Older installations require a non-null string. Retry only a rejected insert,
+      // never a lost response, and keep the external URL out of the HLS player.
+      if (error.directusValidation?.field !== "hls_url" || error.directusValidation.type !== "nnull") throw error;
+      return createVersion("");
+    });
     if (master.is_default) await clearDefaultMasters(token, project.id, master.id);
     sendJson(res, 201, { status: "ok", sourceKind: "bilibili", project, master });
+  } catch (error) {
+    // A denied CMS write is a service error. Only the author's own 401/403
+    // should invalidate the authenticated thumbnails on the upload page.
+    throw cmsAccessError(error);
   } finally {
     await fsp.rm(parsed.tempDir, { recursive: true, force: true });
   }
@@ -8722,7 +8736,7 @@ async function handleRequest(req, res) {
   if (req.method === "GET" && url.pathname === "/uploads/video-targets") {
     requireUploadAuth(req);
     res.setHeader("Cache-Control", "no-store");
-    sendJson(res, 200, { targets: videoStorage.targets });
+    sendJson(res, 200, { targets: videoStorage.targets, maxCoverBytes: MAX_ARTICLE_IMAGE_BYTES });
     return;
   }
 
@@ -8759,8 +8773,8 @@ async function handleRequest(req, res) {
     return;
   }
 
-  if ((req.method === "POST" && ["/articles/image-check", "/albums/image-check"].includes(url.pathname)) ||
-      (req.method === "GET" && ["/articles/image-library", "/albums/image-library"].includes(url.pathname))) {
+  if ((req.method === "POST" && ["/articles/image-check", "/albums/image-check", "/uploads/image-check"].includes(url.pathname)) ||
+      (req.method === "GET" && ["/articles/image-library", "/albums/image-library", "/uploads/image-library"].includes(url.pathname))) {
     await handleImageLibrary(req, res, url);
     return;
   }
@@ -9042,6 +9056,10 @@ async function handleAsset(req, url, res) {
 
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
+      // The caller was authorized above. Directus also returns 403 for a missing
+      // storage object. One broken thumbnail must not revoke the author's session.
+      if (response.status === 403) throw httpError(404, "Asset not found.");
+      if (response.status === 401) throw httpError(502, "CMS asset service unavailable.");
       throw httpError(response.status, `Directus asset request failed: ${response.statusText}`);
     }
 

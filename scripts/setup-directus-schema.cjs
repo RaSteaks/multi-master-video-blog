@@ -1668,12 +1668,16 @@ async function repairSiteColorValidation(token) {
 
 async function ensureVideoVersions(token) {
   const endpoint = "/fields/video_masters/hls_url";
-  const { data } = await request(endpoint, { token });
-  if (data.schema?.is_nullable === false || data.meta?.required) {
+  let field = (await request(endpoint, { token })).data;
+  if (field.schema?.is_nullable === false || field.meta?.required) {
     await request(endpoint, {
       method: "PATCH", token,
       body: { meta: { required: false }, schema: { is_nullable: true } }
     });
+    field = (await request(endpoint, { token })).data;
+  }
+  if (field.schema?.is_nullable !== true || field.meta?.required) {
+    throw new Error("video_masters.hls_url must allow null for embedded video versions.");
   }
   await ensureSelectChoice(token, "/fields/video_masters/processing_mode",
     processingModeTypes.find(choice => choice.value === "bilibili"));

@@ -5,6 +5,53 @@ const { startFixture } = require("./helpers/video-upload-fixture.cjs");
 const { webkit } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+async function checkUploadRejection(page, fixture, pass) {
+  await page.getByLabel("视频存储目标").locator("option[value=local]").waitFor({ state: "attached" });
+  const source = page.locator('input[type="file"]').first();
+  const cover = page.getByLabel(/封面图片/);
+  const submit = page.getByRole("button", { name: "上传视频", exact: true });
+  const title = page.getByLabel("标题", { exact: true });
+  await title.fill("Cover limits");
+  await source.setInputFiles(fixture.video);
+  const sharp = require("sharp");
+  const image = sharp({ create: { width: 768, height: 512, channels: 3, background: "#3c728c" } });
+  const large = await image.png({ compressionLevel: 0 }).toBuffer();
+  assert.ok(large.length > 1024 ** 2 && large.length < 12 * 1024 ** 2);
+  await cover.setInputFiles({ name: "large.png", mimeType: "image/png", buffer: large });
+  const error = page.getByRole("alert").filter({ hasText: "超过 1 MiB" });
+  await error.waitFor();
+  assert.equal(await submit.isEnabled(), false);
+  assert.equal(await page.getByRole("img", { name: "封面预览" }).count(), 0);
+  await page.locator(".upload-assets-grid").screenshot({ path: path.join(fixture.output, "cover-size-limit.png") });
+  await page.getByText("Bilibili 链接", { exact: true }).click();
+  await page.getByLabel("Bilibili 视频链接").fill("https://www.bilibili.com/video/BV1B7411m7LV/");
+  const save = page.getByRole("button", { name: "保存版本" });
+  assert.equal(await save.isEnabled(), false);
+  await cover.setInputFiles({ name: "small.png", mimeType: "image/png", buffer: await image.png({ compressionLevel: 9 }).toBuffer() });
+  await error.waitFor({ state: "detached" });
+  await page.getByRole("img", { name: "封面预览" }).waitFor();
+  assert.equal(await save.isEnabled(), true);
+  assert.equal(fixture.stats.creates, 0);
+  pass("Both upload modes enforce the configured cover limit and accept a replacement without creating a session");
+
+  // An empty video reaches the real manifest validator and is rejected before any spool is allocated.
+  await page.getByText("嵌入式 MP4 / MOV", { exact: true }).click();
+  await source.setInputFiles({ name: "empty.mp4", mimeType: "video/mp4", buffer: Buffer.alloc(0) });
+  const [refusal] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === "PUT" && response.url().includes("/api/uploads/video-sessions/")),
+    submit.click(),
+  ]);
+  assert.equal(refusal.status(), 400);
+  await page.getByText(/Invalid upload file/).waitFor();
+  assert.equal(await page.evaluate(() => localStorage.getItem("video-upload-session-v1")), null);
+  assert.equal(await page.locator(".upload-recovery").count(), 0);
+  assert.equal(await title.inputValue(), "Cover limits");
+  await page.getByRole("button", { name: "移除 empty.mp4" }).waitFor();
+  await page.getByRole("img", { name: "封面预览" }).waitFor();
+  await page.getByRole("button", { name: "移除封面" }).click();
+  pass("A rejected initial PUT leaves files and metadata editable and no phantom recovery record");
+}
+
 async function checkVideoVersions(page, fixture, pass) {
   fixture.stats.rate = 0;
   // Isolate the third-party origin. Exercise our real embed URL, not Bilibili availability.
@@ -144,6 +191,8 @@ async function checkVideoVersions(page, fixture, pass) {
     page.on("dialog", dialog => dialog.accept());
     await page.goto(fixture.url);
     await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
+    await checkUploadRejection(page, fixture, pass);
+    const previousCreates = fixture.stats.creates;
     await page.locator('input[type="file"]').first().setInputFiles(fixture.video);
     await page.getByLabel("标题", { exact: true }).fill("Weak network fixture");
     // First chunk travels at 256 Kbps; its ACK is deliberately lost.
@@ -192,7 +241,7 @@ async function checkVideoVersions(page, fixture, pass) {
     await page.waitForFunction(() => document.querySelector(".upload-status")?.textContent?.includes("上传完成，服务器已检测到元数据。")
       || document.querySelector(".upload-status.error"), null, { timeout: 90000 });
     assert.match(await page.locator(".upload-status").innerText(), /上传完成，服务器已检测到元数据。/);
-    assert.equal(fixture.stats.creates, 1);
+    assert.equal(fixture.stats.creates, previousCreates + 1);
     assert.equal(fixture.collections.video_projects.length, 1);
     assert.equal(fixture.collections.video_masters.length, 1);
     assert.equal(fixture.collections.video_masters[0].verification_status, "ready");

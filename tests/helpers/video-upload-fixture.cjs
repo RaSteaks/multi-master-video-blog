@@ -98,6 +98,8 @@ async function startFixture({ oss = false } = {}) {
     await listen(cms, 18055);
     const apiEnv = { HOST: "127.0.0.1", PORT: "18060", DIRECTUS_URL: "http://127.0.0.1:18055",
       DIRECTUS_EMAIL: "fixture@example.invalid", DIRECTUS_PASSWORD: "fixture-only", UPLOAD_API_TOKEN: token,
+      // A non-default limit catches clients that only validate against the 12 MiB fallback.
+      MAX_ARTICLE_IMAGE_BYTES: String(1024 ** 2),
       MEDIA_ROOT: path.join(temp, "media"), VIDEO_NAS_ROOT: nas, FILM_SCAN_ROOT: path.join(temp, "private/film"),
       VIDEO_UPLOAD_ROOT: path.join(temp, "private/video"), RESOURCE_PROFILE: "low-2gb",
       ...(oss ? { CMS_ENV_FILE: path.join(temp, "cms.env") } : { STORAGE_LOCATIONS: "local", VIDEO_STORAGE: "local" }),

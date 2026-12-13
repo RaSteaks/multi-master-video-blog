@@ -161,10 +161,6 @@ async function port() {
       hls_url: "/media/film/sdr/v1/master.m3u8", status: "ready", verification_status: "ready", is_default: true });
     // Exercise the legacy NOT NULL upgrade with an existing published HLS version.
     await request("/fields/video_masters/hls_url", "PATCH", { meta: { required: true }, schema: { is_nullable: false } });
-    await command("video-versions-upgrade", [path.join(root, "scripts/setup-directus-schema.cjs"), "--video-versions-only"]);
-    const hlsField = await request("/fields/video_masters/hls_url");
-    assert.equal(hlsField.schema.is_nullable, true);
-    assert.equal(hlsField.meta.required, false);
     const media = path.join(dir, "media"); await fsp.mkdir(path.join(media, "film/sdr/v1"), { recursive: true });
     await fsp.writeFile(path.join(media, "film/sdr/v1/master.m3u8"), "#EXTM3U\n");
     const apiChild = start("api", [path.join(root, "apps/api/src/server.cjs")], { PORT: String(apiPort),
@@ -177,6 +173,29 @@ async function port() {
     assert.equal((await fetch(cms + `/assets/${file.id}`)).status, 403);
     checks.push("Anonymous CMS collections/files denied; public health is minimal");
     const headers = { Authorization: "Bearer fixture-upload" };
+    const cover = await require("sharp")({ create: { width: 160, height: 90, channels: 3, background: "#588a79" } }).png().toBuffer();
+    const legacyLink = new FormData();
+    legacyLink.set("title", "Legacy link");
+    legacyLink.set("slug", "legacy-link");
+    legacyLink.set("published", "false");
+    legacyLink.set("url", "https://www.bilibili.com/video/BV1B7411m7LV/?spm_id_from=share");
+    legacyLink.set("cover", new Blob([cover], { type: "image/png" }), "video-cover.png");
+    const legacyResponse = await fetch(api + "/uploads/video-links", { method: "POST", headers, body: legacyLink });
+    const legacy = await legacyResponse.json();
+    assert.equal(legacyResponse.status, 201, JSON.stringify(legacy));
+    const legacyMasters = await request(`/items/video_masters?filter[project_id][_eq]=${legacy.project.id}`);
+    assert.equal(legacyMasters.length, 1);
+    assert.equal(legacyMasters[0].hls_url, "");
+    assert.equal(legacyMasters[0].file_url, "https://www.bilibili.com/video/BV1B7411m7LV/");
+    assert.equal(legacyMasters[0].verification_status, null);
+    assert.equal(legacyMasters[0].processing_mode, "bilibili");
+    assert.ok(legacy.project.cover_image);
+    checks.push("A legacy NOT NULL manifest field accepts one Bilibili version and its cover without inventing a playlist");
+
+    await command("video-versions-upgrade", [path.join(root, "scripts/setup-directus-schema.cjs"), "--video-versions-only"]);
+    const hlsField = await request("/fields/video_masters/hls_url");
+    assert.equal(hlsField.schema.is_nullable, true);
+    assert.equal(hlsField.meta.required, false);
     const link = new FormData();
     link.set("projectId", String(project.id));
     link.set("label", "公开版");
@@ -188,7 +207,7 @@ async function port() {
     const registered = await register();
     assert.equal(registered.status, 201, await registered.text());
     assert.equal((await register()).status, 409);
-    const versions = await request("/items/video_masters?sort=id");
+    const versions = await request(`/items/video_masters?filter[project_id][_eq]=${project.id}&sort=id`);
     assert.equal(versions.length, 2);
     assert.equal(versions[0].hls_url, "/media/film/sdr/v1/master.m3u8");
     assert.equal(versions[0].is_default, 1); // SQLite stores Directus booleans as integers.
@@ -295,6 +314,23 @@ async function port() {
       method: "POST", headers: { "Content-Type": "application/json", ...auth }, body: JSON.stringify(body)
     });
     const articleHeaders = { "X-Article-Token": "fixture-article" };
+    const videoLibrary = api + "/uploads/image-library";
+    assert.equal((await fetch(videoLibrary)).status, 401);
+    assert.equal((await fetch(videoLibrary, { headers: articleHeaders })).status, 401);
+    const videoPage = await fetch(videoLibrary, { headers });
+    assert.equal(videoPage.status, 200);
+    assert.match(videoPage.headers.get("cache-control"), /private, no-store/);
+    assert.deepEqual((await videoPage.json()).ids.sort(), [legacy.project.cover_image, scanFile.id, file.id].sort());
+    const coverDescriptor = { size: cover.length, mimeType: "image/png", preview: true,
+      sha256: require("node:crypto").createHash("sha256").update(cover).digest("hex") };
+    assert.deepEqual(await (await checkImage("uploads", coverDescriptor, headers)).json(),
+      { exists: true, previewId: legacy.project.cover_image });
+    assert.equal((await checkImage("uploads", coverDescriptor, articleHeaders)).status, 401);
+    assert.equal((await checkImage("uploads", { ...coverDescriptor, size: 13 * 1024 ** 2 }, headers)).status, 413);
+    const coverThumb = api + `/assets/${legacy.project.cover_image}?key=album-thumb-sm`;
+    assert.equal((await fetch(coverThumb)).status, 404);
+    assert.equal((await fetch(coverThumb, { headers })).status, 200);
+    checks.push("Video authors can browse and match private project covers alongside album images without exposing unrelated files");
     for (const [scope, auth, wrongAuth] of [["articles", articleHeaders, headers], ["albums", headers, articleHeaders]]) {
       const libraryUrl = api + `/${scope}/image-library`;
       assert.equal((await fetch(libraryUrl)).status, 401);
@@ -496,6 +532,9 @@ async function port() {
     }
     const missing = await addPhoto(cold, "before-restore", emptyAlbum.id);
     await detachObject(missing.sdrImage);
+    const missingThumb = api + `/assets/${missing.sdrImage}?key=album-thumb-sm`;
+    assert.equal((await fetch(missingThumb, { headers })).status, 404);
+    assert.equal((await fetch(missingThumb, { headers: { Authorization: "Bearer invalid" } })).status, 401);
     assert.deepEqual(await checkBytes(warm), { exists: false });
     const other = await addPhoto(warm, "same-size-new-bytes", emptyAlbum.id);
     assert.notEqual(other.sdrImage, missing.sdrImage);

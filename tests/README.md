@@ -86,8 +86,10 @@ SHA-256 为 `41cc5f00b7318627f83a67ef8be08aca65a26e6d39d265a6079717e520d6e096`�
 - `node tests/article-reading-modes-browser.cjs` 使用隔离 CMS 和生产构建，在无头 WebKit 与 Firefox 验证阅读语言、导航位置、折叠、打印和作者预览。截图与报告保存在 `test-results/article-reading-modes/`。
 - `article-editor-browser.cjs`：已有测试用 Web 服务时，可由 `ARTICLE_EDITOR_BASE_URL` 指定地址。加 `--fixture` 会构建生产版并启动隔离的 Web、API 和临时 CMS，验证文件夹配图、共享原图链接和代码示例的草稿回读，以及脚注定位和长文编辑的后台附件索引。图库用例覆盖游标翻页、改名原图跨页置顶、服务端撤销令牌时清除预览，以及只改文字后保留页码。
 - `motion-panels-browser.cjs`：使用测试用 Web 服务，地址可由 `MOTION_TEST_URL` 指定。
-- `npm run test:cms-security`：临时 SQLite 和真实 Directus；使用 `--no-node-snapshot`。
-  如需接着运行 `security-browser.cjs`，先用 `HOLD_FIXTURE=1` 保留该隔离 fixture。
+- `npm run test:cms-security` 使用临时 SQLite 和真实 Directus，覆盖视频版本升级前后的 Bilibili 保存、封面图库和权限。
+  运行 `HOLD_FIXTURE=1 npm run test:cms-security`，等测试站点就绪后在另一终端运行 `node tests/security-browser.cjs`，
+  可用无头 WebKit 检查长文件名布局、换图、图库翻页、鉴权失败后清除预览、保存后匹配封面和相簿管理。浏览器测试会在临时库写入草稿，每次使用新建的测试库。
+- `node tests/video-upload-browser.cjs` 使用 1 MiB 的测试封面上限，验证超限拦截、创建任务被拒后保留表单、弱网恢复和版本切换。
 - `node scripts/test-liquid-fluid-webgl.cjs`：隔离 Firefox WebGL 检查，对照工作区与 HEAD；
   结果保存在命令输出标明的临时目录。
 

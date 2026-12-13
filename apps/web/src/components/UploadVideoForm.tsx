@@ -1,19 +1,24 @@
 "use client";
 
-import { FormEvent, useEffect, useEffectEvent, useRef, useState } from "react";
+import { FormEvent, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import Image from "next/image";
 import { useDroppedFiles } from "@/lib/dropped-files";
 import { withDeadline } from "@/lib/abort-deadline";
 import { authorHeaders, canAuthorize, observeAuthorResponse, useAuthorSession } from "@/lib/author-session";
 import { parseBilibiliVideo } from "../../../../shared/bilibili-video.cjs";
 import { dismissAuthorTask } from "@/lib/author-tasks";
 import { AuthorCredential } from "@/components/AuthorCredential";
+import { denyImageLibraryAccess, ImageLibraryProvider, RemoteImageGallery } from "./RemoteImageGallery";
+import { ImageLibraryStatus } from "./ImageLibraryStatus";
+import { MAX_IMAGE_BYTES } from "@/lib/markdown-import";
+import { IMAGE_LIBRARY_UPDATED } from "@/lib/image-library";
 import type { Lang } from "@/components/UploadPageClient";
 import { SLUG_MAX_LENGTH, SLUG_PATTERN, sanitizeSlugInput, slugify, slugifyFileName, timestampSlug } from "@/lib/slug";
 import { VideoProjectPicker, type UploadProject } from "./VideoProjectPicker";
 import { VideoFormatInfo } from "./VideoFormatInfo";
 import type { SourceFormat } from "@/lib/video-format";
-import { matchUploadFiles, rememberedVideoUpload, rememberVideoUpload, transferVideoUpload,
-  uploadDelay, uploadManifest, uploadRequest, type UploadProgress, type VideoUploadSession } from "@/lib/video-upload";
+import { isRetryableVideoUploadError, matchUploadFiles, rememberedVideoUpload, rememberVideoUpload, transferVideoUpload,
+  uploadDelay, uploadManifest, uploadRequest, VideoUploadError, type UploadProgress, type VideoUploadSession } from "@/lib/video-upload";
 
 type UploadState = "idle" | "uploading" | "paused" | "queued" | "processing" | "success" | "error";
 type SourceKind = "embedded" | "master_package" | "hls_package" | "bilibili";
@@ -99,6 +104,9 @@ const translations = {
     xmlClipName: "XML clip name",
     xmlClipNamePlaceholder: "Optional clip/shot name inside Dolby XML",
     coverImage: "Cover image",
+    coverPreview: "Cover preview", coverPreviewFailed: "Can't preview this image", removeCover: "Remove cover",
+    emptyCover: "The cover file is empty. Choose another image or remove it.",
+    coverTooLarge: (limit: string) => `The cover exceeds ${limit}. Choose a smaller image or remove it.`,
     sourceStreamNote: "Source stream metadata is preserved by default.",
     metadata: "Metadata",
     titleLabel: "Title",
@@ -195,6 +203,9 @@ const translations = {
     xmlClipName: "XML 片段名称",
     xmlClipNamePlaceholder: "Dolby XML 内的可选片段/镜头名称",
     coverImage: "封面图片",
+    coverPreview: "封面预览", coverPreviewFailed: "无法预览此图片", removeCover: "移除封面",
+    emptyCover: "封面文件为空，请更换图片或移除封面。",
+    coverTooLarge: (limit: string) => `封面图片超过 ${limit} 限制，请更换较小的图片或移除封面。`,
     sourceStreamNote: "默认保留源流元数据。",
     metadata: "元数据",
     titleLabel: "标题",
@@ -269,9 +280,27 @@ const translations = {
 
 // ── FileDropZone ──────────────────────────────────────────────────────────────
 
+function CoverPreview({ file, lang }: { file: File; lang: Lang }) {
+  const [preview, setPreview] = useState<{ file: File; url: string | null }>();
+  useEffect(() => {
+    // Local previews work before sign-in and never send the original to an image optimizer.
+    const url = URL.createObjectURL(file);
+    setPreview({ file, url });
+    return () => URL.revokeObjectURL(url);
+  }, [file]);
+
+  if (preview?.file !== file) return null;
+  if (!preview.url) return <span role="status" className="file-drop-zone-hint">{translations[lang].coverPreviewFailed}</span>;
+  return <span className="upload-cover-preview">
+    <Image src={preview.url} alt={translations[lang].coverPreview} fill
+      unoptimized loading="eager" draggable={false} onError={() => setPreview({ file, url: null })} />
+  </span>;
+}
+
 function FileDropZone({
   accept,
   fileName,
+  preview,
   texts,
   onChange,
   multiple = false,
@@ -279,6 +308,7 @@ function FileDropZone({
 }: {
   accept?: string;
   fileName: string;
+  preview?: React.ReactNode;
   texts: { drag: string; browse: string; release: string };
   onChange: (file: File | null) => void;
   multiple?: boolean;
@@ -338,7 +368,7 @@ function FileDropZone({
         onChange={handleInputChange}
       />
 
-      <svg
+      {preview || <svg
         className="file-drop-zone-icon"
         viewBox="0 0 24 24"
         fill="none"
@@ -351,7 +381,7 @@ function FileDropZone({
         <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
         <polyline points="17 8 12 3 7 8" />
         <line x1="12" y1="3" x2="12" y2="15" />
-      </svg>
+      </svg>}
 
       {hasFile ? (
         <span className="file-drop-zone-filename">{fileName}</span>
@@ -368,6 +398,14 @@ function FileDropZone({
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+function coverSelectionError(file: File | null, maxBytes: number, lang: Lang) {
+  if (!file) return "";
+  if (!file.size) return translations[lang].emptyCover;
+  if (file.size <= maxBytes) return "";
+  const limit = maxBytes % 1024 ** 2 === 0 ? `${maxBytes / 1024 ** 2} MiB` : `${maxBytes} B`;
+  return translations[lang].coverTooLarge(limit);
+}
 
 function defaultMasterLabel(sourceKind: SourceKind, masterType: string) {
   const baseLabel =
@@ -421,6 +459,8 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const [video, setVideo] = useState<File | null>(null);
   const [masterPackageFiles, setMasterPackageFiles] = useState<File[]>([]);
   const [cover, setCover] = useState<File | null>(null);
+  const [maxCoverBytes, setMaxCoverBytes] = useState(MAX_IMAGE_BYTES);
+  const coverError = coverSelectionError(cover, maxCoverBytes, lang);
   const [dolbyXmlClipName, setDolbyXmlClipName] = useState("");
   const [state, setState] = useState<UploadState>("idle");
   const [progress, setProgress] = useState(0);
@@ -432,11 +472,16 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const isHdr = ["hdr10", "hlg", "dolby_vision"].includes(masterType);
   const storageTarget = target && targets.includes(target) ? target : targets[0];
   const credential = token.trim() || (author.author ? author.csrf : "");
+  const needsUploadSettings = !linked || Boolean(cover);
+  const observeUploadResponse = useCallback((status: number) => {
+    observeAuthorResponse(status, token);
+    if (status === 401 || status === 403) denyImageLibraryAccess("video", credential);
+  }, [credential, token]);
 
   useEffect(() => {
     setTargets([]);
     setTargetFailed(false);
-    if (!credential || sessionId || linked) return;
+    if (!credential || sessionId || !needsUploadSettings) return;
     const controller = new AbortController();
     // Avoid sending a request for every keystroke of a manual token.
     const timer = window.setTimeout(async () => {
@@ -446,20 +491,24 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
           signal: withDeadline(controller.signal, 15000)
         });
         if (controller.signal.aborted) return;
-        observeAuthorResponse(response.status, token);
+        observeUploadResponse(response.status);
         if (!response.ok) throw new Error("Video storage unavailable");
-        const data: { targets: unknown } = await response.json();
+        const data: { targets: unknown; maxCoverBytes?: unknown } = await response.json();
         if (!Array.isArray(data.targets) || !data.targets.length ||
             !data.targets.every((id: unknown): id is StorageTarget => typeof id === "string" && Object.hasOwn(storageNames.en, id))) {
           throw new Error("Invalid video storage configuration");
         }
-        if (!controller.signal.aborted) setTargets(data.targets);
+        if (controller.signal.aborted) return;
+        // Links and file uploads share the CMS cover limit. Older APIs only return targets.
+        const limit = data.maxCoverBytes;
+        setMaxCoverBytes(typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0 ? limit : MAX_IMAGE_BYTES);
+        setTargets(data.targets);
       } catch {
         if (!controller.signal.aborted) setTargetFailed(true);
       }
     }, token ? 300 : 0);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [credential, token, targetRetry, sessionId, linked]);
+  }, [credential, token, targetRetry, sessionId, needsUploadSettings, observeUploadResponse]);
 
   // Until the user edits the slug by hand, derive it from the title, then from the source file name.
   useEffect(() => {
@@ -576,8 +625,19 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         for (let attempt = 0; ; attempt++) {
           try { current = await uploadRequest(id, credential, controller.signal, "PUT", "", manifest.body); break; }
           catch (error) {
-            const status = (error as { status?: number }).status;
-            if (controller.signal.aborted || attempt >= 4 || (status && ![408, 409, 429, 500, 502, 503, 504].includes(status))) throw error;
+            if (controller.signal.aborted) throw error;
+            const retryable = isRetryableVideoUploadError(error);
+            // Only a definite refusal of the initial PUT proves no session exists.
+            // After a lost reply even a rejected retry can refer to an existing job.
+            if (attempt === 0 && !retryable && error instanceof VideoUploadError &&
+                ((error.status >= 400 && error.status < 500) || error.status === 507)) {
+              if (rememberedVideoUpload() === id) rememberVideoUpload(null);
+              sourcesRef.current = [];
+              setSessionId(null); setStorageWarning(false);
+              setState("error"); setMessage(error.message);
+              return;
+            }
+            if (!retryable || attempt >= 4) throw error;
             setMessage(copy.retrying);
             await uploadDelay(Math.min(16_000, 1000 * 2 ** attempt), controller.signal);
           }
@@ -647,6 +707,8 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       : null;
   const hasFile = sourceKind === "embedded" ? Boolean(video) : masterPackageFiles.length > 0;
   const sourceReady = linked ? Boolean(parsedLink && label.trim()) : Boolean(hasFile && storageTarget);
+  // A link needs no storage target. Use the default cover limit if settings are unavailable.
+  const checkingCoverLimit = cover && !targets.length && !targetFailed;
   const slugInvalid = Boolean(slug.trim() && !SLUG_PATTERN.test(slug.trim()));
   const generateSlug = () => {
     setSlug(slugify(title) || (video ? slugifyFileName(video.name) : "") || timestampSlug());
@@ -659,6 +721,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       !slugInvalid &&
       sourceReady &&
       !sourceError &&
+      !coverError && !checkingCoverLimit &&
       (!appendProject || selectedProject) &&
       (!pairedSdr || !isHdr || sdrVideo) &&
       !sessionId && state !== "uploading" && state !== "success"
@@ -724,9 +787,10 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       const response = await fetch("/api/uploads/video-links", {
         method: "POST", headers: authorHeaders(token), body: form, signal: withDeadline(controller.signal, 120000)
       });
-      observeAuthorResponse(response.status, token);
+      observeUploadResponse(response.status);
       const payload: UploadResponse = await response.json();
       if (!response.ok || !payload.project?.id) throw new Error(payload.error || `HTTP ${response.status}`);
+      if (cover) window.dispatchEvent(new Event(IMAGE_LIBRARY_UPDATED));
       setResult(payload);
       setProgress(100);
       setState("success");
@@ -994,15 +1058,26 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
             </>
           )}
 
-          {!appendProject ? <label>
-            {t.coverImage}
-            <FileDropZone
-              accept="image/*"
-              fileName={cover?.name || ""}
-              texts={dropTexts}
-              onChange={setCover}
-            />
-          </label> : null}
+          {!appendProject && !sessionId ? <ImageLibraryProvider scope="video" token={token} lang={lang}>
+            <div className="upload-cover">
+              <label>
+                {t.coverImage}
+                <FileDropZone
+                  accept="image/jpeg,image/png,image/webp,image/gif,image/avif"
+                  fileName={cover?.name || ""}
+                  preview={cover && !coverError && <CoverPreview file={cover} lang={lang} />}
+                  texts={dropTexts}
+                  onChange={setCover}
+                />
+              </label>
+              {cover && <div className="upload-source-file">
+                {coverError ? <span className="slug-error" role="alert">{coverError}</span>
+                  : <ImageLibraryStatus file={cover} maxBytes={maxCoverBytes} />}
+                <button type="button" onClick={() => setCover(null)}>{t.removeCover}</button>
+              </div>}
+            </div>
+            <RemoteImageGallery />
+          </ImageLibraryProvider> : null}
 
           {preview && parsedLink ? <iframe className="upload-wide video-embed" src={parsedLink.embedUrl}
             title={t.preview} allowFullScreen /> : null}

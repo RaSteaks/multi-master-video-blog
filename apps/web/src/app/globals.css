@@ -5548,6 +5548,27 @@ body:has(main[data-route-status]) .create-menu {
   min-width: 0;
 }
 
+.upload-cover {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+
+.upload-cover .file-drop-zone.has-file {
+  padding: 10px;
+}
+
+.upload-cover-preview {
+  position: relative;
+  width: 100%;
+  height: clamp(100px, 12vw, 160px);
+  pointer-events: none;
+}
+
+.upload-cover-preview img {
+  object-fit: contain;
+}
+
 .upload-assets-grid .upload-source-note {
   align-self: end;
   min-height: 112px;
@@ -6142,6 +6163,8 @@ body:has(main[data-route-status]) .create-menu {
 .file-drop-zone {
   position: relative;
   display: flex;
+  /* Let the filename truncate inside the grid cell before it reaches the gallery. */
+  min-width: 0;
   flex-direction: column;
   align-items: center;
   justify-content: center;

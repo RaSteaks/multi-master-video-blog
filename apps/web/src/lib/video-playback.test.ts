@@ -28,6 +28,7 @@ describe("video master selection and automatic SDR fallback", () => {
       processing_mode: "bilibili", hls_url: null, verification_status: null, status: "ready", is_default: true };
     expect(getDefaultMaster([master(1, "sdr"), link])).toBe(link);
     expect(embeddedVideo(link)?.bvid).toBe("BV1B7411m7LV");
+    expect(isPlayableMaster({ ...link, hls_url: "" })).toBe(true);
     const dolby = master(1, "dolby_vision");
     expect(getSdrFallback([link, dolby], dolby)).toBeUndefined();
     expect(isPlayableMaster({ ...link, file_url: "https://example.com/video/BV1B7411m7LV" })).toBe(false);

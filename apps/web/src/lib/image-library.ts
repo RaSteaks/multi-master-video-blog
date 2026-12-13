@@ -1,7 +1,8 @@
 import { withDeadline } from "./abort-deadline";
 import { AuthorSessionError, authorHeaders, observeAuthorResponse } from "./author-session";
 
-export type ImageScope = "article" | "album";
+const libraryPaths = { article: "articles", album: "albums", video: "uploads" };
+export type ImageScope = keyof typeof libraryPaths;
 export type ImageUsage = { created: number; reused: number };
 type ImageMatch = { exists: boolean; previewId?: string };
 export type ImageLibraryPage = { ids: string[]; nextCursor: string | null };
@@ -12,7 +13,7 @@ function isFileId(value: unknown): value is string {
 }
 
 async function libraryRequest(scope: ImageScope, token: string, path: string, signal: AbortSignal, body?: object): Promise<unknown> {
-  const response = await fetch(`/api/${scope === "article" ? "articles" : "albums"}/${path}`, {
+  const response = await fetch(`/api/${libraryPaths[scope]}/${path}`, {
     method: body ? "POST" : "GET", cache: "no-store", redirect: "error",
     headers: { ...authorHeaders(token, scope === "article" ? "article" : "upload"), ...(body && { "Content-Type": "application/json" }) },
     body: body && JSON.stringify(body), signal: withDeadline(signal, 60_000),

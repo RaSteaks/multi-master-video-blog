@@ -23,12 +23,20 @@ Do not expose `8060` directly to the public internet.
 For an existing installation run `node scripts/setup-directus-schema.cjs --video-versions-only`
 against the intended CMS before updating the API and Web services. Full schema setup and
 `--upgrade-only` also apply this change. It adds `video_masters.storage_target`, makes
-`hls_url` nullable for embeds and adds the Bilibili processing mode. Existing HLS URLs
-and default versions remain unchanged.
+`hls_url` nullable for embeds and adds the Bilibili processing mode. The upgrade checks
+the field again after changing it. Existing HLS URLs and default versions remain unchanged.
 
-All three upload routes below accept the same upload credentials or author session as
+The routes below accept the same upload credentials or author session as
 resumable uploads. Paths are relative to the public `/api` prefix.
 
+- `GET /uploads/image-library` returns up to eight authorized image IDs and a
+  `nextCursor`. Pass that value as `cursor` to continue. The gallery includes video
+  project covers alongside readable album and article images. A missing original
+  affects only its own thumbnail.
+- `POST /uploads/image-check` checks a local cover using its `size`, `mimeType` and
+  SHA-256 hex digest (`sha256`). With `preview: true`, a readable match includes a
+  `previewId` for the authenticated thumbnail. The check is read-only. Saving a new
+  video project still uploads the selected cover using the video storage policy.
 - `POST /uploads/video-links` accepts multipart `url`, `label`, `isDefault`, optional
   `notes`, and either `projectId` or new-project metadata including `title`, `slug`,
   `published` and an optional `cover`. A matching slug appends to the existing project.
@@ -36,7 +44,11 @@ resumable uploads. Paths are relative to the public `/api` prefix.
   `file_url` with optional `cid` or `p` and start time `t`. It never downloads the video.
   Only the official player is embedded. Private/unavailable videos and platform restrictions
   can still prevent playback. A valid link has no HLS or FFprobe verification claim.
-- `GET /uploads/video-targets` returns configured IDs in default-first order. Local disk
+  The API writes `hls_url: null`. If a legacy Directus schema explicitly rejects
+  that null value, the API retries just the version insert once with an empty string.
+- `GET /uploads/video-targets` returns configured IDs in default-first order and
+  `maxCoverBytes` (the `MAX_ARTICLE_IMAGE_BYTES` setting, default 12 MiB). Both file
+  uploads and Bilibili links use this limit when a cover is selected. Local disk
   is always available. The existing OSS configuration enables `oss` as the default.
   Set `VIDEO_NAS_ROOT` in the API environment to add `nas`. The endpoint never returns
   mount paths or storage credentials.
@@ -98,6 +110,10 @@ files when reception is incomplete. If browser storage is unavailable, keep the
 displayed task ID for authenticated API lookup. Transfer progress represents
 server-confirmed bytes; waiting and processing are separate named states.
 The form polls queued/running jobs every 3 seconds, or 15 seconds while hidden.
+
+When the initial creation request is explicitly rejected, the browser clears
+that pending ID and keeps the files and metadata available for correction.
+A lost creation response or an error while resuming preserves the recovery ID.
 
 Sessions transition through `receiving → queued → processing → completed`.
 Processing uses the existing bounded media limiter and returns its original

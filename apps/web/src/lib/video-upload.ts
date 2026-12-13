@@ -114,7 +114,7 @@ export function uploadDelay(ms: number, signal: AbortSignal) {
     signal.addEventListener("abort", abort, { once: true });
   });
 }
-const retryable = (error: unknown) => error instanceof VideoUploadError &&
+export const isRetryableVideoUploadError = (error: unknown) => error instanceof VideoUploadError &&
   [0, 408, 409, 429, 500, 502, 503, 504].includes(error.status);
 
 function sendChunk(id: string, index: number, offset: number, chunk: Blob, checksum: string,
@@ -194,7 +194,7 @@ export async function transferVideoUpload<T>(initial: VideoUploadSession<T>, sou
           fileName: file.name, activity: "uploading" });
       } catch (error) {
         signal.throwIfAborted();
-        if (!retryable(error) || attempts++ >= 5) throw error;
+        if (!isRetryableVideoUploadError(error) || attempts++ >= 5) throw error;
         reconcile = true;
         onProgress({ confirmed, total, bytesPerSecond: 0, fileName: file.name, activity: "retrying" });
         await uploadDelay(Math.max((error as VideoUploadError).retryAfter,
@@ -207,7 +207,7 @@ export async function transferVideoUpload<T>(initial: VideoUploadSession<T>, sou
     try { return await uploadRequest<VideoUploadSession<T>>(session.id, token, signal, "POST", "/complete"); }
     catch (error) {
       signal.throwIfAborted();
-      if (!retryable(error) || attempt >= 5) throw error;
+      if (!isRetryableVideoUploadError(error) || attempt >= 5) throw error;
       await uploadDelay(Math.min(30_000, 1000 * 2 ** attempt), signal);
     }
   }

@@ -128,7 +128,7 @@ async function main() {
     assert.equal(stream.status, 206); assert.deepEqual(Buffer.from(await stream.arrayBuffer()), videoBytes.subarray(0, 16));
     pass("video API processes locally, archives source/HLS/cover/metadata under videos and streams ranges after local eviction");
     assert.equal((await fetch(fixture.apiUrl + "/uploads/video-targets")).status, 401);
-    assert.deepEqual(await request("/uploads/video-targets"), { targets: ["oss", "local"] });
+    assert.deepEqual(await request("/uploads/video-targets"), { targets: ["oss", "local"], maxCoverBytes: 12 * 1024 ** 2 });
     videoForm.delete("cover");
     videoForm.set("slug", "local-video");
     videoForm.set("storageTargetId", "local");
