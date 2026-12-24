@@ -2,9 +2,11 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const vm = require("node:vm");
 const { execFile, execFileSync } = require("node:child_process");
+const { createRequire } = require("node:module");
 const { test } = require("node:test");
-const { createRepoUpdater } = require("../scripts/manager-repo.cjs");
+const { createRepoUpdater, SCHEMA_FILES } = require("../scripts/manager-repo.cjs");
 
 function sandbox(t) {
   // Real Git against local repositories only; global and system configuration
@@ -45,6 +47,289 @@ function sandbox(t) {
   return { dir, env, git, write, author, checkout, publish, updater };
 }
 
+// Real Git, signatures, controller, journal and lock. Only the machine-level
+// operations are replaced, so the same checkout can survive a Manager reload.
+async function windowsRollout(t) {
+  const f = sandbox(t);
+  const repo = f.updater({ platform: "win32" });
+  const inputs = Object.fromEntries(SCHEMA_FILES.map(file => [file, "initial schema\n"]));
+  const contract = fs.readFileSync(require.resolve("../scripts/manager-repo.cjs"), "utf8");
+  const from = f.publish({ ...inputs, "scripts/manager-repo.cjs": contract, ".gitignore": "logs/\n" });
+  await repo.fastForward(await repo.prepare(from));
+  const head = () => f.git(f.checkout, "rev-parse", "HEAD");
+  const record = () => JSON.parse(fs.readFileSync(path.join(f.checkout, "logs/schema-update.json")));
+  const state = { failure: "", calls: [], running: new Set(["api", "web"]) };
+  const call = name => {
+    state.calls.push(name);
+    if (state.failure === name) throw Error("failed " + name);
+  };
+  const dashboard = require.resolve("../scripts/manager-dashboard.cjs");
+  function launch() {
+    const context = vm.createContext({
+      require: createRequire(dashboard), __dirname: path.join(f.checkout, "scripts"), module: { exports: {} },
+      process: { platform: "win32", pid: process.pid, execPath: process.execPath, env: { ...f.env, MANAGER_WEB_MODE: "production" } },
+      console, Buffer, URL, AbortSignal, fetch, setTimeout, clearTimeout
+    });
+    vm.runInContext(fs.readFileSync(dashboard, "utf8"), context);
+    const controller = context.module.exports;
+    context.stopProcessService = async service => { call(service.id + ":stop"); state.running.delete(service.id); };
+    context.startProcessService = async service => { call(service.id + ":start"); state.running.add(service.id); };
+    context.getProcessServiceStatus = async service => ({ running: state.running.has(service.id), healthy: state.running.has(service.id) });
+    context.installAppDependencies = async () => call("install");
+    context.buildWeb = async () => call("build");
+    context.preflightLocalSchema = async () => { call("preflight"); return {}; };
+    context.waitForProcessHealth = async () => {};
+    context.upgradeCmsSchema = async () => call("migrate");
+    context.verifyManagerRestart = async () => { call("restart"); throw Error("Unexpected restart"); };
+    const update = (target, options = {}) => controller.withOperation("pull-update",
+      () => controller.handleStackAction("pull-update", { target, ...options }));
+    const pull = (target, previous) => controller.withOperation("repo:pull", () => controller.handleRepoPull(target, false, previous));
+    async function cli(...args) {
+      // Keep the real argument parser, command routing and exit status.
+      const script = require.resolve("../scripts/service-control.cjs");
+      const processStub = { argv: [process.execPath, script, ...args], exitCode: 0 };
+      const output = [];
+      await vm.runInNewContext(fs.readFileSync(script, "utf8"), {
+        require: () => controller, process: processStub,
+        console: { log: value => output.push(value), error: value => output.push(value) }
+      });
+      return { code: processStub.exitCode, text: output.join("\n") };
+    }
+    return { controller, context, update, pull, cli };
+  }
+  return { ...f, from, head, record, state, launch, contract };
+}
+
+test("Windows rejects stale confirmations and explicitly replaces a failed migration or build", async t => {
+  for (const failure of ["migrate", "build"]) await t.test(failure, async t => {
+    const f = await windowsRollout(t);
+    const x = f.publish({ [SCHEMA_FILES[0]]: "X", "apps/web/src/page.tsx": "broken" });
+    const y = f.publish({ "apps/web/src/page.tsx": "fixed" });
+    const { update, pull, controller } = f.launch();
+    f.state.failure = failure;
+    await assert.rejects(update(x), /Retry update/);
+    assert.equal(f.head(), x);
+    const pending = f.record();
+    f.state.calls.length = 0;
+    await assert.rejects(update(y, { restartManager: true }), { statusCode: 409, message: new RegExp("stack pull-update " + y + " --supersede " + x) });
+    await assert.rejects(pull(y), { statusCode: 409 });
+    await assert.rejects(update(x, { applySchema: true }), /Retry update/);
+    await assert.rejects(update(y, { supersedeTarget: f.from }), /Stale supersede/);
+    await assert.rejects(update(f.from, { supersedeTarget: x }), /Expected a fast-forward/);
+    assert.deepEqual(f.state.calls, []);
+    assert.deepEqual(f.record(), pending);
+    await assert.rejects(update(), /Retry update/);
+    assert.equal(f.head(), x);
+    if (failure === "migrate") {
+      f.state.failure = "preflight";
+      await assert.rejects(update(y, { supersedeTarget: x }), /failed preflight/);
+      assert.deepEqual(f.record(), pending);
+    }
+    f.state.failure = "";
+    f.state.calls.length = 0;
+    await update(y, { supersedeTarget: x });
+    assert.equal(f.head(), y);
+    assert.equal(f.record().pending, null);
+    assert.equal(f.state.calls.includes("migrate"), failure === "migrate");
+    assert.deepEqual(f.state.calls.slice(-3), ["build", "api:start", "web:start"]);
+    await assert.rejects(update(y, { supersedeTarget: x }), /Stale supersede/);
+    assert.equal((await controller.repoStatus()).schemaPending, false);
+  });
+});
+
+test("Windows supersede requires the recorded branch at X and reconciles a lost pull checkpoint", async t => {
+  const f = await windowsRollout(t);
+  const x = f.publish({ "apps/web/src/page.tsx": "broken" });
+  const y = f.publish({ "apps/web/src/page.tsx": "fixed" });
+  const { update } = f.launch();
+  f.state.failure = "web:stop";
+  await assert.rejects(update(x), /Retry update/);
+  const replace = () => update(y, { supersedeTarget: x });
+  f.state.failure = "";
+  f.state.calls.length = 0;
+  await assert.rejects(replace(), /reach .* before superseding/);
+  f.git(f.checkout, "switch", "-q", "-c", "other", x);
+  await assert.rejects(replace(), /Unexpected HEAD/);
+  f.git(f.checkout, "switch", "-q", "main");
+  f.git(f.checkout, "merge", "--ff-only", x);
+  f.git(f.checkout, "commit", "--allow-empty", "-qm", "Unrelated manual move");
+  await assert.rejects(replace(), /Unexpected HEAD/);
+  assert.deepEqual(f.state.calls, []);
+  f.git(f.checkout, "switch", "-q", "-C", "main", x);
+  await replace();
+  assert.equal(f.head(), y);
+});
+
+test("Apply schema never pulls, works ahead and mixed Pull only carries the migration through CMS recovery", async t => {
+  const f = await windowsRollout(t);
+  const { update, pull, controller } = f.launch();
+  const y = f.publish({ "config/directus-runtime.json": "{}" });
+  await assert.rejects(update(y, { applySchema: true }), { statusCode: 409 });
+  assert.equal(f.head(), f.from);
+  assert.deepEqual(f.state.calls, []);
+  f.state.failure = "migrate";
+  await assert.rejects(update(f.from, { applySchema: true }), /Retry update/);
+  assert.equal(f.record().pending.from, f.record().pending.target);
+  f.state.failure = "";
+  await assert.rejects(update(y, { supersedeTarget: f.from }), /Pull only/);
+  await pull(y, f.from);
+  assert.equal(f.record().required, true);
+  assert.equal(f.record().pending, null);
+  await assert.rejects(update(), new RegExp("Apply schema.*stack pull-update " + y));
+  await controller.withOperation("cms:restart", () => controller.handleAction("cms", "restart"));
+  f.git(f.checkout, "commit", "--allow-empty", "-qm", "Local deployment");
+  const ahead = f.head();
+  f.git(f.checkout, "remote", "set-url", "origin", path.join(f.dir, "offline"));
+  await update(ahead);
+  assert.equal(f.head(), ahead);
+  assert.equal((await controller.repoStatus()).schemaPending, false);
+  assert.equal(f.state.calls.filter(call => call === "migrate").length, 2);
+});
+
+test("service-control routes both supersede commands, rejects stale targets and applies the current HEAD offline", async t => {
+  const f = await windowsRollout(t);
+  const { cli } = f.launch();
+  const x = f.publish({ [SCHEMA_FILES[0]]: "schema failure" });
+  const y = f.publish({ "apps/web/src/page.tsx": "build failure" });
+  const z = f.publish({ "config/directus-runtime.json": "{}" });
+  f.state.failure = "migrate";
+  assert.equal((await cli("stack", "pull-update", x)).code, 1);
+  f.state.calls.length = 0;
+  const stale = await cli("stack", "pull-update", y);
+  assert.equal(stale.code, 1);
+  assert.match(stale.text, new RegExp("stack pull-update " + y + " --supersede " + x));
+  for (const args of [["api", "start"], ["processes", "start", "cms", "web"],
+    ["stack", "pull-update", y, "--supersede"], ["repo", "pull", y, "--supersede", "short"]]) {
+    assert.equal((await cli(...args)).code, 1);
+  }
+  assert.deepEqual(f.state.calls, []);
+  assert.equal((await cli("stack", "pull-update")).code, 1);
+  assert.equal(f.head(), x);
+  assert.equal((await cli("stack", "pull-update", y, "--supersede", x)).code, 1);
+  assert.equal(f.head(), y);
+  assert.equal(f.record().pending.target, y);
+  assert.equal((await cli("repo", "pull", z, "--supersede", y)).code, 0);
+  assert.equal(f.head(), z);
+  f.state.failure = "";
+  const apply = await cli("stack", "pull-update");
+  assert.equal(apply.code, 1);
+  assert.match(apply.text, new RegExp("Apply schema.*stack pull-update " + z));
+  assert.equal((await cli("cms", "restart")).code, 0);
+  f.git(f.checkout, "remote", "set-url", "origin", path.join(f.dir, "offline"));
+  assert.equal((await cli("stack", "pull-update", z)).code, 0);
+  assert.equal(f.record().pending, null);
+});
+
+test("Supersede checkpoint write failure leaves X usable and a later attempt resets only unfinished work", async t => {
+  const f = await windowsRollout(t);
+  const { update, context } = f.launch();
+  const x = f.publish({ [SCHEMA_FILES[0]]: "first", "deployment/new": "review" });
+  const y = f.publish({ "apps/web/src/page.tsx": "fix" });
+  f.state.failure = "build";
+  await assert.rejects(update(x), /failed build/);
+  const previous = f.record();
+  f.state.calls.length = 0;
+  const save = context.saveSchemaUpdate;
+  context.saveSchemaUpdate = async () => { throw Error("checkpoint is read-only"); };
+  await assert.rejects(update(y, { supersedeTarget: x, restartManager: true }), /read-only/);
+  assert.deepEqual(f.record(), previous);
+  assert.equal(f.head(), x);
+  assert.deepEqual(f.state.calls, []);
+  context.saveSchemaUpdate = save;
+  f.state.failure = "web:stop";
+  await assert.rejects(update(y, { supersedeTarget: x }), /failed web:stop/);
+  const pending = f.record().pending;
+  assert.equal(pending.from, x);
+  assert.equal(pending.target, y);
+  assert.equal(pending.count, 1);
+  assert.equal(pending.impact.web && pending.impact.deployment, true);
+  assert.deepEqual(pending.completed, ["schema:migrate"]);
+  assert.equal(pending.restartManager, undefined);
+  f.state.failure = "";
+  await update();
+  assert.equal(f.head(), y);
+  assert.equal(f.state.calls.includes("migrate"), false);
+});
+
+test("Installed schema inputs survive add, rename, removal, Manager reload and signature drift", async t => {
+  const f = await windowsRollout(t);
+  const source = "scripts/manager-repo.cjs";
+  const added = "scripts/added-input.cjs";
+  const renamed = "scripts/new-input.cjs";
+  const withInput = name => f.contract.replace("const SCHEMA_FILES = [", 'const SCHEMA_FILES = ["' + name + '", ');
+  const x = f.publish({ [source]: withInput(added), [added]: "first", [SCHEMA_FILES[0]]: "X" });
+  f.state.failure = "build";
+  const old = f.launch();
+  await assert.rejects(old.update(x), /failed build/);
+  assert.ok(f.record().pending.completed.includes("schema:migrate"));
+  assert.equal(f.git(f.checkout, "status", "--porcelain"), "");
+  const fresh = f.launch();
+  assert.equal((await fresh.controller.repoStatus()).schemaPending, false);
+  f.state.failure = "";
+  f.state.calls.length = 0;
+  await fresh.update();
+  assert.deepEqual(f.state.calls, ["build", "api:start", "web:start"]);
+  const signature = f.record().signature;
+  f.git(f.author, "rm", "-q", added);
+  const rename = f.publish({ [source]: withInput(renamed), [renamed]: "first" });
+  await fresh.update(rename);
+  assert.notEqual(f.record().signature, signature, "the name contributes to the signature");
+  f.git(f.author, "rm", "-q", renamed);
+  const drop = f.publish({ [source]: f.contract });
+  await fresh.update(drop);
+  assert.equal((await fresh.controller.repoStatus()).schemaPending, false);
+  f.state.failure = "web:start";
+  const more = f.publish({ [SCHEMA_FILES[0]]: "new" });
+  await assert.rejects(fresh.update(more), /failed web:start/);
+  const complete = f.record();
+  assert.ok(complete.pending.completed.includes("api:start"));
+  const missing = SCHEMA_FILES[2];
+  fs.unlinkSync(path.join(f.checkout, missing));
+  const broken = f.launch();
+  const status = await broken.controller.repoStatus();
+  assert.equal(status.updateTarget, more);
+  assert.equal(status.schemaPending, true);
+  assert.match(status.signatureError, /signature unavailable.*directus-asset-presets/);
+  await assert.rejects(broken.update(), /signature unavailable/);
+  assert.deepEqual(f.record(), complete);
+  f.write(f.checkout, missing, "changed");
+  f.state.failure = "";
+  f.state.calls.length = 0;
+  const recovered = f.launch();
+  assert.equal((await recovered.controller.repoStatus()).schemaPending, true);
+  await recovered.update();
+  assert.deepEqual(f.state.calls, ["preflight", "api:stop", "migrate", "build", "api:start", "web:start"]);
+  assert.notEqual(f.record().signature, complete.signature);
+  assert.equal((await recovered.controller.repoStatus()).schemaPending, false);
+});
+
+test("First Pull only reconciles interrupted intent against real HEAD without inventing success", async t => {
+  for (const after of [false, true]) await t.test(after ? "after fast-forward" : "before fast-forward", async t => {
+    const f = await windowsRollout(t);
+    const x = f.publish({ [SCHEMA_FILES[0]]: "revised schema" });
+    const { context, pull } = f.launch();
+    const updater = vm.runInContext("repoUpdater", context);
+    const fastForward = updater.fastForward;
+    updater.fastForward = async plan => {
+      assert.deepEqual(f.record().intent, { from: f.from, target: x, schema: true });
+      if (after) await fastForward(plan);
+      throw Error("simulated interruption");
+    };
+    await assert.rejects(pull(x), /simulated interruption/);
+    const next = f.launch();
+    const status = await next.controller.repoStatus();
+    assert.equal(status.schemaUnconfirmed, !after);
+    assert.equal(f.record().intent, undefined);
+    assert.equal(Boolean(f.record().required), after);
+    assert.equal(Boolean(status.appLaunchBlockReason), after);
+    assert.equal(f.head(), after ? x : f.from);
+    if (after) await next.update(x, { applySchema: true });
+    else await next.pull(x);
+    assert.equal(f.record().intent, undefined);
+    assert.equal(Boolean(f.record().required), !after);
+  });
+});
+
 test("reports an up-to-date checkout and a directory that is not a repository", async t => {
   const fixture = sandbox(t);
   const repo = await fixture.updater().status();
@@ -68,7 +353,8 @@ test("fetch reveals incoming commits and the services they affect without changi
   const status = await repo.status();
   assert.equal(status.behind, 1);
   assert.equal(status.incoming[0].subject, "Change API and Manager");
-  assert.deepEqual(status.impact, { manager: true, dependencies: false, schema: false, api: true, web: false, cms: false, deployment: false });
+  assert.deepEqual(status.impact, { manager: true, dependencies: false, schema: false, api: true, web: false,
+    cms: false, cmsRuntime: false, rootOrCmsDependencies: false, deployment: false });
   assert.equal(fixture.git(fixture.checkout, "rev-parse", "HEAD"), before);
   assert.match(fs.readFileSync(path.join(fixture.checkout, "logs/git.out.log"), "utf8"), /\$ git fetch/);
 });
@@ -153,11 +439,43 @@ test("checkout impact includes the services consuming storage config and the sha
   await repo.fastForward(storage);
   const lock = await repo.prepare(fixture.publish({ "package-lock.json": "{}\n" }, "Update shared dependencies"));
   assert.equal(lock.rootDependencies, true);
-  assert.deepEqual(lock.impact, { manager:false, dependencies:true, schema:false, api:true, web:true, cms:true, deployment:false });
+  assert.deepEqual(lock.impact, { manager: false, dependencies: true, schema: false, api: true, web: true,
+    cms: true, cmsRuntime: true, rootOrCmsDependencies: true, deployment: false });
   await repo.fastForward(lock);
   const schema = await repo.prepare(fixture.publish({ "shared/project-layouts.cjs": "module.exports = {};\n" }, "Update schema"));
   assert.equal(schema.impact.schema, true);
 
+});
+
+test("Windows CMS impact follows the launcher's startup files and keeps schema-only inputs separate", async t => {
+  const fixture = sandbox(t);
+  const repo = fixture.updater({ platform: "win32" });
+  const change = async file => {
+    const plan = await repo.prepare(fixture.publish({ [file]: "changed\n" }));
+    await repo.fastForward(plan);
+    return plan.impact;
+  };
+  for (const file of ["apps/cms/directus/README.md", "apps/cms/directus/.env.example"]) {
+    assert.equal((await change(file)).cms, false, file);
+  }
+  for (const file of SCHEMA_FILES) {
+    const impact = await change(file);
+    assert.equal(impact.schema, true, file);
+    assert.equal(impact.cms, file === "scripts/directus-db-utils.cjs", file);
+    assert.equal(impact.cmsRuntime, file === "scripts/directus-db-utils.cjs", file);
+  }
+  for (const file of ["scripts/run-service.cjs", "config/resource-profile.cjs"]) {
+    const impact = await change(file);
+    assert.equal(impact.cms, true, file);
+    assert.equal(impact.cmsRuntime, false, file);
+  }
+  for (const file of ["config/storage.cjs",
+    "config/directus-runtime.json", "config/private-cms-collections.json", "scripts/directus-health.cjs",
+    "scripts/directus-public-access.cjs", "apps/cms/directus/extensions/fixture/index.js"]) {
+    const impact = await change(file);
+    assert.equal(impact.cms && impact.cmsRuntime, true, file);
+    assert.equal(impact.rootOrCmsDependencies, false, file);
+  }
 });
 
 test("fast-forwards to the exact reviewed commit, even when upstream has moved on", async t => {
@@ -204,7 +522,8 @@ test("workspace dependency graphs isolate Web updates and include changed shared
   lock.packages["apps/web"].devDependencies = { lint: "1.0.0" };
   lock.packages["node_modules/lint"] = { version: "1.0.0", dev: true };
   const web = await publish({ "apps/web/package.json": JSON.stringify(lock.packages["apps/web"]) });
-  assert.deepEqual(web.impact, { manager: false, dependencies: true, schema: false, api: false, web: true, cms: false, deployment: false });
+  assert.deepEqual(web.impact, { manager: false, dependencies: true, schema: false, api: false, web: true,
+    cms: false, cmsRuntime: false, rootOrCmsDependencies: false, deployment: false });
 
   lock.packages["node_modules/shared"].version = "2.0.0";
   const sharedTarget = fixture.publish({ "package-lock.json": JSON.stringify(lock) });
@@ -212,6 +531,7 @@ test("workspace dependency graphs isolate Web updates and include changed shared
   const shared = await repo.prepare(sharedTarget);
   assert.deepEqual((await repo.status()).impact, shared.impact, "Preview and execution use the same dependency graph");
   assert.equal(shared.impact.cms, true);
+  assert.equal(shared.impact.cmsRuntime && shared.impact.rootOrCmsDependencies, true);
   assert.equal(shared.impact.web, true);
   assert.equal(shared.impact.api, false);
   await repo.fastForward(shared);
@@ -231,6 +551,89 @@ test("workspace dependency graphs isolate Web updates and include changed shared
   manifest.overrides = { shared: "3.0.0" };
   const root = await publish();
   assert.equal(root.impact.api && root.impact.web && root.impact.cms, true, "Root install overrides affect all services");
+  assert.equal(root.impact.cmsRuntime && root.impact.rootOrCmsDependencies, true);
+});
+
+test("Windows combined updates separate CMS maintenance from migration prerequisites", async t => {
+  const fixture = sandbox(t);
+  const repo = fixture.updater({ platform: "win32" });
+  const manifest = { private: true, workspaces: ["apps/api", "apps/web", "apps/cms/directus"] };
+  const lock = { lockfileVersion: 3, packages: {
+    "": { ...manifest }, "apps/api": {}, "apps/web": { dependencies: { shared: "^1" } },
+    "apps/cms/directus": { dependencies: { shared: "^1" } }, "node_modules/shared": { version: "1.0.0" }
+  } };
+  await repo.fastForward(await repo.prepare(fixture.publish({
+    ...Object.fromEntries(SCHEMA_FILES.map(file => [file, "initial schema\n"])),
+    "scripts/manager-repo.cjs": fs.readFileSync(require.resolve("../scripts/manager-repo.cjs"), "utf8"),
+    "package.json": JSON.stringify(manifest), "package-lock.json": JSON.stringify(lock)
+  })));
+  // Exercise the same status and stack entry points as service-control, with
+  // real Git and checkpoints but no changes to installed services or packages.
+  const dashboard = require.resolve("../scripts/manager-dashboard.cjs");
+  const context = vm.createContext({
+    require: createRequire(dashboard), __dirname: path.join(fixture.checkout, "scripts"), module: { exports: {} },
+    process: { platform: "win32", pid: process.pid, execPath: process.execPath, env: { ...fixture.env, MANAGER_WEB_MODE: "development" } },
+    console, Buffer, URL, AbortSignal, fetch, setTimeout, clearTimeout
+  });
+  vm.runInContext(fs.readFileSync(dashboard, "utf8"), context);
+  const controller = context.module.exports;
+  const calls = [];
+  context.handleAction = async (id, action) => calls.push(id + ":" + action);
+  context.getProcessServiceStatus = async () => ({ running: true, healthy: true });
+  context.installAppDependencies = async () => calls.push("install");
+  context.preflightLocalSchema = async () => ({});
+  context.waitForProcessHealth = async () => {};
+  context.upgradeCmsSchema = async () => calls.push("migrate");
+  const review = async files => {
+    fixture.publish(files);
+    await controller.handleRepoFetch();
+    return controller.repoStatus();
+  };
+  const update = () => controller.withOperation("pull-update", () => controller.handleStackAction("pull-update"));
+
+  manifest.scripts = { lint: "check-web" };
+  const scripts = await review({ "package.json": JSON.stringify(manifest), "apps/web/src/page.tsx": "web v2\n" });
+  assert.equal(scripts.impact.cms, true);
+  assert.equal(scripts.impact.cmsRuntime, false);
+  assert.equal(scripts.updateBlockReason, "");
+  assert.match((await update()).message, /updated API \+ Web\. Restart Directus CMS\.$/);
+  assert.deepEqual(calls.splice(0), ["web:stop", "api:stop", "install", "api:start", "web:start"]);
+
+  lock.packages["node_modules/shared"].version = "1.1.0";
+  const shared = await review({ "package-lock.json": JSON.stringify(lock) });
+  assert.equal(shared.impact.cmsRuntime, true);
+  assert.equal(shared.updateBlockReason, "");
+  assert.match((await update()).message, /Verify root\/CMS dependencies and install any remaining changes before restarting CMS\. Restart Directus CMS\.$/);
+  assert.deepEqual(calls.splice(0), ["web:stop", "api:stop", "install", "api:start", "web:start"]);
+
+  manifest.scripts.lint = "check-web-v2";
+  const schema = await review({ "package.json": JSON.stringify(manifest), "scripts/directus-asset-presets.cjs": "schema v2\n" });
+  assert.equal(schema.impact.schema, true);
+  assert.equal(schema.updateBlockReason, "");
+  assert.match((await update()).message, /Applied required CMS schema upgrades\. Restart Directus CMS\.$/);
+  assert.deepEqual(calls.splice(0), ["web:stop", "api:stop", "install", "migrate", "api:start", "web:start"]);
+
+  // A new root package can be required by the incoming migration even
+  // when it isn't part of the Directus workspace's dependency graph.
+  const rootManifest = { ...manifest, dependencies: { migration: "1.0.0" } };
+  const rootLock = structuredClone(lock);
+  rootLock.packages[""].dependencies = rootManifest.dependencies;
+  rootLock.packages["node_modules/migration"] = { version: "1.0.0" };
+  const root = await review({ "package.json": JSON.stringify(rootManifest), "package-lock.json": JSON.stringify(rootLock),
+    "scripts/directus-asset-presets.cjs": "schema v3\n" });
+  assert.equal(root.impact.rootOrCmsDependencies, true);
+  assert.match(root.updateBlockReason, /Pull only.*restart CMS.*Apply schema/);
+  await assert.rejects(update(), { statusCode: 409, message: root.updateBlockReason });
+  assert.deepEqual(calls, []);
+
+  // The next reviewed diff has just the schema change and an extension.
+  const mixed = await review({ "package.json": JSON.stringify(manifest), "package-lock.json": JSON.stringify(lock),
+    "apps/cms/directus/extensions/fixture/index.js": "extension v2\n" });
+  assert.equal(mixed.impact.rootOrCmsDependencies, false);
+  assert.match(mixed.updateBlockReason, /Pull only.*restart CMS.*Apply schema/);
+  await assert.rejects(update(), { statusCode: 409, message: mixed.updateBlockReason });
+  assert.deepEqual(calls, []);
+  assert.equal(fixture.git(fixture.checkout, "rev-parse", "HEAD"), schema.upstreamHead.hash);
 });
 
 test("keeps unrelated local edits and refuses edits the update would overwrite", async t => {

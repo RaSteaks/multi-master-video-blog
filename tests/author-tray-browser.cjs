@@ -77,7 +77,8 @@ async function main() {
     await blurFocus();
     await hold();
     assert.equal(await tray.locator('[data-selected="true"]').count(), 0);
-    assert.equal(await tray.getByRole("link").count(), 6);
+    assert.equal(await tray.getByRole("link").count(), 7);
+    assert.equal(await tray.getByRole("link", { name: "首页策展", exact: true }).getAttribute("href"), "/studio/home");
     await page.keyboard.down("Tab");
     assert.ok(await page.evaluate(() => document.activeElement === document.querySelector(".author-tray")));
     await page.keyboard.up("Tab");
@@ -97,6 +98,14 @@ async function main() {
 
     await blurFocus(); await hold();
     const disk = await tray.boundingBox();
+    // Even while the opening animation has barely started, a quick flick
+    // must hit the sector. Freeze the real animation to avoid a timing race.
+    await tray.evaluate(panel => {
+      for (const animation of panel.getAnimations({ subtree: true })) {
+        animation.pause();
+        animation.currentTime = 8;
+      }
+    });
     // Select on the outer ring away from the icon/label, then return to the
     // central dead zone. Both are real CSS-clipped HTML-link hit tests.
     await page.mouse.move(500, disk.y + 10, { steps: 6 });
@@ -127,14 +136,21 @@ async function main() {
     await page.keyboard.up("Tab");
     pass("moving outside cancels; releasing Tab follows the selected author link; form Tab is untouched");
 
+    await blurFocus(); await hold(); await pointAt("首页策展");
+    await page.keyboard.up("Tab");
+    await page.waitForURL(`${fixture.url}/studio/home`);
+    await page.getByRole("group", { name: "切换展区" }).waitFor();
+    pass("the curation sector opens the authenticated homepage editor");
+
     await page.goto(`${fixture.url}/albums/fixture-album`, { waitUntil: "networkidle" });
     await blurFocus(); await hold();
     assert.equal(await tray.getByRole("link", { name: "上传到此相簿", exact: true }).getAttribute("href"), "/albums/fixture-album?action=upload");
     await pointAt("上传到此相簿"); await page.keyboard.up("Tab");
-    await page.getByLabel("相簿管理模式", { exact: true }).waitFor();
-    // AlbumGallery consumes action=upload with router.replace; let that finish
-    // before the test starts an unrelated navigation.
-    await page.waitForURL(`${fixture.url}/albums/fixture-album`);
+    await page.getByRole("region", { name: "相簿管理", exact: true }).waitFor();
+    await page.locator(".album-photo-uploader").waitFor();
+    // The workspace consumes action=upload and keeps its manage flag on Back.
+    await page.waitForURL(url => url.pathname === "/albums/fixture-album" && url.searchParams.has("manage")
+      && !url.searchParams.has("action"));
     await page.waitForLoadState("networkidle");
     await page.goto(`${fixture.url}/albums?dialog=create`, { waitUntil: "networkidle" });
     const modal = page.getByRole("dialog", { name: "新建相簿", exact: true });

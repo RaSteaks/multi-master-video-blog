@@ -258,6 +258,21 @@ async function port() {
     assert.equal((await savePicks([])).status, 200);
     assert.deepEqual((await (await fetch(api + "/home-portfolio")).json()).frames, []);
     assert.equal((await savePicks(null)).status, 200);
+    const curation = api + "/home-curation";
+    const saved = await (await fetch(curation, { headers })).json();
+    const candidates = await (await fetch(curation + "?section=photos&q=Edited", { headers })).json();
+    assert.ok(candidates.items.some(item => item.id === detail.album.photos[0].id && item.albumSlug === album.slug));
+    const originalGallery = (await (await fetch(api + "/home-portfolio")).json()).frames;
+    const curated = { ...saved.config, photos: { mode: "manual", ids: [picked] }, profile: { intro: "Curation fixture" } };
+    const pinned = await fetch(curation, { ...patch(curated), headers: { ...headers, "Content-Type": "application/json" } });
+    assert.equal(pinned.status, 200, await pinned.text());
+    const gallery = await (await fetch(api + "/home-portfolio?gallery=1")).json();
+    assert.deepEqual(gallery.frames.map(frame => frame.id), [picked]);
+    assert.deepEqual((await (await fetch(api + "/home-portfolio")).json()).frames, originalGallery);
+    assert.deepEqual((await (await fetch(curation, { headers })).json()).config, curated);
+    const resetCuration = await fetch(curation, { ...patch(saved.config), headers: { ...headers, "Content-Type": "application/json" } });
+    assert.equal(resetCuration.status, 200);
+    checks.push("Real Directus round-trips home curation, photo search, publication and an independent avatar selection");
     checks.push("Album author picks persist, deduplicate and filter the home feed; a saved empty list overrides old whole-album enrollment");
     const contactFrameSizes = {};
     const transforms = require("../config/directus-asset-presets.json").map(async preset => {

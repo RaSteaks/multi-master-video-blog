@@ -6,7 +6,6 @@ import { PortfolioPlayback, readPortfolioFeed, type PlaybackCaption, type Viewin
 import styles from "./HomePortfolio.module.css";
 
 type Mode = "" | "entering" | "showing" | "returning";
-type EntrySource = "avatar" | "navigation";
 
 // Mobile toolbars change only the height, by less than this.
 const TOOLBAR_PX = 120;
@@ -101,15 +100,16 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
     layer.className = styles.artwork;
     layer.setAttribute("aria-hidden", "true");
     const history: ViewingHistory = { seen: new Set() };
-    // homeScroll is where the return lands; settled is the offset the glass avatar was placed for.
-    let homeScroll = [0, 0], settled = [0, 0];
+    // Keep the requested offset through rotations. A short landscape viewport
+    // can temporarily move the avatar without losing the portrait return point.
+    let entryScroll = [0, 0], homeScroll = [0, 0], settled = [0, 0];
     let viewport = [innerWidth, innerHeight];
     let session: PortfolioPlayback | undefined;
     let pending: Promise<boolean> | undefined;
     let abort: AbortController | undefined;
     let available = false;
     let intents = 0;
-    let waiting: EntrySource | null = null;
+    let waiting = false;
     let target = false, moving = false, active = false, escaping = false;
     let tracks: Animation[] = [];
     let glides: Animation[] = [];
@@ -123,18 +123,13 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
       else delete root.dataset.portfolio;
       document.dispatchEvent(new Event("portfolio-mode"));
     }
-    function setAvailable(hasWorks: boolean) {
-      available = hasWorks;
-      if (hasWorks) anchor.setAttribute("aria-keyshortcuts", "ArrowDown");
-      else anchor.removeAttribute("aria-keyshortcuts");
-    }
     function say(message: string) {
       clearTimeout(hint);
       notice.textContent = message;
       if (message) hint = window.setTimeout(() => { notice.textContent = ""; }, 4000);
     }
     function clearWait() {
-      waiting = null;
+      waiting = false;
       intents++;
       clearTimeout(slow); clearTimeout(timeout); clearTimeout(hover);
       anchor.removeAttribute("aria-busy");
@@ -157,7 +152,7 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
           const feed = await readPortfolioFeed(request.signal);
           if (request.signal.aborted || !feed.frames.length) return false;
           const playback = new PortfolioPlayback(feed, layer, history, () => {
-            setAvailable(false);
+            available = false;
             leave();
           }, caption);
           session = playback;
@@ -170,7 +165,7 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
         // the next attempt reads the selection again.
         function prepared(ready: boolean) {
           if (pending !== attempt) return;
-          setAvailable(ready);
+          available = ready;
           if (ready) return;
           pending = undefined;
           session?.dispose();
@@ -279,7 +274,7 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
       glide(false);
     }
     function enter() {
-      homeScroll = [scrollX, scrollY];
+      entryScroll = homeScroll = [scrollX, scrollY];
       viewport = [innerWidth, innerHeight];
       active = true;
       document.body.append(layer);
@@ -290,7 +285,7 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
       transition(true);
       settled = [scrollX, scrollY];
     }
-    async function toggle(source: EntrySource = "avatar") {
+    async function toggle() {
       if (waiting) { discard(); say(""); return; }
       if (glides.length) {
         // Turn around from the drawn position, like the entry and return do.
@@ -308,7 +303,7 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
       }
       if (dialog.open) { leave(); return; }
       const intent = ++intents;
-      waiting = source;
+      waiting = true;
       say("");
       slow = window.setTimeout(() => {
         anchor.setAttribute("aria-busy", "true");
@@ -324,7 +319,7 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
       } catch { failed = true; }
       if (intent !== intents) return;
       clearWait();
-      setAvailable(ready && !failed);
+      available = ready && !failed;
       if (failed || !ready) {
         discard();
         say(failed ? "作品暂时无法加载，请重试" : "暂无可展示的作品");
@@ -336,6 +331,7 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
      * keep the glass avatar on the avatar. Returns the glass's previous box. */
     function relayout() {
       const previous = floating.getBoundingClientRect();
+      homeScroll = entryScroll;
       for (let attempt = 0; attempt < 2; attempt++) {
         reposition?.cancel();
         clearTracks();
@@ -406,46 +402,31 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
       const owner = element.closest('dialog[open], [role="dialog"]');
       return !owner || owner === dialog;
     }
-    function navigate(showWorks: boolean) {
-      // A pending load already targets the works. Another downward input must not cancel it
-      // or reverse an entry animation, as a second click on the avatar would.
-      if (showWorks !== (Boolean(waiting) || target)) void toggle("navigation");
-    }
+    // Only an open show owns vertical input. Outside it the document, calendar
+    // and tool menus keep their native scrolling and directional navigation.
     let lastWheel = -Infinity;
     let ownsWheelGesture = false;
     document.addEventListener("wheel", event => {
       if ((!event.deltaX && !event.deltaY) || !canNavigate(event)) return;
       const continuing = event.timeStamp - lastWheel < WHEEL_IDLE_MS;
       lastWheel = event.timeStamp;
-      if (!continuing) {
-        // Keep the initial axis so a small vertical tail on a horizontal pan stays native.
-        ownsWheelGesture = Math.abs(event.deltaY) > Math.abs(event.deltaX)
-          && (dialog.open || (event.deltaY > 0 ? available : Boolean(waiting)));
-      }
+      if (!continuing) ownsWheelGesture = dialog.open && Math.abs(event.deltaY) > Math.abs(event.deltaX);
       if (!ownsWheelGesture) return;
       event.preventDefault();
-      // Consume the tail even after returning, so inertia cannot move the restored homepage.
-      if (continuing) return;
-      setInput("pointer");
-      navigate(event.deltaY > 0);
+      if (!continuing && event.deltaY < 0 && target) {
+        setInput("pointer");
+        void toggle();
+      }
     }, { ...options, capture: true, passive: false });
     let ownsArrowUp = false;
     document.addEventListener("keydown", event => {
-      if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
-      if (event.isComposing || !canNavigate(event)) return;
-      const down = event.key === "ArrowDown";
-      if (down && !available && !dialog.open) return;
-      if (!down) {
-        // Repeats of a return key belong to the same press, including after the dialog closes.
-        if (!event.repeat) ownsArrowUp = dialog.open || Boolean(waiting);
-        if (!ownsArrowUp) return;
-      }
+      if (event.key !== "ArrowUp" || event.isComposing || !canNavigate(event)) return;
+      if (!event.repeat) ownsArrowUp = dialog.open;
+      if (!ownsArrowUp) return;
       event.preventDefault();
-      // Capture before the contribution calendar and the open tool menu move their focus.
-      event.stopPropagation();
-      if (event.repeat) return;
+      if (event.repeat || !target) return;
       setInput("keyboard");
-      navigate(down);
+      void toggle();
     }, { ...options, capture: true });
 
     anchor.addEventListener("pointerenter", () => { hover = window.setTimeout(warm, 90); }, options);
@@ -497,8 +478,8 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
     }, options);
     document.addEventListener("visibilitychange", () => { if (document.hidden) settle(); session?.visibility(); }, options);
     document.addEventListener("scroll", event => {
-      // Only a click on the avatar depends on it staying in view. Navigation can start anywhere.
-      if (waiting === "avatar") {
+      // Cancel a slow opening if the visitor has scrolled past the avatar.
+      if (waiting) {
         const r = anchor.getBoundingClientRect();
         if (r.bottom <= 0 || r.top >= innerHeight) discard();
         return;
@@ -518,19 +499,18 @@ export function HomePortfolioAvatar({ children }: { children: ReactNode }) {
     window.addEventListener("online", () => { if (!available) checkSelection(); }, options);
     reduced.addEventListener("change", settle, options);
 
-    // Wheel and arrow cancellation must be synchronous. Check the list on each
-    // visit, even after the one-time hint, and leave input native until it succeeds.
+    // Only advertise the avatar when the author has selected public work.
     let hinted = true;
     try { hinted = sessionStorage.getItem("home-portfolio-hint") === "1"; } catch { /* The label and title still expose the action. */ }
     function checkSelection() {
-      if (active || pending) return;
+      if (active || pending || hinted) return;
       abort?.abort();
       const request = new AbortController();
       abort = request;
-      setAvailable(false);
+      available = false;
       readPortfolioFeed(request.signal).then(feed => {
         if (request.signal.aborted) return;
-        setAvailable(feed.frames.length > 0);
+        available = feed.frames.length > 0;
         if (!available || hinted) return;
         hint = window.setTimeout(() => {
           if (!available || waiting || active || request.signal.aborted) return;

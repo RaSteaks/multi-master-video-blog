@@ -1,2 +1,18 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Files that run on Linux must keep LF even in a Windows checkout.
+*.sh text eol=lf
+deployment/linux/** text eol=lf
+
+# Binary assets: never normalize or diff as text.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.webp binary
+*.avif binary
+*.glb binary
+*.mp4 binary
+*.blend binary
+*.blend[0-9]* binary

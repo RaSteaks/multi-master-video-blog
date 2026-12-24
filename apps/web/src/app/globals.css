@@ -7158,8 +7158,8 @@ body:has(main[data-route-status]) .create-menu {
   }
 }
 
-/* In a short landscape window the same compact cards can sit side by side. */
-@media (max-width: 640px), (max-width: 960px) and (max-height: 500px) and (orientation: landscape) {
+/* A shallow desktop window also needs the compact, horizontal portrait. */
+@media (max-width: 640px), (max-height: 600px) {
   .profile-hub {
     grid-template-columns: auto minmax(0, 1fr);
     grid-template-areas: "avatar name" "avatar role" "bio bio";
@@ -7198,7 +7198,11 @@ body:has(main[data-route-status]) .create-menu {
 
   .profile-hub .summary {
     grid-area: bio;
+    /* WebKit can shrink a pre-line grid item to slightly less than its
+       longest line and wrap even short, explicitly separated sentences. */
+    width: 100%;
     max-width: none;
+    overflow-wrap: anywhere;
     margin-top: 16px;
     font-size: 1rem;
     line-height: 1.65;
@@ -11010,13 +11014,13 @@ select:not([multiple], [size]) {
   }
 }
 
-/* ---- Home, 641-960px: one centered column (profile, calendar, action dock, collection).
-   Replaces the side-rail grid whose per-item vertical offsets looked unbalanced on tablets. ---- */
-@media (min-width: 641px) and (max-width: 960px) {
+/* Tablet defaults. Short windows reuse the same unshifted widgets in
+   columns, so that the profile and calendar share their edges. */
+@media (min-width: 641px) and (max-width: 960px), (min-width: 961px) and (max-width: 1200px) and (max-height: 600px) {
   .orbital-home {
     min-height: 100dvh;
     padding:
-      clamp(32px, 5vh, 56px)
+      24px
       24px
       calc(76px + env(safe-area-inset-bottom));
     place-content: center;
@@ -11029,7 +11033,7 @@ select:not([multiple], [size]) {
     min-height: 0;
     flex-direction: column;
     align-items: stretch;
-    gap: 20px;
+    gap: 12px;
     margin: 0 auto;
     transform: none;
     transition: none;
@@ -11054,6 +11058,7 @@ select:not([multiple], [size]) {
     justify-self: auto;
     width: 100%;
     margin-left: 0;
+    padding-block: 22px;
   }
 
   .home-contributions-slot {
@@ -11145,28 +11150,103 @@ select:not([multiple], [size]) {
   }
 }
 
-@media (min-width: 641px) and (max-width: 960px) and (max-height: 500px) and (orientation: landscape) {
-  .orbital-home {
-    padding-top: 16px;
-  }
-
-  .orbital-stage {
-    width: min(800px, 100%);
-    gap: 12px;
-  }
-
+@media (min-width: 560px) and (max-width: 1200px) and (max-height: 600px) and (orientation: landscape) {
+  .orbital-home { padding-top: 8px; }
+  .orbital-stage { width: min(800px, 100%); }
   .orbital-canvas {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
+    grid-template-rows: auto 1fr auto;
+    gap: 6px 12px;
   }
 
-  /* The calendar sits under the profile and the dock beside it, so the dock keeps
-     its first-screen position and the collection keeps its own height. */
-  .orbital-canvas > .profile-hub { grid-area: 1 / 1; }
-  .orbital-canvas > .home-contributions-slot { grid-area: 2 / 1; }
-  .orbital-canvas > .orbit-collection { grid-area: 1 / 2; }
-  .orbital-canvas > .home-action-row { grid-area: 2 / 2; align-self: start; }
+  /* Share the middle row so the calendar and dock align at the bottom
+     without stacking both full columns above the film on a short phone. */
+  .orbital-canvas > .profile-hub { grid-area: 1 / 1; padding: 10px 16px; }
+  .profile-hub .profile-avatar { width: 54px; }
+  .profile-hub h1 { font-size: 1.6rem; }
+  .profile-hub .summary { font-size: .88rem; margin-top: 6px; line-height: 1.4; }
+  .orbital-canvas > .home-contributions-slot { grid-area: 2 / 1 / 4 / 2; }
+  .orbital-canvas > .orbit-collection { grid-area: 1 / 2 / 3 / 3; padding: 12px; }
+  .orbital-canvas > .home-action-row { grid-area: 3 / 2; gap: 8px; }
+  .home-action-row > .home-free-widget { padding-inline: 6px; gap: 5px; }
+  .orbit-collection .collection-links { gap: 5px; margin-top: 0; }
+  .orbit-collection .collection-links a { min-height: 39px; padding-block: 3px; }
+  .orbital-home .home-contact-slot {
+    --strip-frame-width: 72px;
+    --strip-frame-height: 48px;
+    --strip-rail-height: 14px;
+    --strip-bottom-padding: 8px;
+    margin-top: 6px;
+  }
+}
+
+/* Short phones omit the calendar, leaving room below the portrait for
+   the three shortcuts. Keep their hit areas separate from the film. */
+@media (min-width: 560px) and (max-width: 640px) and (max-height: 600px) and (orientation: landscape) {
+  .orbital-stage { padding-block: 0; }
+  .orbital-canvas > .home-action-row { grid-area: 2 / 1 / 4 / 2; }
+  .orbital-canvas > .orbit-collection { grid-area: 1 / 2 / 4 / 3; }
+}
+
+/* On a short laptop, the tall tablet stack can put the entire film strip
+   below the viewport. Keep the profile, calendar and dock together, with
+   the collection beside them. Long biographies can still grow the page. */
+@media (min-width: 641px) and (max-width: 1200px) and (min-height: 601px) and (max-height: 970px) {
+  .orbital-home { padding-top: clamp(16px, 3vh, 28px); }
+  .orbital-stage {
+    display: block;
+    transform: none;
+    width: min(850px, 100%);
+  }
+  .orbital-canvas {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) clamp(280px, 36%, 318px);
+    gap: 14px clamp(24px, 4vw, 56px);
+    align-items: center;
+  }
+  .orbital-canvas > .profile-hub {
+    grid-area: 1 / 1;
+    width: 100%;
+    margin: 0;
+    padding: 22px;
+    --motion-x: 0px;
+    --motion-y: 0px;
+  }
+  .profile-hub .profile-avatar { width: 96px; height: 96px; margin-bottom: 16px; }
+  .profile-hub h1 { font-size: clamp(2rem, 4vw, 2.8rem); }
+  .orbital-canvas > .home-contributions-slot { grid-area: 2 / 1; width: 100%; }
+  .orbital-canvas > .orbit-collection { grid-area: 1 / 2 / 4 / 3; align-self: center; }
+  .orbital-canvas > .home-action-row {
+    display: grid;
+    grid-area: 3 / 1;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .home-action-row > .home-free-widget {
+    grid-area: auto;
+    width: 100%;
+    max-width: none;
+    padding: 0 6px;
+    --motion-y: 0px;
+  }
+}
+
+@media (min-width: 641px) and (min-height: 601px) and (max-height: 750px), (min-width: 1201px) and (max-height: 600px) {
+  .orbital-home { padding-top: 14px; }
+  .orbital-canvas { min-height: 0; row-gap: 10px; }
+  .orbital-canvas > .profile-hub { padding: 16px; }
+  .profile-hub .profile-avatar { width: 78px; height: 78px; margin-bottom: 12px; }
+  .profile-hub h1 { font-size: 2.25rem; margin-bottom: 4px; }
+  .profile-hub .profile-role { margin-bottom: 6px; }
+  .orbital-canvas > .home-contributions-slot, .orbital-canvas > .home-action-row { margin-top: 0; }
+  .orbital-home .home-contact-slot { margin-top: 10px; }
+}
+
+@media (min-width: 1201px) and (max-height: 600px) {
+  .profile-hub .profile-avatar { width: 64px; height: 64px; margin-bottom: 0; }
+  .profile-hub .summary { margin-top: 8px; }
+  .orbital-home .home-contact-slot { --strip-frame-width: 81px; --strip-frame-height: 54px; --strip-bottom-padding: 8px; }
 }
 
 /* Reference signals in the empty side of the composition. On narrower screens,
@@ -11774,12 +11854,12 @@ html[data-watching="fullscreen"] .create-menu { opacity: 0; pointer-events: none
   position: fixed; width: var(--author-tray-size); height: var(--author-tray-size);
   border-radius: 50%; overflow: hidden; background: var(--surface-strong); color: var(--text);
   box-shadow: 0 18px 44px -12px rgb(0 0 0 / 0.6);
-  /* The appearance panel's circular reveal, centred on the pointer. Sectors are
-     live from the first frame, so a fast flick never waits for the animation. */
+  /* The circular reveal clips only the decorative SVG. Clipping this
+     parent would also trim the links' hit areas during a fast flick. */
   --reveal-x: 50%;
   --reveal-y: 50%;
   --reveal-r: 52%;
-  animation: bg-panel-reveal 220ms var(--motion-ease);
+  animation: author-tray-fade-in 150ms var(--motion-ease);
 }
 .author-tray:focus { outline: none; }
 .author-tray-action { position: absolute; inset: 0; background: transparent; color: var(--text); cursor: pointer; transition: none; }
@@ -11790,7 +11870,7 @@ html[data-watching="fullscreen"] .create-menu { opacity: 0; pointer-events: none
 .author-tray-action svg { width: 20px; height: 20px; }
 /* Decoration only: blades turn and the opening dilates here, while the Links'
    hit areas above stay fixed, so a fast flick never lands on a moving target. */
-.author-tray-iris { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+.author-tray-iris { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; animation: bg-panel-reveal 220ms var(--motion-ease); }
 .author-tray-metal-inner { stop-color: var(--surface-overlay); }
 .author-tray-metal-outer { stop-color: var(--surface-strong); }
 .author-tray-blades, .author-tray-hole { transform-box: view-box; transform-origin: 50% 50%; }
@@ -11837,7 +11917,7 @@ html[data-watching="fullscreen"] .create-menu { opacity: 0; pointer-events: none
   to { opacity: 0; scale: 1.04; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .author-tray, .author-tray-center, .author-tray-action-copy, .author-tray-blades, .author-tray-hole { animation: none; }
+  .author-tray, .author-tray-iris, .author-tray-center, .author-tray-action-copy, .author-tray-blades, .author-tray-hole { animation: none; }
   .author-tray-action { transition: none; }
 }
 @media print { .author-tray-layer { display: none; } }

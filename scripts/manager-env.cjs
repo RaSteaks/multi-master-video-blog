@@ -74,7 +74,7 @@ async function mediaActivity(token, request = fetch) {
   } catch { return null; } // Unavailable is never equivalent to idle.
 }
 
-function createEnvManager({ files, processEnv, activity = mediaActivity, checkBuild, restart }) {
+function createEnvManager({ files, processEnv, activity = mediaActivity, checkBuild, restart, appLaunchBlockReason }) {
   async function read(file) {
     const current = await files.open(file);
     current.shared = {};
@@ -139,9 +139,16 @@ function createEnvManager({ files, processEnv, activity = mediaActivity, checkBu
     const action = impact(file, keys, source.consumers);
     const apply = saving && payload.apply === true;
     let manual = "";
-    if (file === "manager") manual = "请在原进程管理器中重启 Manager，重新登录后生效。";
+    if (file === "manager") manual = keys.some(key => ["MANAGER_HOST", "MANAGER_PORT", "MANAGER_BASE_PATH"].includes(key))
+      ? "请核对代理与新地址，在原进程管理器中重启 Manager 后使用新地址登录。"
+      : "保存后可在 Service Manager 面板点击 Restart Manager，然后重新登录。按钮不可用时请从原启动位置重启。";
     else if (!source.canApply) manual = "当前平台仅支持保存，请自行重启开发进程。";
     else if (keys.some(key => ["HOST", "PORT"].includes(key))) manual = "监听地址变更后需同步调整代理和健康检查，请手动重启。";
+    // Reuse the preview's save-only state, and recheck under the operation
+    // lock before writing any file or attempting the first service restart.
+    if (!manual && (!saving || apply) && action.services.some(id => id === "api" || id === "web")) {
+      manual = await appLaunchBlockReason?.() || "";
+    }
     if (apply && manual) throw conflict(manual);
     let jobs, api, token;
     const busy = counts => !counts || counts.active || counts.pending || counts.writes;

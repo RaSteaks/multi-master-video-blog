@@ -288,6 +288,16 @@ Linux 上 Manager 从 systemd 读取单元状态和 MainPID，同时检查数据
 
 默认控制 PostgreSQL 集群 `postgresql@17-main.service` 及 `video-blog-{cms,api,web}.service`。用 `pg_lsclusters` 和 `systemctl status postgresql@17-main.service` 核对实例；如果不同，在仓库根目录的 `.env` 设置 `MANAGER_POSTGRES_UNIT` 并同步替换下方 sudoers 文件中的集群单元名。请勿选择管理所有数据库集群的 `postgresql.service`。
 
+**首次托管 Manager**。已有 Manager 单元的主机可以直接核对下方权限。手动启动的 Manager 需要先交给 systemd 托管，之后才能在页面上重启自己。仓库提供了 [独立单元模板](../deployment/linux/systemd/video-blog-manager.service.example)，默认用户为 `admin`，工作目录为 `/home/admin/multi-master-video-blog`。安装前检查模板和实际的 Node 路径，在根目录 `.env` 或 `/etc/video-blog/manager.env` 设置 `MANAGER_AUTH_PASSWORD`。按主机情况修改 `CMS_ENV_FILE`，确保 Manager 账号可以读取对应文件。如果使用仓库内的 Directus 配置，去掉该行。保留现有单元使用的环境变量和代理地址。
+
+```bash
+# 仅首次安装。先从原启动位置停止旧 Manager，避免占用同一端口。
+sudo install -o root -g root -m 0644 deployment/linux/systemd/video-blog-manager.service.example /etc/systemd/system/video-blog-manager.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now video-blog-manager.service
+systemctl status video-blog-manager.service
+```
+
 对于当前以 admin 运行的 Manager，从仓库根目录安装权限配置：
 
 ```bash
@@ -300,7 +310,7 @@ sudo -u admin sudo -n -l /usr/bin/systemctl --no-block restart video-blog-manage
 sudo systemctl restart video-blog-manager
 ```
 
-若 Manager 使用其他账号，先把模板中的 admin 改为该服务账号并校验。受控单元文件及其根权限启动脚本必须只允许可信管理员修改；CMS/API/Web 单元使用非 root 用户运行。Manager 单元需允许 sudo 提权；不要为它启用 `NoNewPrivileges=true`。sudoers 授权四个服务的启停、固定 Web 构建单元的 start，以及 Manager 单元自身的 `--no-block restart`。Manager 账号需要能写仓库 logs 目录。CMS/API/Web 单元把输出写入 journald，面板的 **Live output** 通过 `journalctl -u <单元>` 读取；这些单元以其他系统账号运行时，Manager 账号需加入 `systemd-journal` 组（`sudo usermod -aG systemd-journal admin`，再重启 Manager 单元），否则只能看到 journalctl 的权限提示。数据库和 CMS 健康检查读取项目的 Directus 配置，部署在 /etc 的配置应通过 Manager 单元的 EnvironmentFile 提供相应的数据库及健康检查凭据。
+若 Manager 使用其他账号，先把模板中的 admin 改为该服务账号并校验。受控单元文件及其根权限启动脚本必须只允许可信管理员修改；CMS/API/Web 单元使用非 root 用户运行。Manager 单元需允许 sudo 提权；不要为它启用 `NoNewPrivileges=true`。sudoers 授权四个服务的启停、固定 Web 构建单元的 start，以及 Manager 单元自身的 `--no-block restart`。Manager 账号需要能写仓库 logs 目录。CMS/API/Web 单元把输出写入 journald，面板的 **Live output** 通过 `journalctl -u <单元>` 读取；这些单元以其他系统账号运行时，Manager 账号需加入 `systemd-journal` 组（`sudo usermod -aG systemd-journal admin`，再重启 Manager 单元），否则只能看到 journalctl 的权限提示。数据库和 CMS 健康检查使用相同的 Directus 配置。部署在 /etc 时，可用 CMS_ENV_FILE 指向 Manager 账号可读的配置，也可通过 Manager 单元的 EnvironmentFile 注入对应凭据。
 
 #### 通过 Manager 管理环境配置
 
@@ -312,7 +322,7 @@ Manager 只监听本机（默认 `127.0.0.1:8070/manager`）。从本机或受�
 | `cms.env` | 重启 CMS。API 通过 `CMS_ENV_FILE` 读取 `STORAGE_*`，这些改动还需要重启 API |
 | `web.env` | 重启 Web。`NEXT_PUBLIC_*`、`SITE_*`、`API_INTERNAL_URL`、构建设置等需要重新构建生产版 |
 | `resources.env` | 依照 systemd 实际加载关系依次重启 CMS、API、Web。服务专用文件中的同名设置优先 |
-| Manager 根目录 `.env` | 只保存，由原进程管理器重启。进程中已经注入的设置显示为只读 |
+| Manager 根目录 `.env` | 保存后可点 **Restart Manager**。修改地址、端口或访问前缀时需要从原启动位置重启。进程中已经注入的设置显示为只读 |
 
 **安装可选的受限助手**。默认 `/etc/video-blog` 为 `root:video-blog 0750`，四个配置文件为 `root:video-blog 0640`。保持这些权限。助手使用系统 Python 3 标准库，独立安装在 root 控制的目录。先审阅受信任版本的助手和 sudoers，并同步更新 `update-native.sh`。不得让 sudo 执行工作区、release 或任何普通用户能改动的脚本，不要授权通用 Python、shell、文件复制命令或通配路径。
 
@@ -391,22 +401,31 @@ sudo -u admin sudo -n -l /usr/bin/systemctl start video-blog-web-build.service
 
 #### Manager 自身的监控与重启
 
+**只需重载 Manager** 时，直接点 **Service Manager → Restart Manager**。**Restart all** 只重启 PostgreSQL、CMS、API 和 Web。如果只是重建生产前端，可以在 Frontend Web 点 **Build + Restart**。Manager 先检查运行模式和构建单元，检查通过后才停止 Web、构建、启动并检查健康状态。构建失败会保持 Web 停止，修复后可再次点击该按钮。
+
 **Service Manager** 面板显示 Manager 的 PID、运行时长、内存、事件循环 p99 延迟、状态接口响应时间，以及 `video-blog-manager.service` 的单元状态和 systemd 自动重启次数。磁盘上的 Manager 代码与运行中的副本不一致时（例如 Pull 之后），面板提示需要重启。单元名不同时，在仓库根目录 `.env` 设置 `MANAGER_SYSTEMD_UNIT`，并同步修改 sudoers 中的单元名。
 
 出现 **Restart needed** 时，可执行的 **Restart Manager** 按钮会高亮。按钮灰显时，面板会说明原因。Manager 必须由配置的 systemd 单元托管，直接运行 Node 和通过 npm 或 shell 启动子进程都支持。要核对归属，在服务器执行 `systemctl status <面板显示的 PID>`。如果该 PID 属于其他单元或终端会话，应从原启动位置重启。
 
 **Restart Manager** 执行 `sudo -n /usr/bin/systemctl --no-block restart <单元>`。systemd 先接收重启任务，再停止当前进程。有任务正在执行、无法确认进程归属、sudoers 未授权或磁盘上的 Manager 代码无法加载时，Manager 会拒绝重启。其他服务继续运行。会话只保存在内存中，重启后需要重新登录。单元未把输出写入 `logs/manager.*.log` 时，**Logs** 读取 `journalctl -u <单元>`。
 
+重启前还会检查新代码在当前环境下能否保持登录入口和访问地址。若修改了 systemd 注入的环境，需另外核对单元启动时的实际值。页面会等待最多 90 秒，通过独立的 Manager 状态请求确认启动标识已变化。连接中断时只查询状态，不重复提交重启。若未确认，先检查 `systemctl status video-blog-manager.service` 和 `journalctl -u video-blog-manager.service -n 80`。
+
 #### 通过 Manager 更新 Git 仓库
 
 **Check for updates** 列出待拉取提交及其影响范围。**Pull** 只快进到确认的提交。Manager 会解析 CMS、API 和 Web 单元的 `WorkingDirectory`，在面板列出使用当前 Git 仓库或对应工作区的服务。
+
+更新涉及 Manager 已加载的文件且支持页面重启时，可在拉取确认框勾选 **Restart Manager after a successful update**，默认不勾选。即使关闭页面，服务端也会按确认的计划执行。只有更新步骤全部成功且新版 Manager 通过预检，才会保存更新结果并请求重启。若只有 Manager 重启预检失败，任务仍显示成功，保留应用更新结果，并提示 `Applications updated. Manager restart failed: <reason>`。页面保持连接，修复后单独点击 **Restart Manager** 即可。
 
 - **直接从 Git clone 目录运行**：拉取成功后，Manager 只更新受影响且原先运行的服务。多个模块受影响时，先按 Web → API → CMS 停止，再按 CMS → API → Web 启动，跳过未受影响的模块。每一步启动必须通过应用 HTTP 健康检查才进入下一步，systemd 的 `active` 状态本身不代表健康。只有 API 改动时只重启 API。Web 为 Development 时直接重启；Production 时先检查构建单元，轮到 Web 更新时构建再启动。按上一节配置与 Web 同账号、同工作目录的 `video-blog-web-build.service`。健康检查或构建失败会显示失败步骤并中止后续启动。原先已停止的服务不会被自动启动。
 - **依赖改动**：Manager 比较更新前后的 npm 工作区依赖图，覆盖直接、间接、构建和 peer 依赖；只属于 Web 的依赖或 lint 工具变化不会重启 CMS/API，共享依赖变化会更新实际引用它的模块。根安装依赖、脚本、overrides 或工作区配置变化仍按全部服务处理；旧版、缺失或不完整的锁文件无法可靠判断时也按全部服务处理。受影响工作区会在启动前安装依赖。请以有权写入 checkout 及其 `node_modules` 的非 root 账号运行 Manager。
 - **自动 schema 升级**：CMS、API、Web 都使用当前 checkout 时，Pull 会检查 schema 定义的内容指纹。首次启用、定义变化或上次升级未完成时，在 CMS 就绪后运行新代码的 `setup-directus-schema.cjs --upgrade-only`，成功后才启动 API、构建并启动 Production Web。该模式补齐集合、字段、关系和应用管理的图片预设，执行已明确的字段兼容修复；不修改站点内容、自定义校验、匿名访问策略、编辑器默认值或 Insights 面板。迁移需要 CMS 管理员凭据，沿用项目 CMS `.env` 和 Manager 已注入的环境；外置配置可在 Manager 环境设置 `CMS_ENV_FILE=/etc/video-blog/cms.env`。
 - **升级状态与重试**：`logs/schema-update.json` 保存已完成的 schema 指纹，以及所有未完成 checkout 更新的影响范围和原先运行的服务，不保存凭据。普通依赖安装、构建、健康检查失败也会保留重试状态，Manager 重启后仍可读取。任务面板显示失败阶段，Schema 输出可在日志查看器的 **Schema** 标签查看。修正问题后点击 **Retry update**，即使 Git 已是最新也会按原影响范围重新执行更新，并恢复此前运行的服务；后续服务不会越过失败步骤启动。定义未变化且迁移已完成时不重复迁移。首次加载新版 Manager 后，若代码已更新但 schema 尚未确认，面板会提供 **Apply schema**，无需终端迁移命令。
+- **核对指纹**。Manager 按磁盘上 `scripts/manager-repo.cjs` 的 `SCHEMA_FILES` 顺序计算文件名和内容的指纹。拉取后即使用新清单，已移除的输入不再参与计算。若清单中的文件缺失，状态会提示指纹不可用，保留恢复记录，且不会将迁移记为成功。修复对应文件后重试。Schema 日志会显示脱敏后的 Directus 错误码和简短说明。CMS 地址中不能包含登录凭据。
 - **CMS 健康检查认证**：健康检查与 schema 升级都读取 `CMS_ENV_FILE` 指定的外置 CMS 配置，未指定时读取项目 CMS `.env`，进程环境优先。健康检查优先使用 `DIRECTUS_HEALTH_EMAIL` / `DIRECTUS_HEALTH_PASSWORD`，其次 `DIRECTUS_EMAIL` / `DIRECTUS_PASSWORD`，再其次管理员凭据。缓存 token 收到 401/403 后会清除，下次轮询重新登录；401/403、503 和非 `ok` 健康状态都不会被当作启动成功。持续 403 时应核对账号与 CMS 的认证配置。
-- **独立 release**：运行在 `/opt/video-blog/current` 等其他目录的单元仍使用原 release。面板提供 `update-native.sh` 对应目标提交的部署命令。Manager 代码变动后仍通过 **Restart Manager** 单独加载。
+- **独立 release**：运行在 `/opt/video-blog/current` 等其他目录的单元仍使用原 release。即使只有 schema 变化，确认框和执行结果也会列出 **Deploy release units** 和指向已审核提交的 `update-native.sh` 命令。请通过该发布流程升级 schema。重启 Manager 不会切换这些单元的 release。
+
+systemd 的重试沿用原服务列表和健康检查顺序。若需用新提交修复旧版本，先 **Check for updates**，再确认新目标。不要删除恢复记录，删除文件属于不受支持的最后手段。Windows 本地模式另有 [替换失败提交的操作与 CLI](deployment.md#recovering-a-windows-update)，包括 `stack pull-update NEW --supersede PENDING` 和混合升级用的 `repo pull NEW --supersede PENDING`。迁移前阻止 API/Web 启动、重试时识别并重启不健康的本地进程也仅适用于 Windows。
 
 四个服务卡片出现错误时会显示 **Copy error**。按钮复制服务名称、定位信息和当前错误详情，使用已有提示条反馈结果；普通 HTTP 页面会使用选择复制回退。错误恢复后按钮隐藏，更新进行中仍可复制诊断信息。
 

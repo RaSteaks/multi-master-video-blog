@@ -4,6 +4,9 @@ import Link from "next/link";
 import { HomePortfolioAvatar } from "@/components/HomePortfolioAvatar";
 import { ContactStrip } from "@/components/ContactStrip";
 import { GitHubContributions } from "@/components/GitHubContributions";
+import { HomeExhibition } from "@/components/HomeExhibition";
+import scenes from "../../../public/home/scenes.json";
+import styles from "@/components/HomeExhibition.module.css";
 import { HomeDiagram } from "@/components/HomeDiagram";
 import { IntentLink } from "@/components/IntentLink";
 import { getContactSheet, getCounts } from "@/lib/directus";
@@ -26,32 +29,35 @@ export default function Home() {
   const frames = lowMemory ? Promise.all(Object.values(counts)).then(() => getContactSheet()) : getContactSheet();
 
   return (
-    <main className="orbital-home" aria-label={siteConfig.home.profileName}>
-      <div
-        className="orbital-stage"
-        style={{ "--home-stage-height": homeLayout.stage.minHeight } as HomeWidgetStyle}
-      >
-        <div className="orbital-canvas">
-          <ProfileHub layout={homeLayout.widgets.profileHub} titleId="home-title" />
-          <div className="home-contributions-slot">
-            <Suspense fallback={<GitHubContributions calendar={initialContributions} />}>
-              <HomeContributions />
-            </Suspense>
+    <main aria-label={siteConfig.home.profileName}>
+      <div className="orbital-home" tabIndex={-1} id="home">
+        <div
+          className="orbital-stage"
+          style={{ "--home-stage-height": homeLayout.stage.minHeight } as HomeWidgetStyle}
+        >
+          <div className="orbital-canvas">
+            <ProfileHub layout={homeLayout.widgets.profileHub} titleId="home-title" />
+            <div className="home-contributions-slot">
+              <Suspense fallback={<GitHubContributions calendar={initialContributions} />}>
+                <HomeContributions />
+              </Suspense>
+            </div>
+            <div className="home-action-row">
+              <LabWidget />
+              <GitHubWidget />
+              <BilibiliWidget />
+            </div>
+            <CollectionCard layout={homeLayout.widgets.collection} counts={counts} />
           </div>
-          <div className="home-action-row">
-            <LabWidget />
-            <GitHubWidget />
-            <BilibiliWidget />
-          </div>
-          <CollectionCard layout={homeLayout.widgets.collection} counts={counts} />
+        </div>
+        <HomeDiagram />
+        <div className={`home-contact-slot ${styles.contact}`} style={{ "--seam": scenes.gallery.seam.top } as HomeWidgetStyle}>
+          <Suspense fallback={null}>
+            <HomeContactStrip frames={frames} />
+          </Suspense>
         </div>
       </div>
-      <HomeDiagram />
-      <div className="home-contact-slot">
-        <Suspense fallback={null}>
-          <HomeContactStrip frames={frames} />
-        </Suspense>
-      </div>
+      <HomeExhibition frames={frames} />
     </main>
   );
 }
@@ -123,10 +129,17 @@ function CollectionCard({
       style={layout ? homeWidgetStyle(layout) : undefined}
       aria-label="站内栏目"
     >
-      <h2>{siteConfig.home.collectionTitle}</h2>
+      <div className={styles.collectionHeading}>
+        <h2>{siteConfig.home.collectionTitle}</h2>
+        <a href="#photography">往下看作品 <span aria-hidden="true">↓</span></a>
+      </div>
       <p>{siteConfig.home.collectionSummary}</p>
       {/* The links remain in the initial HTML even while a single count is pending. */}
       <div className="collection-links">
+        <HomeLink href="/albums">
+          <span>{siteConfig.home.collectionAlbumLabel}</span>
+          <Suspense fallback={<strong>…</strong>}><CollectionCount count={counts.albums} /></Suspense>
+        </HomeLink>
         <HomeLink href="/videos">
           <span>{siteConfig.home.collectionBlogLabel}</span>
           <Suspense fallback={<strong>…</strong>}><CollectionCount count={counts.videos} /></Suspense>
@@ -134,10 +147,6 @@ function CollectionCard({
         <HomeLink href="/posts">
           <span>{siteConfig.home.collectionPostLabel}</span>
           <Suspense fallback={<strong>…</strong>}><CollectionCount count={counts.posts} /></Suspense>
-        </HomeLink>
-        <HomeLink href="/albums">
-          <span>{siteConfig.home.collectionAlbumLabel}</span>
-          <Suspense fallback={<strong>…</strong>}><CollectionCount count={counts.albums} /></Suspense>
         </HomeLink>
         <HomeLink href="/about">
           <span>{siteConfig.home.collectionAboutLabel}</span>

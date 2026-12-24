@@ -59,6 +59,8 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 | 图片浏览器缓存与权限撤销 | `asset-cache-browser.cjs`（包含生产构建；缓存算法由 API 单元测试负责） |
 | 首页、列表一致性、路由切换、排序 | `home-browser.cjs`、`list-pages-browser.cjs`、`route-wipe-browser.cjs`、`sort-browser.cjs` |
 | 相簿工作区的保存、会话恢复、草稿创建与返回导航 | `album-workspace-browser.cjs`（无头 WebKit、Firefox） |
+| 首页策展、作者权限、搜索分页、历史导航与会话过期后的草稿恢复、跨区保存、长简介、双图键盘切换、混合排序、下架、设置故障及旧选片兼容 | `home-curation-browser.cjs`（无头 Firefox、WebKit） |
+| 首页五段转场、接缝像素与反向滚动、吸附、作品切换与返回、回光与大图、监看器跨域网页与窄屏排版、0–3 项切换与键盘焦点、静帧像素差、WebGL 投影和工作室四角对位、空闲绘制、减少动态效果、模型中断与无 WebGL | `home-exhibition-browser.cjs`（无头 Firefox、WebKit，支持时验证上下文丢失与恢复。截图和报告在 `test-results/home-exhibition/`） |
 | 首页选片、头像切换、轮播、撤展、断网恢复、转屏与减少动态效果 | `home-portfolio-browser.cjs`（无头 Firefox、WebKit） |
 | 作者登录、任务托盘、创建菜单 | `author-session-browser.cjs`、`author-tray-browser.cjs`、`create-menu-browser.cjs` |
 | 旧浏览器详情页、列表卡片、布局说明及 3D 场景全屏 | `browser-compatibility.cjs`（无头 Firefox 和 WebKit，桌面和触屏窄视口；在系统临时目录构建并自动清理，失败日志输出到终端，无截图） |

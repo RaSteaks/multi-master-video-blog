@@ -132,7 +132,7 @@ async function main() {
           await open.click();
           await page.getByText("暂无可展示的作品").waitFor();
           settings.home_portfolio = saved;
-          // A returning visitor still needs the availability check, even after seeing the hint.
+          // A returning visitor can always scroll, even while the selection API is unavailable.
           await page.evaluate(() => sessionStorage.setItem("home-portfolio-hint", "1"));
           await page.mouse.move(4, 320);
           await page.route("**/api/home-portfolio", route => route.fulfill({ status: 503, json: {} }));
@@ -140,7 +140,9 @@ async function main() {
           await nativeScroll();
           await page.unroute("**/api/home-portfolio");
           await page.evaluate(() => dispatchEvent(new Event("online")));
-          await page.waitForFunction(() => document.querySelector('button[aria-label="展示作品"]').getAttribute("aria-keyshortcuts") === "ArrowDown");
+          await nativeScroll();
+          await open.click(); await waitMode("showing");
+          await close.click(); await waitMode("");
           await page.evaluate(() => sessionStorage.removeItem("home-portfolio-hint"));
           await page.setViewportSize({ width: 1280, height: 880 });
         });
@@ -511,34 +513,18 @@ async function main() {
           await close.click(); await waitMode("");
         });
 
-        await step("directional keys take priority over the calendar and menu", async () => {
-          async function enterFrom(control) {
-            await control.focus();
-            // A bubbling shortcut could still open the works after the widget moved focus.
-            // Observe the first focus transfer, before the native dialog takes over.
-            const transfer = await control.evaluateHandle(el => {
-              const result = { movedWithinWidget: false };
-              el.addEventListener("blur", event => {
-                result.movedWithinWidget = Boolean(event.relatedTarget?.closest("[data-day], .action-menu-item"));
-              }, { once: true });
-              return result;
-            });
-            await page.keyboard.down("ArrowDown");
-            await page.keyboard.down("ArrowDown");
-            await waitMode("showing");
-            assert.equal((await transfer.jsonValue()).movedWithinWidget, false);
-            await transfer.dispose();
-            await page.keyboard.up("ArrowDown");
-            await page.keyboard.press("ArrowUp");
-            await waitMode("");
-          }
+        await step("directional keys stay with the calendar and menu", async () => {
           const day = page.locator('button[data-day="14"]');
           await day.press("ArrowUp");
-          assert.equal(await page.locator('button[data-day="13"]').evaluate(el => document.activeElement === el), true,
-            "the calendar still handles ArrowUp on the homepage");
-          await enterFrom(day);
+          assert.equal(await page.locator('button[data-day="13"]').evaluate(el => document.activeElement === el), true);
+          await page.keyboard.press("ArrowDown");
+          assert.equal(await day.evaluate(el => document.activeElement === el), true);
           await page.getByRole("button", { name: "工具", exact: true }).click();
-          await enterFrom(page.locator(".author-menu .action-menu-item").first());
+          const items = page.locator(".author-menu .action-menu-item");
+          await items.first().press("ArrowDown");
+          assert.equal(await items.nth(1).evaluate(el => document.activeElement === el), true);
+          assert.equal(await open.getAttribute("aria-expanded"), "false");
+          await page.keyboard.press("Escape");
         });
 
         await step("vertical trackpad gestures and inertia", async () => {
@@ -550,7 +536,8 @@ async function main() {
           assert.deepEqual(await wheel(strip, [[0, 8, true]]), [true], "pinch zoom stays native");
           assert.deepEqual(await wheel(strip, [[14, 2], [0, 1]]), [true, true], "horizontal scrolling and its tail stay native");
           await page.waitForTimeout(250); // Lift the fingers before starting a new vertical gesture.
-          assert.deepEqual(await wheel(strip, [[1, 4], [0, 3], [0, -1]]), [false, false, false]);
+          assert.deepEqual(await wheel(strip, [[1, 4], [0, 3], [0, -1]]), [true, true, true]);
+          await open.click();
           await waitMode("showing");
           assert.deepEqual(await wheel(close, [[0, -5], [0, -3], [0, 1]]), [false, false, false]);
           await waitMode("");
@@ -560,7 +547,7 @@ async function main() {
           await page.setViewportSize({ width: 390, height: 560 });
           await page.goto(fixture.url, { waitUntil: "networkidle" });
           await page.evaluate(() => scrollTo({ top: 0, behavior: "instant" }));
-          await page.mouse.move(200, 400); await page.mouse.wheel(0, 120); await waitMode("showing");
+          await open.click(); await waitMode("showing");
           await page.mouse.move(200, 400); await page.mouse.wheel(0, 300); await page.waitForTimeout(400);
           assert.equal(await page.evaluate(() => scrollY), 0, "the page does not scroll under the works");
           const cover = await page.evaluate(() => { const r = document.querySelector('[class*="artwork"]').getBoundingClientRect(); return [r.left, r.top, r.right - innerWidth, r.bottom - innerHeight]; });
@@ -582,35 +569,37 @@ async function main() {
           await page.setViewportSize({ width: 390, height: 560 });
           await page.waitForFunction(() => window.__works()[0]?.fit === "whole");
           await close.click(); await waitMode("");
-          const offset = await page.evaluate(() => {
-            scrollTo({ top: (document.scrollingElement.scrollHeight - innerHeight) / 2, behavior: "instant" });
+          // Keep the entire trigger in view so Playwright does not scroll it back
+          // into view before clicking and change the actual entry offset.
+          const offset = await open.evaluate(button => {
+            scrollTo({ top: Math.floor((button.getBoundingClientRect().top + scrollY) / 2), behavior: "instant" });
             return scrollY;
           });
           assert.ok(offset > 0, "the short homepage has more than one screen");
-          await page.mouse.move(200, 400); await page.mouse.wheel(0, 120); await waitMode("showing");
+          await open.click(); await waitMode("showing");
           await page.mouse.wheel(0, -120); await waitMode("");
           assert.equal(await page.evaluate(() => scrollY), offset, "wheel navigation restores the entry position");
-          const bottom = await page.evaluate(() => {
-            scrollTo({ top: document.scrollingElement.scrollHeight, behavior: "instant" });
-            return scrollY;
-          });
-          assert.ok(bottom > offset);
-          await page.keyboard.press("ArrowDown"); await waitMode("showing");
+          await open.press("Enter"); await waitMode("showing");
           await page.keyboard.down("ArrowUp"); await waitMode("");
           await page.keyboard.down("ArrowUp"); await page.keyboard.up("ArrowUp");
           await page.waitForTimeout(250);
-          assert.equal(await page.evaluate(() => scrollY), bottom, "a held return key does not scroll the restored page");
-          // Use a real wheel to check the scroll lock was released in both engines.
-          await page.mouse.move(4, 320); await page.mouse.wheel(0, -120);
-          await page.waitForFunction(bottom => scrollY < bottom, bottom);
+          assert.equal(await page.evaluate(() => scrollY), offset, "a held return key does not scroll the restored page");
+          await page.mouse.move(4, 320); await page.mouse.wheel(0, 300);
+          await page.waitForFunction(offset => scrollY > offset, offset);
+          assert.equal(await open.getAttribute("aria-expanded"), "false");
         });
 
         await step("scrolled phone and rotation", async () => {
           for (const [portrait, landscape, rotateBack] of [[[390, 760], [760, 390], false], [[390, 750], [750, 390], true]]) {
             await page.setViewportSize({ width: portrait[0], height: portrait[1] });
             await page.goto(fixture.url, { waitUntil: "networkidle" });
-            await page.evaluate(() => scrollTo({ top: 120, behavior: "instant" }));
-            const scroll = await page.evaluate(() => scrollY);
+            // The exhibition now extends below the fold. An absolute 120px
+            // scroll would hide the trigger before the click, changing the origin.
+            const scroll = await open.evaluate(button => {
+              scrollTo({ top: Math.floor(button.getBoundingClientRect().top + scrollY) - 4, behavior: "instant" });
+              return scrollY;
+            });
+            assert.ok(scroll > 0);
             await open.click(); await waitMode("showing");
             await page.waitForSelector("dialog[data-docked]");
             await page.setViewportSize({ width: landscape[0], height: landscape[1] });
@@ -714,7 +703,7 @@ async function main() {
     assert.equal(editor.status, 200);
 
     await fs.writeFile(path.join(fixture.output, "report.json"), JSON.stringify({ passed: results, checks: [
-      "No invitation for an empty selection, native scrolling on empty or unavailable feeds and shortcut recovery on reconnect", "Album author multi-select in both workspaces, legacy defaults, cancel, retry, empty selection and explicit save",
+      "No invitation for an empty selection, native scrolling on empty or unavailable feeds and avatar recovery on reconnect", "Album author multi-select in both workspaces, legacy defaults, cancel, retry, empty selection and explicit save",
       "Avatar, proportional travel and film strip geometry sampled every frame during real playback",
       "Two shuffled rounds without neighbouring repeats", "Exit freezes the dissolve mix; single film overshoot on return",
       "Re-entry starts on the prepared work without waiting", "Continuous reversal during entry and return", "Rapid click parity",
@@ -722,9 +711,9 @@ async function main() {
       "Withdrawing the last static work closes the show", "Unpublished and deselected works leave a running show",
       "Feed failures hold the current work until recovery",
       "Appearance settings keep native slider keys and panel scrolling while the portfolio is available",
-      "Arrow keys open from the contribution calendar and open menu before either moves focus",
+      "Calendar and menu keep their own arrow keys",
       "One switch per vertical trackpad gesture, with native horizontal scrolling and pinch zoom",
-      "Vertical navigation from the top, middle and bottom of a short viewport and return to the entry position",
+      "Native page scrolling, modal scroll lock and restoration at the entry position",
       "Rotation keeps the glass on the avatar and returns without a jump",
       "Reduced motion and keyboard focus restoration", "Cancel slow first load; wait announced",
       "Unpublished selected album filtered; hand-edited settings sanitized",

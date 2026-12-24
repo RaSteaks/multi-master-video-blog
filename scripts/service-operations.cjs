@@ -46,6 +46,8 @@ function createOperationJournal(root) {
     async finish(error, result) {
       if (!current) return;
       current.state = error ? "failed" : "succeeded";
+      // Record the handoff outcome only. Consent is never read back on retry.
+      if (!error && result?.restartManager) current.restartAccepted = true;
       current.finishedAt = new Date().toISOString();
       current.message = String(error?.message || result?.message || "Operation completed.").slice(0, 8000);
       current.results = (error?.results || result?.results || []).slice(0, 16).map(item => ({

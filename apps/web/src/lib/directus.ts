@@ -4,6 +4,7 @@ import { cache } from "react";
 import { countsArticleView, viewTotal } from "./article-views";
 import { contactFrames, type ContactWork } from "./contact-sheet";
 import { isWebsiteUrl, readWebsiteProject } from "./external-projects";
+import { HOME_LIMITS, homeSelection, readHomeCuration, type HomeRule } from "../../../../shared/home-curation.cjs";
 import { readProjectLayout } from "../../../../shared/project-layouts.cjs";
 import {
   assetUrl as publicAssetUrl,
@@ -505,6 +506,57 @@ export async function getPosts(limit = 24, sort = "sort_order,-id", offset = 0) 
     );
     return response.data;
   }, sort, "-id");
+}
+
+/** Read settings only on home. The saved selection can include withdrawn
+ * IDs and must never be serialized wholesale into a client component. */
+export async function getHomeCuration() {
+  try {
+    const result = await directusFetch<{ data: { home_portfolio?: { curation?: unknown } } | null }>(
+      "/items/site_settings?fields=home_portfolio", ["site-settings"],
+    );
+    return readHomeCuration(result.data?.home_portfolio?.curation);
+  } catch (error) {
+    unstable_rethrow(error);
+    // A successful read without curation uses the legacy automatic lists.
+    // An unreadable setting could instead be a deliberately empty manual list.
+    console.warn("首页策展设置暂时无法读取", error);
+    return null;
+  }
+}
+
+type HomeRows = {
+  videos: VideoProject;
+  posts: Post;
+  projects: ProjectFrame & { description?: string; group_name?: string };
+};
+
+const homeCollections = {
+  videos: { name: "video_projects", fields: VIDEO_LIST_FIELDS + ",masters.resolution_width,masters.resolution_height" },
+  posts: { name: "posts", fields: POST_LIST_FIELDS + ",content" },
+  projects: { name: "external_projects", fields: "id,title,description,group_name,url,preview_url,preview_enabled,open_mode,cover_image,published" },
+};
+
+/** Never fetch every manuscript or master to fill a few slots. A pin may
+ * reference a much older item than the strip's newest 200 entries. */
+export async function getHomeWorks<K extends keyof HomeRows>(section: K, rule: HomeRule) {
+  const collection = homeCollections[section];
+  async function read(sort: string, ids?: number[]) {
+    const params = new URLSearchParams({
+      fields: collection.fields, sort, limit: String(ids?.length ?? HOME_LIMITS[section]),
+      "filter[published][_eq]": "true",
+    });
+    if (ids) params.set("filter[id][_in]", ids.join(","));
+    if (section === "posts") params.set("filter[slug][_neq]", "about");
+    const result = await directusFetch<DirectusListResponse<HomeRows[K]>>(
+      `/items/${collection.name}?${params}`, [section + ":list"],
+    );
+    return result.data;
+  }
+  const automatic = rule.mode === "manual" ? [] : await arrangedOrDated(read, "sort_order,-id", "-id");
+  const missing = rule.mode === "auto" ? [] : rule.ids.filter(id => !automatic.some(item => item.id === id));
+  const pinned = missing.length ? await read("id", missing) : [];
+  return homeSelection(section, rule, [...automatic, ...pinned], automatic);
 }
 
 /** Whether opening this article counts a view: published, and not on a draft-preview site. */

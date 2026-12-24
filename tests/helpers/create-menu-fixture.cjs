@@ -108,6 +108,7 @@ async function startFixture({ root = repoRoot, name = "create-menu", cmsPort = 1
           if (key === "_or") return value.some(part => matches(row, part));
           if (key === "_and") return value.every(part => matches(row, part));
           if (key === "_eq") return String(row) === String(value);
+          if (key === "_neq") return String(row) !== String(value);
           if (key === "_lt") return row != null && comparable(row) < comparable(value);
           if (key === "_gt") return row != null && comparable(row) > comparable(value);
           if (key === "_lte") return row != null && comparable(row) <= comparable(value);

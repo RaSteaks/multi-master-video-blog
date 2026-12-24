@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { EventEmitter } = require("node:events");
 const { createRequire } = require("node:module");
 const { test } = require("node:test");
 const sourcePath = path.join(__dirname, "manager-dashboard.cjs");
@@ -13,6 +14,12 @@ function harness(root = path.resolve(__dirname, ".."), env = {}, platform = "win
   const context = vm.createContext({ require: id => id === "node:child_process" && childProcess ? childProcess : modules[id] ?? requireModule(id), module: { exports: {} }, __dirname: path.join(root, "scripts"),
     process: { env: { ...process.env, ...env }, pid: process.pid, execPath: process.execPath, platform }, console, Buffer, URL, AbortSignal, fetch, setTimeout, clearTimeout });
   vm.runInContext(source, context);
+  // A VM require wrapper has no cache for snapshotLoadedCode to enumerate.
+  const contract = "scripts/manager-repo.cjs";
+  if (fs.existsSync(path.join(root, contract))) {
+    const hash = require("node:crypto").createHash("sha256").update(fs.readFileSync(path.join(__dirname, "manager-repo.cjs"))).digest("hex");
+    vm.runInContext("loadedCode", context).set(contract, { hash, file: path.join(root, contract), seen: {} });
+  }
   return { context, run: (code) => vm.runInContext(code, context) };
 }
 
@@ -144,8 +151,8 @@ test("ordinary production restart reuses a build and missing build gives an acti
   await assert.rejects(second.run('startProcessService(serviceMap.get("web"))'), /No production Web build.*Build \+ Restart/);
 });
 
-test("update stops API/Web before installing, builds only in production, then starts in dependency order", async () => {
-  const { run } = harness();
+test("update stops API/Web before installing, builds only in production, then starts in dependency order", async t => {
+  const { run } = harness(temporaryRoot(t));
   run('currentWebMode="production"; var calls=[]; handleAction=async(id,action)=>{calls.push(id+":"+action);return {message:"ok"}}; installAppDependencies=async()=>calls.push("install"); buildWeb=async()=>calls.push("build");');
   await run('handleStackAction("refresh-app")');
   assert.equal(run('calls.join(",")'), 'web:stop,api:stop,install,build,api:start,web:start');
@@ -380,19 +387,28 @@ test("rendered browser script parses and uses persistent feedback", () => {
   assert.doesNotMatch(script, /reportValidity\(/);
 });
 
-test("Manager CMS health uses the same external CMS_ENV_FILE as schema upgrades", async t => {
+test("Manager database and CMS health use the same external CMS_ENV_FILE as schema upgrades", async t => {
   const root = temporaryRoot(t);
   const cmsEnv = path.join(root, "external-cms.env");
   fs.writeFileSync(cmsEnv, "DIRECTUS_HEALTH_EMAIL=health@example.invalid\nDIRECTUS_HEALTH_PASSWORD=fixture-external\n");
   const checks = [];
   const { run } = harness(root, { CMS_ENV_FILE: cmsEnv }, "linux", undefined, {
+    "./directus-db-utils.cjs": {
+      loadDirectusEnv: require("./directus-db-utils.cjs").loadDirectusEnv,
+      openDirectusDatabase: async env => {
+        checks.push({ databaseProbe: env.DIRECTUS_HEALTH_EMAIL });
+        return { listTables: async () => [], close: async () => {} };
+      }
+    },
     "./directus-health.cjs": { directusHealth: async (env, base) => {
       checks.push({ email: env.DIRECTUS_HEALTH_EMAIL, password: env.DIRECTUS_HEALTH_PASSWORD, base });
       return { ok: true, status: 200 };
     } },
   });
   assert.equal((await run('checkHttp(serviceMap.get("cms").healthUrl)')).ok, true);
-  assert.deepEqual(checks, [{ email: "health@example.invalid", password: "fixture-external", base: "http://127.0.0.1:8055" }]);
+  assert.equal((await run('getDatabaseStatus()')).healthy, true);
+  assert.deepEqual(checks, [{ email: "health@example.invalid", password: "fixture-external", base: "http://127.0.0.1:8055" },
+    { databaseProbe: "health@example.invalid" }]);
 });
 
 function browserOperationHarness() {
@@ -669,6 +685,7 @@ test("Linux Pull updates only running checkout units and builds Web for its actu
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
     fs.copyFileSync(path.join(__dirname, "..", file), path.join(root, file));
   }
+  fs.copyFileSync(path.join(__dirname, "manager-repo.cjs"), path.join(root, "scripts/manager-repo.cjs"));
   const cmsEnv = path.join(root, "cms.env");
   fs.writeFileSync(cmsEnv, 'ADMIN_EMAIL="fixture@example.invalid"\nADMIN_PASSWORD="fixture-secret"\nDIRECTUS_URL=http://127.0.0.1:18055\n');
   const execFile = (file, args, options, callback) => {
@@ -750,11 +767,7 @@ test("Linux Pull updates only running checkout units and builds Web for its actu
 
 test("Linux Pull waits for each HTTP health gate and retries failed startup after a Manager reload", async t => {
   for (const failure of [null, "cms", "api"]) await t.test(failure || "delayed healthy responses", async t => {
-    const root = temporaryRoot(t);
-    for (const file of require("./manager-repo.cjs").SCHEMA_FILES) {
-      fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
-      fs.writeFileSync(path.join(root, file), "fixture schema\n");
-    }
+    const root = localCheckout(t);
     const ids = ["cms", "api", "web"];
     const states = Object.fromEntries(ids.map(id => [id, "active"]));
     const calls = [];
@@ -826,15 +839,26 @@ test("Linux Pull waits for each HTTP health gate and retries failed startup afte
   });
 });
 
-test("Windows pull + update verifies before stopping, updates only after both stop, then installs and starts", async () => {
-  const { run } = harness();
+function localCheckout(t) {
+  const root = temporaryRoot(t);
+  for (const file of require("./manager-repo.cjs").SCHEMA_FILES) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), "fixture schema\n");
+  }
+  fs.copyFileSync(path.join(__dirname, "manager-repo.cjs"), path.join(root, "scripts/manager-repo.cjs"));
+  return root;
+}
+
+test("Windows pull + update verifies before stopping, updates only after both stop, then installs and starts", async t => {
+  const { run } = harness(localCheckout(t));
   const target = "b".repeat(40);
   run('currentWebMode="production"; var calls=[]; handleAction=async(id,action)=>{calls.push(id+":"+action);return {message:"ok"}}; installAppDependencies=async()=>calls.push("install"); buildWeb=async()=>calls.push("build");'
-    + 'repoUpdater.prepare=async target=>{calls.push("verify:"+target);return {upToDate:false,count:2,from:"a".repeat(40),to:target,impact:{manager:true,api:true,cms:true}}};'
+    + 'getProcessServiceStatus=async()=>({running:false,healthy:false});'
+    + 'repoUpdater.prepare=async target=>{calls.push("verify:"+target);return {branch:"main",upToDate:false,count:2,from:"a".repeat(40),to:target,impact:{manager:true,api:true}}};'
     + 'repoUpdater.fastForward=async plan=>{calls.push("pull:"+plan.to);return {message:"pulled"}};');
   const result = await run(`handleStackAction("pull-update", { target: "${target}" })`);
   assert.equal(run('calls.join(",")'), `verify:${target},web:stop,api:stop,pull:${target},install,build,api:start,web:start`);
-  assert.match(result.message, /^Pulled 2 commits to bbbbbbb and updated API \+ Web\. Restart Directus CMS.*Restart Manager/);
+  assert.match(result.message, /^Pulled 2 commits to bbbbbbb and updated API \+ Web\. Restart Manager/);
   assert.doesNotMatch(result.message, /Run Update API \+ Web/);
 
   // A refused verification and an empty update both fail while the site still serves.
@@ -850,8 +874,435 @@ test("Windows pull + update verifies before stopping, updates only after both st
   assert.equal(run('calls.join(",")'), 'web:stop,api:stop,pull');
 });
 
+// Keep Manager's real lock, journal, schema signatures and retry file across
+// reloads. Substitute only the external Git, CMS, npm and process boundaries.
+function localRollout(t, platform = "win32") {
+  const root = localCheckout(t);
+  const from = "a".repeat(40), target = "b".repeat(40);
+  const origin = "http://127.0.0.1:18972";
+  const env = { ADMIN_EMAIL: "fixture-admin@example.invalid", ADMIN_PASSWORD: "fixture-password",
+    DIRECTUS_URL: "https://wrong.invalid", PUBLIC_URL: "https://public.invalid" };
+  const state = {
+    head: from, upstream: target, impact: { schema: true }, failure: "", calls: [], reviewed: [],
+    services: { cms: "healthy", api: "healthy", web: "healthy" }, admin: true, login: true
+  };
+  const record = path.join(root, "logs", "schema-update.json");
+  function perform(name) {
+    state.calls.push(name);
+    if (state.failure === name) throw Error("failure in " + name);
+  }
+  function launch() {
+    const manager = harness(root, { MANAGER_WEB_MODE: "production" }, platform, (file, args, options, callback) => {
+      assert.equal(file, process.execPath);
+      assert.deepEqual([...args], [path.join(root, "scripts/setup-directus-schema.cjs"), "--upgrade-only"]);
+      assert.equal(options.windowsHide, true);
+      assert.equal(options.timeout, 300000);
+      assert.equal(options.env.DIRECTUS_URL, origin);
+      assert.equal(options.env.ADMIN_PASSWORD, env.ADMIN_PASSWORD);
+      state.calls.push("migrate");
+      const output = { stdout: "Authorization: Bearer hidden-auth-value " + env.ADMIN_EMAIL,
+        stderr: env.ADMIN_PASSWORD + ' {"access_token":"hidden-token-value"} eyJabc.def.ghi' };
+      if (state.failure === "migrate") return callback(Object.assign(Error("failed migration"), output));
+      callback(null, output);
+    }, { "./directus-db-utils.cjs": { loadDirectusEnv: () => ({ ...env }) } });
+    const { context, run } = manager;
+    run("serviceMap.get('cms')").healthUrl = origin + "/server/health";
+    const repo = run("repoUpdater");
+    repo.status = async () => ({ available: true, branch: "main", head: { hash: state.head },
+      upstreamHead: { hash: state.upstream }, impact: { ...state.impact } });
+    repo.prepare = async reviewed => {
+      const to = reviewed || state.upstream;
+      state.reviewed.push(to);
+      perform("verify");
+      const upToDate = to === state.head;
+      return { branch: "main", from: state.head, to, count: upToDate ? 0 : 1, upToDate,
+        rootDependencies: true, impact: upToDate ? {} : { ...state.impact }, message: "Verified" };
+    };
+    repo.fastForward = async plan => {
+      perform("pull");
+      state.head = plan.to;
+      if (plan.impact.schema) fs.appendFileSync(path.join(root, "scripts/setup-directus-schema.cjs"), "// changed\n");
+      perform("verify-head");
+      return { message: "Pulled" };
+    };
+    context.getProcessServiceStatus = async service => {
+      const value = state.services[service.id];
+      return { running: value !== "stopped", healthy: value === "healthy" };
+    };
+    context.fetch = async (url, options) => {
+      assert.equal(options.redirect, "error");
+      if (url === origin + "/auth/login") {
+        assert.equal(options.method, "POST");
+        assert.deepEqual(JSON.parse(options.body), { email: env.ADMIN_EMAIL, password: env.ADMIN_PASSWORD });
+        if (!state.login) return Response.json({ error: env.ADMIN_PASSWORD }, { status: 401 });
+        return Response.json({ data: { access_token: "fixture-admin-token" } });
+      }
+      assert.equal(url, origin + "/policies/me/globals");
+      assert.equal(options.headers.Authorization, "Bearer fixture-admin-token");
+      return Response.json({ data: { admin_access: state.admin } });
+    };
+    context.waitForProcessHealth = async (service, config) => {
+      assert.equal(service.id, "cms");
+      assert.equal(config.DIRECTUS_URL, origin);
+      perform("cms:health");
+    };
+    context.stopProcessService = async service => {
+      perform(service.id + ":stop");
+      state.services[service.id] = "stopped";
+    };
+    context.startProcessService = async service => {
+      if (state.services[service.id] === "stopped") perform(service.id + ":start");
+      state.services[service.id] = "unhealthy";
+      perform(service.id + ":health");
+      state.services[service.id] = "healthy";
+    };
+    context.installAppDependencies = async () => perform("install");
+    context.buildWeb = async () => perform("build");
+    const save = context.saveSchemaUpdate;
+    context.saveSchemaUpdate = async (signature, pending, required, intent) => {
+      if (intent) perform("intent");
+      else if (!pending) {
+        if (!required && fs.existsSync(record)) perform("clear");
+      } else if (!pending.completed.length) perform("persist");
+      else if (pending.completed.at(-1) === "schema:migrate" && state.failure === "signature") perform("signature");
+      return save(signature, pending, required, intent);
+    };
+    return { run, update: target => context.withOperation("pull-update", () => context.handleStackAction("pull-update", { target })) };
+  }
+  return { root, from, target, env, state, record, launch };
+}
+
+test("Windows unconfirmed schema requires explicit Apply schema and never migrates an unrelated pull", async t => {
+  const fixture = localRollout(t);
+  const { state, target } = fixture;
+  const { run, update } = fixture.launch();
+  state.impact = { web: true, dependencies: true };
+  const first = await run("readRepoStatus()");
+  assert.equal(first.schemaUnconfirmed && first.schemaPending && !first.updatePending, true);
+  await update(target);
+  assert.ok(!state.calls.includes("migrate"));
+  assert.equal((await run("readRepoStatus()")).schemaUnconfirmed, true);
+  await assert.rejects(update(), /Nothing to pull/);
+  const stale = require("node:stream").Readable.from([Buffer.from(JSON.stringify({ target }))]);
+  stale.headers = { "content-type": "application/json" };
+  await assert.rejects(run("handleStackAction")("pull-update", await run("readPullOptions")(stale)), /Nothing to pull/);
+  assert.ok(!state.calls.includes("migrate"));
+  state.calls.length = 0;
+  const result = await update(target);
+  assert.match(result.message, /Applied required CMS schema upgrades/);
+  assert.doesNotMatch(result.message, /Choose Apply schema|--upgrade-only/);
+  assert.deepEqual(state.calls, ["persist", "web:stop", "api:stop", "install", "cms:health", "migrate",
+    "build", "api:start", "api:health", "web:start", "web:health", "clear"]);
+  const after = await run("readRepoStatus()");
+  assert.equal(after.schemaPending || after.schemaUnconfirmed || after.updatePending, false);
+  await assert.rejects(update(target), /Nothing to pull/);
+  assert.equal(state.calls.filter(call => call === "migrate").length, 1);
+});
+
+test("Pull only leaves an explicit schema step even before the first recorded signature", async t => {
+  for (const seeded of [false, true]) {
+    const fixture = localRollout(t);
+    const { run, update } = fixture.launch();
+    if (seeded) await run("readSchemaUpdate().then(schema => saveSchemaUpdate(schema.signature, null))");
+    const result = await run('withOperation("repo:pull", () => handleRepoPull("' + fixture.target + '"))');
+    assert.match(result.message, /Choose Apply schema/);
+    assert.deepEqual(fixture.state.calls, ["verify", "intent", "pull", "verify-head"]);
+    const status = await run("readRepoStatus()");
+    assert.equal(status.schemaPending && !status.updatePending, true);
+    fixture.state.upstream = "c".repeat(40);
+    fixture.state.impact = { web: true };
+    const later = await run('withOperation("repo:pull", () => handleRepoPull())');
+    assert.match(later.message, /Choose Apply schema/);
+    assert.doesNotMatch(later.message, /Run Update API/);
+    await assert.rejects(run('handleStackAction("refresh-app")'), /Apply schema/);
+    await update(fixture.state.upstream);
+    assert.equal((await run("readRepoStatus()")).schemaPending, false);
+  }
+});
+
+test("local schema preflight rejects unsafe updates before any checkout or process change", async t => {
+  for (const [reason, change, message] of [
+    ["stopped CMS", f => { f.state.services.cms = "stopped"; }, /healthy/],
+    ["unhealthy CMS", f => { f.state.services.cms = "unhealthy"; }, /healthy/],
+    ["missing email", f => { delete f.env.ADMIN_EMAIL; }, /ADMIN_EMAIL/],
+    ["missing password", f => { delete f.env.ADMIN_PASSWORD; }, /ADMIN_PASSWORD/],
+    ["login failed", f => { f.state.login = false; }, /auth\/login/],
+    ["missing policy", f => { f.state.admin = false; }, /admin_access/],
+    ["mixed", f => { f.state.impact = { schema: true, cms: true, cmsRuntime: true }; }, /Pull only.*restart CMS.*Apply schema/],
+    ["macOS", () => {}, /Windows PowerShell and npm.cmd/],
+    ["cannot persist", f => { f.state.failure = "persist"; }, /failure in persist/],
+    ["fetch refused", f => { f.state.failure = "verify"; }, /failure in verify/]
+  ]) await t.test(reason, async t => {
+    const fixture = localRollout(t, reason === "macOS" ? "darwin" : "win32");
+    change(fixture);
+    const { run, update } = fixture.launch();
+    const block = (await run("readRepoStatus()")).updateBlockReason;
+    const before = { ...fixture.state.services };
+    await assert.rejects(update(fixture.target), error => {
+      if (reason === "mixed" || reason === "macOS") assert.equal(error.message, block);
+      assert.match(error.message, message);
+      return true;
+    });
+    if (reason === "macOS") assert.doesNotMatch(run("html()"), /service-control\.cjs stack pull-update/);
+    assert.deepEqual(fixture.state.services, before);
+    assert.equal(fixture.state.head, fixture.from);
+    assert.ok(!fs.existsSync(fixture.record));
+    assert.ok(fixture.state.calls.every(call => ["verify", "persist"].includes(call)));
+    assert.doesNotMatch(JSON.stringify(await run("operationJournal.read()")), /fixture-password|fixture-admin-token/);
+    if (fixture.state.failure) {
+      fixture.state.failure = "";
+      await update(fixture.target);
+      assert.equal(fixture.state.head, fixture.target);
+      assert.equal((await run("readRepoStatus()")).updatePending, false);
+    }
+  });
+});
+
+test("Windows checks required and pending migrations against the reviewed CMS runtime before stopping", async t => {
+  for (const pending of [false, true]) {
+    const fixture = localRollout(t);
+    const { state, target } = fixture;
+    const { run, update } = fixture.launch();
+    const runtime = { cms: true, cmsRuntime: true, dependencies: true, rootOrCmsDependencies: true };
+    if (pending) {
+      // HEAD has moved and a newer upstream diff no longer shows the mixed change.
+      state.head = target;
+      state.upstream = "c".repeat(40);
+      state.impact = { web: true };
+      await run("saveSchemaUpdate")(undefined, { branch: "main", from: fixture.from, target, count: 1,
+        impact: { ...runtime, schema: true }, completed: ["repo:pull"] });
+    } else {
+      state.impact = runtime;
+      await run("saveSchemaUpdate(undefined, null, true)");
+    }
+    const status = await run("readRepoStatus()");
+    assert.match(status.updateBlockReason, /Pull only.*restart CMS.*Apply schema/);
+    await assert.rejects(update(), { statusCode: 409, message: status.updateBlockReason });
+    assert.deepEqual(state.calls, pending ? [] : ["verify"]);
+  }
+});
+
+test("Migration guard covers local launch paths before any stop or write and permits recovery", async t => {
+  const root = localCheckout(t);
+  const config = path.join(root, "apps/api/.env");
+  fs.mkdirSync(path.dirname(config), { recursive: true });
+  const original = "LOCAL_TEST_SETTING=one\n";
+  fs.writeFileSync(config, original);
+  const { run, context } = harness(root, { MANAGER_WEB_MODE: "production" });
+  delete context.process.env.UPLOAD_API_TOKEN;
+  delete context.process.env.ARTICLE_API_TOKEN;
+  run(`var calls = [];
+    stopProcessService = stopWindowsService = async service => calls.push(service.id + ":stop");
+    startProcessService = startWindowsService = async service => calls.push(service.id + ":start");
+    installAppDependencies = async () => calls.push("install");
+    buildWeb = async () => calls.push("build");`);
+  const env = run("envManager");
+  const action = task => context.withOperation("test", task);
+  const app = () => context.handleAction("api", "start");
+  await action(() => context.handleStackAction("refresh-app"));
+  assert.equal(run("calls.splice(0).join()"), "web:stop,api:stop,install,build,api:start,web:start");
+  const pending = { from: "a".repeat(40), target: "b".repeat(40), count: 1, branch: "main",
+    impact: { schema: true }, completed: ["repo:pull"] };
+  await context.saveSchemaUpdate(undefined, pending);
+  const reason = await context.appLaunchBlockReason();
+  assert.match(reason, /Retry update/);
+  const blocked = { statusCode: 409, message: reason };
+  for (const id of ["api", "web"]) {
+    for (const command of ["start", "restart", ...(id === "web" ? ["rebuild-restart"] : [])]) {
+      await assert.rejects(action(() => context.handleAction(id, command)), blocked);
+    }
+  }
+  for (const command of ["start-all", "restart-all"]) await assert.rejects(action(() => context.handleStackAction(command)), blocked);
+  await assert.rejects(action(() => context.runStackActions(["cms", "api"], "start")), blocked);
+  await assert.rejects(action(() => context.handleWebModeChange("development")), blocked);
+  await assert.rejects(action(() => context.handleUploadTokenChange({ uploadToken: "replacement-media-fixture-token" })), blocked);
+  const payload = { file: "api", etag: (await env.view("api")).etag, changes: { LOCAL_TEST_SETTING: "two" } };
+  assert.equal((await env.prepare(payload)).preview.manual, reason);
+  await assert.rejects(action(() => env.prepare({ ...payload, apply: true, force: true }, true)), blocked);
+  assert.equal(fs.readFileSync(config, "utf8"), original);
+  assert.equal(run("calls.length"), 0);
+  await action(async () => (await env.prepare(payload, true)).commit());
+  assert.match(fs.readFileSync(config, "utf8"), /LOCAL_TEST_SETTING=two/);
+  await action(() => context.runStackActions(["postgres", "cms"], "start"));
+  await action(() => context.handleStackAction("stop-all"));
+  assert.equal(run("calls.splice(0).join()"), "postgres:start,cms:start,web:stop,api:stop,cms:stop,postgres:stop");
+  await context.saveSchemaUpdate(undefined, null, true);
+  await assert.rejects(action(app), /Apply schema/);
+  await context.saveSchemaUpdate(await context.schemaSignature(), null);
+  fs.appendFileSync(path.join(root, "scripts/setup-directus-schema.cjs"), "changed");
+  await assert.rejects(action(app), /Apply schema/);
+  assert.equal(run("calls.length"), 0);
+});
+
+test("Windows checkpoints resume the reviewed schema update after every interrupted phase", async t => {
+  for (const failure of ["web:stop", "api:stop", "pull", "verify-head", "install", "cms:health", "migrate", "signature",
+    "build", "api:start", "api:health", "web:start", "web:health", "clear"]) await t.test(failure, async t => {
+    const fixture = localRollout(t);
+    const { state, target, launch } = fixture;
+    const manager = launch();
+    await manager.run("readSchemaUpdate().then(schema => saveSchemaUpdate(schema.signature, null))");
+    state.failure = failure;
+    await assert.rejects(manager.update(target), error => {
+      assert.match(error.message, /Retry update/);
+      if (failure === "api:stop") assert.match(error.message, /API healthy, Web stopped/);
+      if (failure === "web:health") assert.match(error.message, /API healthy, Web running but unhealthy/);
+      if (failure === "api:health") assert.match(error.message, /API running but unhealthy, Web stopped/);
+      return true;
+    });
+    const saved = JSON.parse(fs.readFileSync(fixture.record));
+    assert.equal(saved.pending.target, target);
+    assert.equal(saved.pending.impact.schema, true);
+    assert.equal(state.head, ["web:stop", "api:stop", "pull"].includes(failure) ? fixture.from : target);
+    const status = await manager.run("readRepoStatus()");
+    assert.equal(status.updatePending, true);
+    assert.equal(status.schemaPending, !saved.pending.completed.includes("schema:migrate"));
+    assert.equal(status.updateTarget, target);
+    await assert.rejects(manager.run('handleStackAction("refresh-app")'), /Retry update/);
+    await assert.rejects(manager.run("handleRepoPull()"), /Retry update/);
+    if (failure === "migrate") {
+      for (const file of ["schema.out.log", "schema.err.log"]) {
+        assert.doesNotMatch(fs.readFileSync(path.join(fixture.root, "logs", file), "utf8"),
+          /fixture-password|fixture-admin|hidden-auth-value|hidden-token-value|eyJabc/);
+      }
+      state.head = "d".repeat(40);
+      await assert.rejects(launch().update(), /Unexpected HEAD/);
+      state.head = target;
+    }
+    state.failure = "";
+    state.upstream = "c".repeat(40);
+    state.impact = { schema: true, cms: true, cmsRuntime: true };
+    const alreadyPulled = state.head === target;
+    state.calls.length = 0;
+    const retry = launch();
+    assert.equal((await retry.run("readRepoStatus()")).updateBlockReason, "", "A newer mixed update cannot block the reviewed retry");
+    const result = await retry.update();
+    assert.equal(result.ok, true);
+    assert.equal(state.head, target);
+    assert.ok(state.reviewed.every(commit => commit === target));
+    assert.equal(state.calls.includes("verify"), !alreadyPulled);
+    assert.equal(state.calls.includes("pull"), !alreadyPulled);
+    for (const [phase, call] of [["web:stop", "web:stop"], ["api:stop", "api:stop"], ["app-dependencies:install", "install"],
+      ["schema:migrate", "migrate"], ["web:build", "build"], ["api:start", "api:start"], ["web:start", "web:start"]]) {
+      if (saved.pending.completed.includes(phase)) assert.ok(!state.calls.includes(call), call + " repeated");
+    }
+    assert.equal(state.calls.includes("migrate"), !saved.pending.completed.includes("schema:migrate"));
+    assert.deepEqual(state.services, { cms: "healthy", api: "healthy", web: "healthy" });
+    const complete = await retry.run("readRepoStatus()");
+    assert.equal(complete.updatePending || complete.schemaPending, false);
+    for (const file of ["schema.out.log", "schema.err.log", "schema-update.json", "service-operation.json"]) {
+      assert.doesNotMatch(fs.readFileSync(path.join(fixture.root, "logs", file), "utf8"),
+        /fixture-password|fixture-admin|hidden-auth-value|hidden-token-value|eyJabc/);
+    }
+  });
+});
+
+test("Retry replaces an unhealthy owned process once, preserves a healthy API and refuses unknown listeners", async t => {
+  for (const id of ["api", "web", "unknown"]) await t.test(id, async t => {
+    const root = localCheckout(t);
+    const { context, run } = harness(root, { MANAGER_WEB_MODE: "development", MANAGER_WAIT_MS: "50" });
+    const affected = id === "web" ? "web" : "api";
+    const port = run("serviceMap").get(affected).port;
+    const target = "b".repeat(40);
+    const completed = ["web:stop", "api:stop", "repo:pull", "app-dependencies:install"];
+    if (id === "web") completed.push("api:start");
+    await context.saveSchemaUpdate(await context.schemaSignature(), { branch: "main", from: "a".repeat(40),
+      target, count: 1, completed, impact: { api: true, web: true } });
+    run("repoUpdater").status = async () => ({ available: true, head: { hash: target }, branch: "main" });
+    const calls = [];
+    let occupied = true, fresh = false;
+    const server = require("node:http").createServer((req, res) => {
+      res.writeHead(req.url === "/" + affected && !fresh ? 503 : 200).end();
+    });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise(resolve => server.close(resolve)));
+    for (const service of ["api", "web"]) run("serviceMap").get(service).healthUrl = "http://127.0.0.1:" + server.address().port + "/" + service;
+    context.getPortOwners = async requested => requested === port ? (occupied ? [123] : []) : [456];
+    context.getPortProcessTree = async () => [{ ProcessId: 123, Depth: 0, Name: "node.exe",
+      CommandLine: id === "unknown" ? "node C:\\other\\src\\server.cjs" : id === "api" ? "node src/server.cjs"
+        : "node " + path.join(root, "node_modules/next/dist/bin/next") + " start" },
+      { ProcessId: 128, Depth: 2, Name: "node.exe", CommandLine: "npm-cli.js --workspace @multi-master-video-blog/" + id + " run start" }];
+    context.runPowerShell = async command => {
+      if (command.includes("Stop-Process")) { occupied = false; calls.push("stop"); return ""; }
+      assert.match(command, /Start-Process/);
+      assert.ok(command.includes("start:api") || command.includes("dev:web"));
+      assert.equal(occupied, false);
+      fresh = occupied = true;
+      calls.push("start");
+      return "999";
+    };
+    const result = context.withOperation("pull-update", () => context.handleStackAction("pull-update"));
+    if (id === "unknown") {
+      await assert.rejects(result, /stop API first, then Retry update/);
+      assert.deepEqual(calls, []);
+      assert.ok((await context.readSchemaUpdate()).pending);
+    } else {
+      await result;
+      assert.deepEqual(calls, ["stop", "start"]);
+      const journal = await run("operationJournal.read()");
+      assert.deepEqual(Array.from(journal.steps.filter(step => step.phase === "recovery-stop"), step => step.serviceId), [affected]);
+      assert.equal((await context.readSchemaUpdate()).pending, null);
+    }
+  });
+});
+
+test("schema CLI preserves rejected POSTs when GET cannot confirm the collection or relation", async t => {
+  const root = temporaryRoot(t);
+  let rejectCollection = true;
+  const calls = [];
+  const server = require("node:http").createServer((req, res) => {
+    req.resume();
+    const call = req.method + " " + req.url;
+    calls.push(call);
+    const send = (status, data) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(data));
+    if (call === "POST /auth/login") return send(200, { data: { access_token: "fixture-admin-token" } });
+    const rejected = { errors: [{ message: rejectCollection ? "fixture-password" : "Field description is required",
+      extensions: { code: "INVALID_PAYLOAD" } }], access_token: "fixture-admin-token" };
+    if (call === "POST /collections") return send(400, rejected);
+    if (call === "GET /collections/external_projects") {
+      if (rejectCollection) return send(404, rejected);
+      return send(200, { data: { collection: "external_projects" } });
+    }
+    if (call === "POST /fields/external_projects") return send(200, {});
+    if (call === "POST /relations") return send(409, rejected);
+    if (call === "GET /relations/external_projects/cover_image") return send(200, { data: null });
+    send(500, rejected);
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const execute = require("node:util").promisify(require("node:child_process").execFile);
+  const run = () => execute(process.execPath, [path.join(__dirname, "setup-directus-schema.cjs"), "--external-projects-only"], {
+    cwd: root, env: { CMS_ENV_FILE: path.join(root, ".env"), ADMIN_EMAIL: "fixture@example.invalid",
+      ADMIN_PASSWORD: "fixture-password", DIRECTUS_URL: "http://127.0.0.1:" + server.address().port }
+  });
+  await assert.rejects(run(), { code: 1, stderr: /^POST \/collections failed: 400 INVALID_PAYLOAD\s*$/ });
+  assert.equal(calls.at(-1), "GET /collections/external_projects");
+  rejectCollection = false;
+  await assert.rejects(run(), { code: 1, stderr: /^POST \/relations failed: 409 INVALID_PAYLOAD: Field description is required\s*$/ });
+  assert.equal(calls.at(-1), "GET /relations/external_projects/cover_image");
+});
+
+test("Schema diagnostics retain validation context and only known commits while masking nested credentials", async t => {
+  const root = localCheckout(t);
+  const { context } = harness(root);
+  const env = { ADMIN_EMAIL: "fixture@example.invalid", ADMIN_PASSWORD: "fixture-password",
+    DIRECTUS_URL: "https://operator:short-pass@localhost" };
+  const script = path.join(root, "scripts/setup-directus-schema.cjs");
+  const from = "1".repeat(40), to = "2".repeat(40), other = "3".repeat(40);
+  const payload = JSON.stringify({ message: JSON.stringify({ access_token: "nested-value", password: "short with spaces" }) });
+  fs.writeFileSync(script, 'console.error(' + JSON.stringify([from, to, other, env.DIRECTUS_URL, env.ADMIN_PASSWORD,
+    JSON.stringify(payload), "Bearer canary", '{"refresh_token":"tiny"}'].join(" ")) + '); process.exitCode = 1;');
+  await assert.rejects(context.upgradeCmsSchema(env), /Remove embedded credentials/);
+  assert.equal(fs.existsSync(path.join(root, "logs/schema.err.log")), false);
+  env.DIRECTUS_URL = "http://127.0.0.1";
+  await assert.rejects(context.upgradeCmsSchema(env, { from, to }), /Schema log/);
+  const log = fs.readFileSync(path.join(root, "logs/schema.err.log"), "utf8");
+  assert.ok(log.includes(from) && log.includes(to) && !log.includes(other));
+  assert.match(log, /https:\/\/\[redacted\]@localhost/);
+  assert.doesNotMatch(log, /short-pass|operator|fixture-password|nested-value|short with spaces|canary|tiny/);
+});
+
 test("HTTP pull endpoints accept only the reviewed full commit ID", async t => {
-  const { run } = harness(temporaryRoot(t), { MANAGER_AUTH_PASSWORD: "fixture-only" });
+  const { run } = harness(localCheckout(t), { MANAGER_AUTH_PASSWORD: "fixture-only" });
   run('isAuthenticated=()=>true; requireManagerMutation=()=>{}; var pulled=[]; handleRepoPull=async target=>{pulled.push("repo:"+target);return {message:"ok"}}; handleStackAction=async(action,options)=>{pulled.push(action+":"+options.target);return {message:"ok"}};');
   const server = run('module.exports.server');
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
@@ -866,7 +1317,9 @@ test("HTTP pull endpoints accept only the reviewed full commit ID", async t => {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
   };
-  for (const body of [{}, { target: 'main' }, { target: '--upload-pack=touch /tmp/x' }, { target: 'a'.repeat(39) }]) {
+  for (const body of [{}, { target: 'main' }, { target: '--upload-pack=touch /tmp/x' }, { target: 'a'.repeat(39) },
+    { target: 'a'.repeat(40), supersedeTarget: null }, { target: 'a'.repeat(40), supersedeTarget: "short" },
+    { target: 'a'.repeat(40), restartManager: "false" }, { target: 'a'.repeat(40), applySchema: "false" }]) {
     assert.equal((await post('/api/repo/pull', body)).status, 400);
     assert.equal((await post('/api/stack/pull-update', body)).status, 400);
   }
@@ -878,6 +1331,118 @@ test("HTTP pull endpoints accept only the reviewed full commit ID", async t => {
   assert.equal(response.status, 202);
   await settle(response);
   assert.equal(run('pulled.join(",")'), `repo:${target},pull-update:${target}`);
+
+  const pending = "d".repeat(40);
+  run('repoUpdater.status = async () => ({available:true, branch:"main", head:{hash:"d".repeat(40)}}); pulled = [];');
+  assert.equal((await post("/api/stack/pull-update", { target, applySchema: true })).status, 409);
+  await run("saveSchemaUpdate")(undefined, { branch: "main", from: target, target: pending,
+    count: 1, completed: ["repo:pull"], impact: { schema: true } });
+  // A second operator's dialog predates both the pending record and the newly
+  // reviewed target. No stale request may ever reach the action or handoff.
+  for (const options of [{ target }, { target, supersedeTarget: "a".repeat(40) }, { target: pending, applySchema: true }]) {
+    for (const endpoint of ["/api/stack/pull-update", "/api/repo/pull"]) {
+      assert.equal((await post(endpoint, { ...options, restartManager: true })).status, 409);
+    }
+  }
+  assert.equal(run("pulled.length"), 0);
+  assert.equal(run("managerRestart"), null);
+});
+
+test("Linux Build + Restart verifies the build unit before stopping Web and waits for the build", async t => {
+  const { run } = harness(temporaryRoot(t), {}, "linux");
+  run(`var calls = [], mode = "dev:web", canBuild = false, buildFails = false;
+    readUnit = async () => ({ LoadState:"loaded", ExecStart:"npm run " + mode });
+    checkWebBuildUnit = async () => { calls.push("check"); if (!canBuild) throw Error("no build unit"); };
+    controlSystemd = async (service, action) => calls.push(service.id + ":" + action);
+    buildSystemdWeb = async () => { calls.push("build"); if (buildFails) throw Error("build failed"); };`);
+  const rebuild = () => run('handleAction("web", "rebuild-restart")');
+  await assert.rejects(rebuild(), { statusCode: 409 });
+  assert.equal(run('calls.length'), 0);
+  run('mode = "start:web"');
+  await assert.rejects(rebuild(), /no build unit/);
+  assert.equal(run('calls.splice(0).join()'), "check");
+  run('canBuild = true; buildFails = true');
+  await assert.rejects(rebuild(), /build failed/);
+  assert.equal(run('calls.splice(0).join()'), "check,web:stop,build");
+  run('buildFails = false');
+  await rebuild();
+  assert.equal(run('calls.join()'), "check,web:stop,build,web:start");
+});
+
+test("Manager checks the next process's login and address before handing over", async t => {
+  const root = temporaryRoot(t);
+  fs.mkdirSync(path.join(root, "scripts"));
+  fs.mkdirSync(path.join(root, "deployment/windows"), { recursive: true });
+  fs.writeFileSync(path.join(root, "deployment/windows/manager-service.ps1"), "");
+  const { run } = harness(root, { MANAGER_HOST: "127.0.0.1", MANAGER_PORT: "18072", MANAGER_BASE_PATH: "/control" });
+  const write = change => {
+    const next = { host: "127.0.0.1", port: 18072, basePath: "/control", authEnabled: true, ...change };
+    fs.writeFileSync(path.join(root, "scripts/manager-dashboard.cjs"), "exports.managerStatus = () => (" + JSON.stringify(next) + ");");
+  };
+  write({ authEnabled: false });
+  await assert.rejects(run("requestManagerRestart()"), /disables Manager login/);
+  write({ port: 18073 });
+  await assert.rejects(run("requestManagerRestart()"), /address or base path changed/);
+  write({ basePath: "/other" });
+  await assert.rejects(run("requestManagerRestart()"), /address or base path changed/);
+  assert.equal(run("managerRestart"), null);
+  write({});
+  await run("verifyManagerRestart()");
+});
+
+test("post-update Manager handoff requires consent, changed code and a completed healthy update", async t => {
+  for (const platform of ["win32", "linux"]) {
+    const root = localCheckout(t);
+    const { run, context } = harness(root, {}, platform);
+    let finish;
+    const launched = new Promise(resolve => { finish = resolve; });
+    context.finish = finish;
+    run(`var managerChanged = true, failCheck = false, failStart = false, calls = [];
+      repoUpdater.prepare = async () => ({ branch:"main", from:"a".repeat(40), impact: { api: true, manager: managerChanged }, to: "b".repeat(40), count: 1 });
+      repoUpdater.status = async () => ({ available:true, branch:"main", head:{hash:"b".repeat(40)} });
+      getProcessServiceStatus = async () => ({ running:false, healthy:false });
+      repoUpdater.fastForward = async () => ({ message: "Pulled fixture" });
+      checkoutUnits = async () => ({ api: { ActiveState: "active" } });
+      installAppDependencies = async () => {};
+      handleAction = async (id, action) => {
+        calls.push(id + ":" + action);
+        if (action === "start" && failStart) throw Error("start failed");
+      };
+      verifyManagerRestart = async () => {
+        calls.push("preflight");
+        if (failCheck) throw Error("invalid controller");
+      };
+      launchManagerRestart = async () => {
+        const journal = await operationJournal.read();
+        await releaseManagerRestartLock();
+        finish(journal);
+      };
+      var update = consent => withOperation(systemd ? "repo:pull" : "pull-update", () => systemd
+        ? handleRepoPull(undefined, consent) : handleStackAction("pull-update", { restartManager: consent }));`);
+    assert.match((await run("update(false)")).message, /Restart Manager/);
+    await run("managerChanged = false; update(true)");
+    await assert.rejects(run("managerChanged = true; failStart = true; update(true)"), /start failed/);
+    assert.equal(run('calls.includes("preflight")'), false);
+    const partial = await run("failStart = false; failCheck = true; update(true)");
+    assert.match(partial.message, /^Applications updated\. Manager restart failed: invalid controller/);
+    assert.equal(run("managerRestart"), null);
+    const completed = await run("operationJournal.read()");
+    assert.equal(completed.state, "succeeded");
+    assert.equal(completed.restartAccepted, undefined);
+    assert.equal(completed.steps.at(-1).state, "failed");
+    if (platform === "win32") {
+      assert.ok(completed.results.length > 0);
+      assert.deepEqual(completed.results, structuredClone(partial.results));
+    }
+    await run("failCheck = false; update(true)");
+    assert.equal(run('calls.slice(-2).join()'), platform === "linux" ? "api:start,preflight" : "web:start,preflight");
+    assert.equal(run("managerRestart.state"), "pending");
+    const journal = await launched;
+    assert.equal(journal.state, "succeeded");
+    assert.equal(journal.restartAccepted, true);
+    assert.match(journal.message, /Manager restart requested/);
+    assert.doesNotMatch(journal.message, /Restart Manager to load/);
+  }
 });
 
 test("Manager restart refuses during work, for foreground processes and when the code on disk cannot load", async t => {
@@ -886,13 +1451,13 @@ test("Manager restart refuses during work, for foreground processes and when the
   fs.writeFileSync(path.join(root, 'deployment/windows/manager-service.ps1'), '');
   let loadError = null;
   const spawned = [];
+  const launcher = new EventEmitter();
+  launcher.unref = () => {};
   const childProcess = {
     execFile: (file, args, options, callback) => loadError
       ? callback(Object.assign(new Error('exit 1'), { stderr: loadError }), '', loadError)
       : callback(null, { stdout: '' }),
-    spawn: (file, args, options) => { spawned.push({ file, args, options }); return {
-      once(event, listener) { if (event === "spawn") setImmediate(listener); }, unref() {}
-    }; }
+    spawn: (file, args, options) => { spawned.push({ file, args, options }); return launcher; }
   };
   const foreground = harness(root, {}, 'darwin', childProcess);
   await assert.rejects(foreground.run('requestManagerRestart()'), error => error.statusCode === 400 && /terminal that started it/.test(error.message));
@@ -901,8 +1466,9 @@ test("Manager restart refuses during work, for foreground processes and when the
   run('activeOperation = "web:restart"');
   await assert.rejects(run('requestManagerRestart()'), error => error.statusCode === 409);
   run('activeOperation = null');
-  loadError = "scripts/manager-dashboard.cjs:12\nSyntaxError: Unexpected token '}'";
-  await assert.rejects(run('requestManagerRestart()'), error => error.statusCode === 409 && /does not load.*\n[\s\S]*SyntaxError/.test(error.message));
+  loadError = "scripts/manager-dashboard.cjs:12\nSyntaxError: Unexpected token '}' near fixture-secret";
+  await assert.rejects(run('requestManagerRestart()'), error => error.statusCode === 409 && /does not load.*\n[\s\S]*SyntaxError/.test(error.message)
+    && !error.message.includes("fixture-secret"));
   assert.equal(run('managerRestart'), null);
   assert.equal(spawned.length, 0);
 
@@ -912,12 +1478,20 @@ test("Manager restart refuses during work, for foreground processes and when the
   const operationPath = path.join(root, "logs", "service-operation");
   await assert.rejects(require("proper-lockfile").lock(operationPath, { realpath: false }), { code: "ELOCKED" });
   await assert.rejects(run('withOperation("web:start", async () => {})'), error => error.statusCode === 409 && /restarting/.test(error.message));
-  run('launchManagerRestart()');
+  await run('launchManagerRestart()');
   assert.equal(spawned[0].file, 'powershell.exe');
-  assert.deepEqual([...spawned[0].args], ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'deployment/windows/manager-service.ps1'), 'restart', '-Port', run('String(PORT)')]);
+  assert.deepEqual([...spawned[0].args], ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'deployment/windows/manager-service.ps1'), 'restart', '-Port', run('String(PORT)'),
+    '-ExpectedPid', String(process.pid), '-NodePath', process.execPath]);
   assert.equal(spawned[0].options.detached, true);
   assert.equal(spawned[0].options.windowsHide, true);
-  assert.ok(fs.existsSync(path.join(root, 'logs/manager.restart.log')));
+  const log = path.join(root, 'logs/manager.restart.log');
+  assert.ok(fs.existsSync(log));
+  fs.writeFileSync(log, "Restart cancelled.");
+  launcher.emit("exit", 1, null);
+  assert.equal(run("managerRestart.state"), "failed");
+  assert.match(run("managerRestart.message"), /Windows launcher exited/);
+  assert.match((await run('readServiceLogs("manager")')).stdout, /manager.restart.log.*Restart cancelled/s);
+  await run('withOperation("api:start", async () => ({ message:"fixture" }))');
 });
 
 test("Linux restart requires owning the unit and the exact sudoers grant, then queues a non-blocking restart", async t => {
@@ -939,7 +1513,7 @@ test("Linux restart requires owning the unit and the exact sudoers grant, then q
   assert.equal((await run('requestManagerRestart()')).state, 'pending');
   const command = ['/usr/bin/systemctl', '--no-block', 'restart', 'video-blog-manager.service'];
   assert.deepEqual(calls.at(-1), ['/usr/bin/sudo', '-n', '-l', ...command]);
-  run('launchManagerRestart()');
+  await run('launchManagerRestart()');
   assert.deepEqual(calls.at(-1), ['/usr/bin/sudo', '-n', ...command]);
   const supervisor = await run('managerSupervisor()');
   assert.equal(supervisor.canRestart, true);
@@ -978,7 +1552,7 @@ test("Linux restart recognizes a wrapped Manager only inside its systemd unit", 
   assert.equal((await run("managerSupervisor()")).canRestart, true);
   membership = "0::" + group + "/workers";
   assert.equal((await run("requestManagerRestart()")).state, "pending");
-  run("launchManagerRestart()");
+  await run("launchManagerRestart()");
 });
 
 test("restart excludes a CLI operation throughout preflight and unlocks on rejection", async t => {
@@ -1007,9 +1581,11 @@ test("restart polling restores controls at the deadline when every status reques
   const context = vm.createContext({ managerRestartPending: { pid: 1, startedAt: Date.now() - 91000 },
     setTimeout: callback => callback(), fetch: async () => { throw new Error("offline"); },
     apiPath: value => value, AbortSignal, setSyncState() {}, setBusy: value => busy.push(value),
-    setActionReadout: text => messages.push(text), scheduleLogPoll() {}, logPollIntervalMs: 1000 });
+    setActionReadout: text => messages.push(text), managerRestartFeedback: null, statusAvailable: true,
+    scheduleLogPoll() {}, refresh() {}, logPollIntervalMs: 1000 });
   await vm.runInContext(watcher + "\nwatchManagerRestart(managerRestartPending)", context);
   assert.equal(context.managerRestartPending, null);
+  assert.equal(context.statusAvailable, false);
   assert.deepEqual(busy, [false]);
   assert.match(messages[0], /not confirmed after 90 s/);
 });

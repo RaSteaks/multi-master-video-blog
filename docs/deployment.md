@@ -152,10 +152,13 @@ PostgreSQL control may require an Administrator terminal/Manager process.
   It deliberately avoids `npm ci`, which removes the shared dependency tree.
   PostgreSQL and CMS are not restarted; CMS-only and root dependency updates
   still require a separate maintenance procedure. Registry access and write
-  permissions for the project are required. Update API + Web does not pull Git
-  changes; **Pull + Update API + Web** in the Source repository panel does.
-  Every failure stops subsequent steps; install/build failure leaves both API
-  and Web stopped. Fix the error, then retry Update API + Web. The persistent
+  permissions for the project are required. To pull Git changes in the same
+  operation on Windows, choose **Pull and update API + Web** in Source repository.
+  **Update API + Web** does not migrate the CMS. If a Git update is incomplete,
+  choose **Retry update**. After pulling a schema change separately, choose
+  **Apply schema** before loading the new app code. Both actions include the
+  app update. For a standalone install or build failure, both apps stay stopped.
+  Fix the error, then retry **Update API + Web**. The persistent
   operation panel reports installation progress; **Dependencies** displays
   `logs/app.dependencies.out.log` and `logs/app.dependencies.err.log`.
   After deploying this controller change, restart Manager once to load it;
@@ -175,9 +178,10 @@ PostgreSQL control may require an Administrator terminal/Manager process.
 ### Git updates and Manager restarts
 
 The **Source repository** panel updates the checkout that Manager, CMS, API and
-Web run from. **Check for updates** runs `git fetch` and lists the incoming
-commits and which parts they touch (Manager, API, Web, dependencies, CMS,
-deployment files). Updates are fast-forward only, to the exact commit shown in
+Web run from. **Check for updates** runs `git fetch` and lists incoming commits.
+**Touches** identifies the affected components. **Afterwards** flags follow-up
+work. The confirmation lists the steps remaining for your choices. **Git output** opens
+the Git tab in Live output. Updates fast-forward to the exact commit shown in
 the confirmation, even if upstream has moved since. Manager never resets,
 stashes, cleans or merges. Before changing anything it refuses local commits or
 a diverged branch, a merge or rebase in progress, local edits to files the
@@ -186,15 +190,134 @@ file would replace. A deleted upstream branch or a branch switch after preflight
 also stops the pull. Local edits to other tracked files (for example customized
 Compose or Nginx files) are kept.
 
-- **Pull** updates the checkout only. API and Web keep running the code they
-  loaded; Development Web may hot-reload changed files. The result lists the
-  follow-up steps, such as Update API + Web, Restart CMS or Restart Manager.
-- **Pull + Update API + Web** (`node scripts/service-control.cjs stack pull-update [COMMIT]`)
-  fetches and verifies the update while the site still serves, then stops Web
-  and API, so Windows releases files they hold open, and only then
-  fast-forwards. It continues exactly like Update API + Web. A failure before
-  the stop changes nothing; a failure after it leaves API and Web stopped, as
-  with Update API + Web.
+Click **Pull N commits** to review the plan and the ordered **After pulling**
+steps. On Windows the dialog offers two methods for API, Web, dependency or
+CMS schema changes, including commits that only change the schema.
+
+- **Pull and update API + Web** is the default for supported updates.
+  `node scripts/service-control.cjs stack pull-update [COMMIT]` runs the same
+  workflow. Manager verifies the reviewed commit while the site is serving.
+  For schema changes, Directus must be running and healthy. Manager also signs
+  in with `ADMIN_EMAIL` and `ADMIN_PASSWORD` from the CMS configuration and
+  checks `admin_access` and closes the temporary administrator session even
+  when the policy check fails. Both the check and migration use the CMS health
+  origin and reject redirects and credentials embedded in the URL. If preflight or saving the first checkpoint
+  fails, HEAD and the running apps stay untouched.
+- **Pull only** fast-forwards the checkout. The apps keep running their loaded
+  code. Development Web can hot-reload, so stop it first if necessary. Choose
+  **Apply schema** after a schema change or **Update API + Web** in Services
+  for app changes alone.
+
+Finish active uploads and conversions before confirming an app update. Manager
+stops Web and API, fast-forwards, installs their dependencies, rechecks CMS
+health and runs `node scripts/setup-directus-schema.cjs --upgrade-only` when
+required. Some steps rewrite tables. The site stays offline through installation,
+migration and the Production Web build. Manager starts API and waits for a
+healthy response before starting and checking Web. It leaves CMS running.
+
+On Windows, a CMS restart reminder alone leaves **Pull and update API + Web**
+available. Without a schema upgrade, even a shared dependency change can use
+the combined method. **Afterwards** lists **Restart Directus CMS** when needed.
+The combined install targets API and Web and can also resolve shared packages.
+Verify root/CMS dependencies and install any remaining changes before restarting CMS.
+An API/Web-only lockfile change does not require CMS maintenance.
+
+Manager disables the combined method before stopping either app only when a
+schema upgrade is required **and** the same update changes CMS runtime files
+or root/CMS dependencies. This includes an upgrade still due after **Pull only**.
+Choose **Pull only**, install any changed dependencies and restart Directus CMS.
+Once CMS is healthy, choose **Apply schema**. Changes confined to root npm
+scripts, `scripts/run-service.cjs` or `config/resource-profile.cjs` can prompt a
+CMS restart but do not prevent an automatic schema upgrade.
+
+On macOS only **Pull only** is available because local service automation needs
+Windows PowerShell and `npm.cmd`. Handle any CMS install and restart first,
+run `node scripts/setup-directus-schema.cjs --upgrade-only` against the target
+CMS for schema changes, then install app dependencies, rebuild Production Web
+if needed and restart API followed by Web.
+
+On first use without an applied signature, the Windows panel reports the
+schema as **unconfirmed**. Choose **Apply schema** on a current checkout to
+run the one-time upgrade, or pass the full current HEAD ID to `stack pull-update`.
+An unrelated pull or app launch can proceed while the schema is unconfirmed.
+**Apply schema** targets the current HEAD, even on a locally ahead branch. It
+does not fetch or move Git. An incomplete update must be retried first.
+
+#### Recovering a Windows update
+
+If a combined update fails, check the operation summary and the **Git**,
+**Dependencies**, **Schema** or **Build** log. A failed migration can leave
+partial database changes. The Schema log includes the Directus method, path,
+status and a bounded, sanitized diagnostic. Check the relation target as well
+as the field name if a relation POST failed.
+
+**Retry update** defaults to the saved commit X. The equivalent command is
+`node scripts/service-control.cjs stack pull-update`. An explicit commit must
+equal X. Once HEAD has reached X, retry skips fetching and pulling. An
+unexpected branch, manual HEAD move or unfinished Git operation blocks retry.
+A failed migration runs again. An unchanged successful migration survives a
+build or startup failure. Retry leaves healthy services running, starts stopped
+ones and relaunches an identifiable unhealthy listener. If ownership is unclear,
+identify and stop the indicated service first, then choose **Retry update**.
+
+If X itself is broken, use **Check for updates** and review the incoming commits.
+Once the recorded branch is at X, open **Retry update** and choose **Update to Y**
+to replace the failed plan with a verified fast-forward. The same option works
+after a schema-only failure at X. The replacement combines outstanding changes
+with Y, checks prerequisites before downtime, and resets installation, build
+and startup progress. Review the Manager restart checkbox again. If the
+migration needs a new CMS runtime, choose **Pull Y only**, verify dependencies,
+install remaining changes and restart CMS before **Apply schema**.
+
+Use the full reviewed commit IDs in place of NEW and PENDING. The first command
+runs the combined update. The second is for the mixed CMS case.
+
+```sh
+node scripts/service-control.cjs stack pull-update NEW --supersede PENDING
+node scripts/service-control.cjs repo pull NEW --supersede PENDING
+```
+
+While migration is pending or required, Manager and its CLI block API/Web
+starts, restarts, rebuilds, Web mode switches, stack starts and restarts,
+token rotation and configuration actions that would relaunch either app.
+Manager checks before stopping services or saving changes. Save-only edits,
+stops, and PostgreSQL and CMS controls remain available. **Update API + Web**
+also waits for any incomplete combined update, including a build failure.
+
+#### Schema records and systemd
+
+`logs/schema-update.json` stores the applied signature and recovery progress.
+The signature hashes the ordered names and contents in the on-disk
+`SCHEMA_FILES` list from `scripts/manager-repo.cjs`. A changed input invalidates
+migration and subsequent build and start checkpoints on Windows. Restore
+missing required inputs if the signature is unavailable. Manager keeps the
+recovery record and cannot mark that migration complete. Windows **Pull only**
+records a schema change before moving Git and reconciles an interruption
+against HEAD. Deleting the record is an unsupported last resort that loses
+the verified recovery state. Use the reviewed replacement workflow above.
+
+On systemd the dialog shows one plan. Only a checkout running CMS, API and Web
+together can migrate automatically. **Retry update** resumes incomplete work
+for the affected units. **Apply schema** is available on a current checkout
+with a pending upgrade. For separate releases, follow **Deploy release units**
+using the displayed command pinned to the reviewed commit, including for
+schema-only changes. The Windows replacement commands and launch guard do
+not apply to systemd.
+
+#### Restarting Manager after an update
+
+On Windows and systemd, a pull that changes loaded Manager files offers
+**Restart Manager after a successful update** when the launcher is available.
+The option starts unchecked. If selected, the server waits for the chosen
+update steps and health checks, verifies the new controller and saves the
+result before requesting a restart. You can close the tab during the update.
+A failed update or preflight leaves the current Manager running. If only the
+restart preflight fails, the operation remains successful and reports
+`Applications updated. Manager restart failed: <reason>`. The app results stay
+visible and the page stays connected. Correct the reported issue and use
+**Restart Manager** to retry just that step. **Restart all** still affects only the four
+application and database services.
+
 - This repository is public: a checkout cloned over HTTPS fetches anonymously
   and needs no credentials. Credentials matter only for a private fork or an SSH
   remote (GitHub requires a key over SSH even for public repositories). Git
@@ -212,20 +335,33 @@ Compose or Nginx files) are kept.
   goes to `logs/git.out.log` and `logs/git.err.log` (the **Git** log tab).
   HTTP: `GET /api/repo`; `POST /api/repo/fetch`; `POST /api/repo/pull` and
   `POST /api/stack/pull-update` require `{"target":"<full commit ID>"}` and
-  return 202 like other operations.
+  return 202 like other operations. Both accept the optional boolean
+  `restartManager` for an update that changes the loaded controller. On Windows
+  **Apply schema** sends `"applySchema": true` to the stack endpoint with the
+  current HEAD so an old pull request cannot trigger a first-time migration.
+  To replace an incomplete Windows update, send `target` set to the new commit
+  and `supersedeTarget` set to the saved one. Stale confirmations return 409.
+- Run `node --no-node-snapshot --test tests/manager-schema-integration.cjs`
+  to check relation targets, repeatable upgrades, diagnostics and administrator
+  session cleanup with disposable Directus and SQLite instances.
 
 The **Service Manager** panel shows the Manager's PID, uptime, memory, event-loop
 p99 delay, status response time and supervisor. When files Manager loaded have
 changed on disk, typically after a pull, it reports **Restart needed**.
 **Restart Manager** refuses while an operation runs (including CLI and startup
-scripts), and first loads the code on disk in a separate Node process, so a
-broken update cannot stop the only Manager. On Windows it then starts
+scripts). It loads the code on disk in a separate Node process, checks that
+login stays enabled and compares the host, port and base path. For a changed
+address, update the proxy and restart from the original launcher. On Windows it starts
 `deployment/windows/manager-service.ps1 restart` in a detached, hidden
-PowerShell that outlives the old process. That PowerShell keeps the old
-process's environment and elevation and writes `logs/manager.restart.log`. A
-Manager started in the foreground (for example `npm run manager` on macOS)
-cannot restart itself. Services keep running. Sessions are in memory, so the
-page returns to the login screen. Linux uses systemd instead; see
+PowerShell that outlives the old process. PowerShell checks that the requesting
+PID still owns the port, uses the same Node executable, environment and elevation,
+and writes `logs/manager.restart.log`. The Manager log viewer includes the
+launcher output. On macOS, restart a foreground Manager in its terminal.
+The other services keep running. The page polls a lightweight
+Manager endpoint for up to 90 seconds, including if the restart acknowledgement
+was lost. A new instance identifier confirms the handoff. Sessions are in
+memory, so sign in again to review the last operation. On timeout, check the
+launcher log and `logs/manager.err.log` before retrying. For systemd setup see
 [Linux deployment](linux-deployment.md).
 
 ### API upload-storage lock after a Windows restart

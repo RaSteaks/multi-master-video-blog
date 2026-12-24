@@ -98,7 +98,7 @@ test("Git updates name the repository phase in both task panels", () => {
     { serviceId: "web", phase: "stop", state: "succeeded" },
     { serviceId: "repo", phase: "pull", state: "running" }
   ]));
-  assert.match(ui.content(), /当前正在拉取仓库并更新 API 和 web/);
+  assert.match(ui.content(), /当前正在拉取仓库并更新 API 和 Web/);
   assert.match(ui.content(), /Git 仓库 · 快进到目标提交/);
   assert.match(ui.nodes.get("operationSummary").textContent, /Git repository \/ Fast-forward/);
   assert.match(html(), /data-log="repo"/);
@@ -107,6 +107,10 @@ test("Git updates name the repository phase in both task panels", () => {
   assert.match(schema.content(), /CMS 数据结构 · 升级数据结构/);
   assert.match(schema.nodes.get("operationSummary").textContent, /CMS schema \/ Upgrade schema/);
   assert.match(html(), /data-log="schema"/);
+  const manager = taskHarness();
+  manager.render(operation("repo:pull", "running", [{ serviceId: "manager", phase: "preflight", state: "running" }]));
+  assert.match(manager.content(), /Manager · 重启前检查/);
+  assert.match(manager.nodes.get("operationSummary").textContent, /Manager \/ Check restart/);
 });
 
 test("a failed step shows its error once while the summary names the step", () => {

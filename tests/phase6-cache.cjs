@@ -133,6 +133,9 @@ async function main() {
     await verifyStreamedStrip(fixture, read => { observeRead = read; });
     pass("the home stage stays still for populated, empty and failed strips; category links are available without JavaScript");
 
+    // This fixture reuses a fixed origin, but its CMS starts empty on each
+    // run. Keep compilation artifacts, not last run's published/deleted rows.
+    await fs.rm(path.join(output, "build/cache/fetch-cache"), { recursive: true, force: true });
     const build = await run("npm", ["run", "build:web"], "build.log");
     assert.equal(await new Promise(resolve => build.on("exit", resolve)), 0);
     const manifest = JSON.parse(await fs.readFile(path.join(output, "build/prerender-manifest.json"), "utf8"));
@@ -177,6 +180,23 @@ async function main() {
     assert.ok(!(await (await fetch(origin)).text()).includes(marker), "the first request drops the withdrawn project");
     fixture.collections.external_projects.pop();
     pass("project events refresh the contact strip on the next request, including withdrawal");
+
+    const curationUrl = fixture.apiUrl + "/home-curation";
+    const authorHeaders = { "X-Upload-Token": fixture.token, "Content-Type": "application/json" };
+    const initial = await (await fetch(curationUrl, { headers: authorHeaders })).json();
+    const curated = { ...initial.config, posts: { mode: "manual", ids: [1] },
+      summaries: { 1: "PinnedArticleSummary" }, profile: { intro: "CuratedProfile" } };
+    async function saveExhibit(config) {
+      const saved = await fetch(curationUrl, { method: "PATCH", headers: authorHeaders, body: JSON.stringify(config) });
+      assert.equal(saved.status, 200, await saved.text());
+      await invalidate("site_settings");
+      return (await fetch(origin)).text();
+    }
+    const home = await saveExhibit(curated);
+    assert.ok(home.includes("CuratedProfile") && home.includes("PinnedArticleSummary"));
+    const restored = await saveExhibit(initial.config);
+    assert.ok(!restored.includes("CuratedProfile") && !restored.includes("PinnedArticleSummary"));
+    pass("site settings invalidate curated profile and article selections on the first production request");
 
     for (const event of ["posts.items.delete", "items.delete"]) {
       const slug = event === "items.delete" ? "generic-delete" : "scoped-delete";

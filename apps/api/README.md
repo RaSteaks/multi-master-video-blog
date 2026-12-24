@@ -16,6 +16,25 @@ Default local URL:
 http://127.0.0.1:8060
 ```
 
+## Homepage curation
+
+`GET /home-curation` returns the author's configuration and public pinned records.
+`GET /home-curation?section=photos&page=1&q=…` searches public candidates in
+pages of 36. Other sections are `videos`, `posts` and `projects`.
+`PATCH /home-curation` validates the complete configuration, then updates only
+the curation part of the existing home portfolio setting. All three operations
+require upload authorization or the existing author session with its CSRF
+protection. The home gallery uses public `GET /home-portfolio?gallery=1`.
+The avatar keeps the original `GET /home-portfolio` feed. Neither response
+includes editor configuration.
+
+Start edits from the `config` returned by GET. Each section contains a `mode`
+(`auto`, `mixed` or `manual`) and an ordered `ids` array. The section limits
+are 12 photos, 5 videos, 4 posts and 3 projects. Keep the `summaries` and
+`profile` objects in every save, even when empty. Only selected posts accept
+summary overrides. The server rejects duplicates, unpublished items and
+photos belonging to unpublished albums. Removing a pin never deletes a work.
+
 ## Development and verification
 
 `src/server.cjs` wires the HTTP handlers and media workflows. CMS transport lives in

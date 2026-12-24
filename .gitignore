@@ -38,6 +38,8 @@ pnpm-debug.log*
 /.manager-env-history/
 .env
 .env.*
+# Named env copies such as api.env or manager.env made from the *.env.example templates.
+*.env
 !.env.example
 !*.env.example
 
@@ -75,10 +77,10 @@ exports/
 Thumbs.db
 Desktop.ini
 
-# Editor local state
-.vscode/*
-!.vscode/extensions.json
-!.vscode/settings.example.json
+# Editor local state (any level; only the root folder keeps shared files)
+**/.vscode/*
+!/.vscode/extensions.json
+!/.vscode/settings.example.json
 .idea/
 
 # Local UI tool metadata; shared workflow specifications are maintained in docs/.
@@ -93,8 +95,8 @@ tmp/
 temp/
 *.tmp
 
-.claude
-.vscode
+# Agent tool local state (the .vscode/* rules above keep their shared exceptions).
+.claude/
 
 backups/
 start-all-services.bat
@@ -109,10 +111,26 @@ output/
 /docs/kodak-film-data/source-pages/
 /docs/kodak-film-data/text/
 
-# Python bytecode caches
+# Python bytecode caches and the virtual environment scripts/generate-color-science-data.py uses
 __pycache__/
 *.pyc
 *.pyo
+.venv/
+
+# Blender numbered save backups (.blend1, .blend2, ...).
+*.blend[0-9]*
+
+# Home exhibition render sources and review sheets stay local: the scenes and CC0 textures are only
+# needed to re-render, the review contact sheets are acceptance output of finished work, and production
+# serves only apps/web/public/home/. See tools/home-scenes/README.md.
+/docs/*.blend
+/tools/home-scenes/assets/
+/tools/home-scenes/review/
+
+# Unused files kept only on this machine: the pre-relight cinema render (replaced by the layered
+# images in public/home/cinema/) and a PNG copy of the 32px image already embedded in favicon.ico.
+/apps/web/public/home/cinema.webp
+/apps/web/src/app/favicon.png
 
 # Local deployment state, including exact previous image identities.
 /deployment/docker/.update.lock
@@ -121,6 +139,8 @@ __pycache__/
 /deployment/docker/.release.env*
 /deployment/docker/rollback-*.env
 
-
+# Design and diagram tool local state
 .impeccable/
+.impeccable-live.json
+.impeccable-live/
 .archify/

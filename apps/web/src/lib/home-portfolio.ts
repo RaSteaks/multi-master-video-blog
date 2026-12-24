@@ -1,6 +1,6 @@
 import { assetUrl } from "./asset-url";
 
-export type PortfolioFrame = { id: number; albumId: number; albumTitle?: string; file: string; caption: string; point: [number, number] };
+export type PortfolioFrame = { id: number; albumId: number; albumTitle?: string; albumSlug?: string; file: string; caption: string; point: [number, number] };
 export type PortfolioFeed = { minSeconds: number; maxSeconds: number; frames: PortfolioFrame[] };
 
 export function portfolioRound(frames: PortfolioFrame[], previous?: number) {

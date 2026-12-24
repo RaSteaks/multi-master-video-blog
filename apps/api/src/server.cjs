@@ -8651,6 +8651,22 @@ async function handleRequest(req, res) {
     return;
   }
 
+  if (url.pathname === "/home-curation") {
+    res.setHeader("Cache-Control", "private, no-store");
+    requireUploadAuth(req);
+    try {
+      if (req.method === "GET") {
+        const data = url.searchParams.has("section")
+          ? await homePortfolio.candidates(url.searchParams)
+          : await homePortfolio.editor();
+        sendJson(res, 200, data);
+      } else if (req.method === "PATCH") {
+        sendJson(res, 200, await homePortfolio.saveCuration(await readJsonBody(req, 24 * 1024)));
+      } else throw httpError(405, "不支持此请求方法。");
+    } catch (error) { throw cmsAccessError(error); }
+    return;
+  }
+
   if (url.pathname === "/home-portfolio" || url.pathname === "/home-portfolio/settings") {
     res.setHeader("Cache-Control", "no-store");
     const manage = url.pathname.endsWith("/settings");
@@ -8658,7 +8674,7 @@ async function handleRequest(req, res) {
     if (req.method === "GET" && !manage) {
       // Visitors get a plain notice; the CMS route and its error stay in the server log.
       let feed;
-      try { feed = await homePortfolio.read(false, null); }
+      try { feed = await homePortfolio.read(false, null, url.searchParams.get("gallery") === "1"); }
       catch (error) {
         console.error(`[home-portfolio] ${error.message}`);
         throw httpError(503, "作品暂时无法加载。");

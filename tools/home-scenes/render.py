@@ -1,0 +1,208 @@
+"""Run with Blender -b docs/blog.blend --python-exit-code 1 --python ... -- --room gallery."""
+import argparse
+import importlib
+import json
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import bpy
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from standards import HERE, ROOT, ROOMS, activate, camera_info, configure, devices, graph, illuminate, projected_anchors
+
+
+def prepare(scene, room):
+    if room == "lab":
+        from rooms.lab import ROOM, build
+        if ROOM not in scene.collection.children:
+            build(scene)
+        return
+    if "states" not in scene:
+        configure(scene, room)
+        module = importlib.import_module("rooms." + room)
+        module.build(scene)
+        graph().update()
+        # Hide retired props in the viewport too.
+        for obj in scene.objects:
+            if obj.hide_render and obj.type == 'MESH' and "anchor" not in obj:
+                obj.hide_set(True)
+        illuminate(scene, -1)
+
+
+def save_lab():
+    from rooms.lab import build
+    # The shot is derived from the author's multi-room file. Keep their master
+    # and any open Blender session independent of these generated dailies.
+    path = HERE / "build" / "lab-monitor.blend"
+    if Path(bpy.data.filepath) != ROOT / "docs/blog.blend":
+        raise ValueError("Build 04 from docs/blog.blend")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    build(activate("lab"))
+    bpy.context.preferences.filepaths.save_version = 0
+    bpy.ops.wm.save_as_mainfile(filepath=str(path), compress=True, check_existing=False)
+
+
+def save_all():
+    path = ROOT / "docs/blog.blend"
+    backup = path.with_name("blog.pre-relight.blend")
+    source = Path(bpy.data.filepath)
+    if source not in (path, backup) or any("states" in s for s in bpy.data.scenes):
+        raise ValueError("Use the unmodified source file for --prepare")
+    if not backup.exists():
+        shutil.copy2(path, backup)
+    elif source != backup:
+        raise ValueError("Backup exists. Open blog.pre-relight.blend to rebuild explicitly.")
+    for room in ROOMS:
+        prepare(activate(room), room)
+    activate("gallery")
+    # This checkout already has an author's blog.blend1. Never rotate it.
+    bpy.context.preferences.filepaths.save_version = 0
+    bpy.ops.wm.save_as_mainfile(filepath=str(path), compress=True, check_existing=False)
+
+
+def bounce(scene):
+    illuminate(scene, None)
+    # Preserve the emitter's silhouette in black. Hiding it from the camera
+    # would let the illuminated wall behind the print leak into the mask.
+    obj = next(o for o in scene.objects if o.get("bounce"))
+    mat = bpy.data.materials.new("测光 · 单独白场")
+    mat.use_nodes = True
+    tree = mat.node_tree
+    emission = tree.nodes.new('ShaderNodeEmission')
+    path = tree.nodes.new('ShaderNodeLightPath')
+    switch = tree.nodes.new('ShaderNodeMixRGB')
+    switch.inputs[1].default_value = (1, 1, 1, 1)
+    switch.inputs[2].default_value = (0, 0, 0, 1)
+    tree.links.new(path.outputs['Is Camera Ray'], switch.inputs[0])
+    tree.links.new(switch.outputs[0], emission.inputs[0])
+    tree.links.new(emission.outputs[0], next(n for n in tree.nodes if n.type == 'OUTPUT_MATERIAL').inputs[0])
+    obj.active_material = mat
+    scene.view_settings.look = 'None'
+    scene.view_settings.view_transform = 'Raw'
+    scene.render.image_settings.color_mode = 'BW'
+    scene.render.dither_intensity = 0
+
+
+def render(args):
+    room = args.room
+    scene = activate(room)
+    prepare(scene, room)
+    devices(scene)
+    if args.quality == "draft":
+        scene.render.resolution_percentage = 30
+        scene.cycles.samples = 8
+        scene.cycles.adaptive_min_samples = 4
+        scene.render.image_settings.color_depth = '8'
+    out = HERE / "build" / args.quality / room
+    out.mkdir(parents=True, exist_ok=True)
+    states = list(scene["states"])
+    foreground = [o for o in scene.objects if "foreground" in o]
+    layer = foreground[0]["foreground"] if foreground else None
+    beam = [o for o in scene.objects if "beam" in o]
+    solids = [o for o in scene.objects if o.type in ('MESH', 'CURVE', 'FONT') and not o.hide_render]
+    layers = {"back": {state: state for state in states}}
+    if layer:
+        layers[layer] = {state: f"{state}-{layer}" for state in states}
+    if beam:
+        layers["beam"] = "shaft"
+    masks = {"bounce": "bounce"} if any("bounce" in obj for obj in scene.objects) else {}
+    meta = dict(size=[int(n * scene.render.resolution_percentage / 100)
+                      for n in (scene.render.resolution_x, scene.render.resolution_y)],
+                states=states, camera=camera_info(scene), anchors=projected_anchors(scene),
+                layers=layers, masks=masks)
+    if room == "lab":
+        from rooms.lab import export_monitor
+        export_monitor(scene, out)
+    times = {}
+    if args.only and args.quality == "final":
+        # Check registration before overwriting any of the retained set.
+        if json.loads((out / "scene.json").read_text()) != meta:
+            raise ValueError(f"{room} registration changed, render the entire room")
+        times = json.loads((out / "seconds.json").read_text())
+        unknown = set(args.only) - times.keys()
+        if unknown:
+            raise ValueError(f"Unknown {room} layers: {unknown}")
+
+    def shoot(stem):
+        if args.only and stem not in args.only:
+            return
+        start = time.monotonic()
+        scene.render.filepath = str(out / (stem + ".png"))
+        print("SHOOT", stem, scene.cycles.device, flush=True)
+        bpy.ops.render.render(write_still=True, scene=scene.name)
+        times[stem] = round(time.monotonic() - start, 2)
+        print("FINISH", stem, times[stem], flush=True)
+
+    for obj in beam:
+        obj.hide_render = True
+    for i, state in enumerate(states):
+        illuminate(scene, i)
+        scene.render.film_transparent = False
+        for obj in foreground:
+            obj.visible_camera = False
+        shoot(state)
+        if layer:
+            stem = layers[layer][state]
+            if not args.only or stem in args.only:
+                scene.render.film_transparent = True
+                for obj in foreground:
+                    obj.visible_camera = True
+                for obj in solids:
+                    # Haze already belongs to the back plate. A volume
+                    # holdout alone would also scatter across empty alpha.
+                    if "atmosphere" in obj:
+                        obj.visible_camera = False
+                    else:
+                        obj.is_holdout = "foreground" not in obj
+                shoot(stem)
+                for obj in solids:
+                    obj.is_holdout = False
+                    if "atmosphere" in obj:
+                        obj.visible_camera = True
+                scene.render.film_transparent = False
+    if beam and (not args.only or "shaft" in args.only):
+        illuminate(scene, 1)
+        scene.world.color = (0, 0, 0)
+        for obj in solids:
+            obj.visible_camera = False
+        for obj in beam:
+            obj.hide_render = False
+            obj.visible_camera = True
+        shoot("shaft")
+        for obj in solids:
+            obj.visible_camera = True
+        for obj in beam:
+            obj.hide_render = True
+    if masks and (not args.only or "bounce" in args.only):
+        for obj in foreground:
+            obj.visible_camera = False
+        if room == "cinema":
+            from rooms.cinema import bounce_receivers
+            bounce_receivers(scene)
+        bounce(scene)
+        shoot("bounce")
+    if not args.only:
+        (out / "scene.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
+    if not args.only or args.quality == "final":
+        (out / "seconds.json").write_text(json.dumps(times, indent=2) + "\n")
+    print(json.dumps(meta, ensure_ascii=False))
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--prepare", action="store_true")
+parser.add_argument("--room", choices=ROOMS)
+parser.add_argument("--quality", choices=("draft", "final"), default="draft")
+parser.add_argument("--only", nargs="+", help="Render selected stems, retaining the existing room manifest")
+args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
+if args.only and args.prepare:
+    parser.error("--only requires --room")
+if args.prepare and args.room == "lab":
+    save_lab()
+elif args.prepare and not args.room:
+    save_all()
+elif args.prepare or not args.room:
+    parser.error("Use --room, --prepare or --prepare --room lab")
+else:
+    render(args)

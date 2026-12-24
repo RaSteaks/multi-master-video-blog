@@ -22,10 +22,10 @@ export function LiquidBackground({ variant = "gray" }: { variant?: LiquidVariant
   const controllerRef = useRef<LiquidFluidController | null>(null);
   const [renderer, setRenderer] = useState<"css" | "webgl">("css");
   const [preferences, setPreferences] = useState<LiquidPreferences | null>(null);
-  const [fullscreen, setFullscreen] = useState(false);
+  const [paused, setPaused] = useState(false);
   const [everywhere, setEverywhere] = useState(false);
   const active = everywhere || liquidRouteActive(pathname);
-  const speed = fullscreen || !active ? 0 : (preferences?.speed ?? 0) * liquidReadingScale(pathname);
+  const speed = paused || !active ? 0 : (preferences?.speed ?? 0) * liquidReadingScale(pathname);
 
   useEffect(() => {
     setPreferences(readStoredPreferences());
@@ -36,11 +36,12 @@ export function LiquidBackground({ variant = "gray" }: { variant?: LiquidVariant
       if (event.key === LIQUID_STORAGE_KEY || event.key === null) setPreferences(readStoredPreferences());
     };
     const watching = () => {
-      setFullscreen(document.documentElement.dataset.watching === "fullscreen" || document.documentElement.hasAttribute("data-portfolio"));
+      setPaused(document.documentElement.dataset.watching === "fullscreen" || document.documentElement.hasAttribute("data-portfolio")
+        || document.documentElement.hasAttribute("data-exhibition-covered"));
       setEverywhere(document.documentElement.hasAttribute("data-liquid-everywhere"));
     };
     const observer = new MutationObserver(watching);
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-watching", "data-liquid-everywhere", "data-portfolio"] });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-watching", "data-liquid-everywhere", "data-portfolio", "data-exhibition-covered"] });
     watching();
     window.addEventListener(LIQUID_PREFERENCES_EVENT, receivePreferences);
     window.addEventListener("storage", receiveStorage);
@@ -76,7 +77,7 @@ export function LiquidBackground({ variant = "gray" }: { variant?: LiquidVariant
   // speed must never be overridden by server defaults for the CSS fallback.
   const durations = {
     "--liquid-route-scale": liquidReadingScale(pathname),
-    "--liquid-watching-play-state": fullscreen ? "paused" : "var(--liquid-play-state, running)",
+    "--liquid-watching-play-state": paused ? "paused" : "var(--liquid-play-state, running)",
   } as CSSProperties;
   return <div className="liquid-bg" data-liquid-active={active} data-liquid-renderer={renderer} data-liquid-speed={speed} style={durations} aria-hidden="true">
     <canvas ref={canvasRef} className="liquid-canvas" />

@@ -1,5 +1,6 @@
 // CMS 12 health checks authenticate without exposing the service account to the UI.
 const { directusHealth } = require("./directus-health.cjs");
+const { checkSchemaUrl, redactSchemaOutput } = require("./schema-diagnostics.cjs");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const http = require("node:http");
@@ -38,6 +39,8 @@ const MANAGER_AUTH_USERNAME =
 const MANAGER_AUTH_PASSWORD =
   managerEnv("MANAGER_AUTH_PASSWORD", managerEnv("MANAGER_PASSWORD", ""));
 const MANAGER_AUTH_ENABLED = MANAGER_AUTH_PASSWORD.length > 0;
+// A PID can be reused, and a 401 can simply mean that a session expired.
+const MANAGER_INSTANCE = crypto.randomUUID();
 // The public login nonce cannot authorize authenticated management mutations.
 const MANAGER_LOGIN_CSRF_TOKEN = crypto.randomBytes(32).toString("hex");
 const managerAuth = createManagerAuth({ username: MANAGER_AUTH_USERNAME, password: MANAGER_AUTH_PASSWORD, basePath: MANAGER_BASE_PATH });
@@ -134,16 +137,23 @@ const envManager = createEnvManager({
     systemd: systemd && fs.existsSync("/run/systemd/system"),
     managerUnit: MANAGER_UNIT, readUnit: (...args) => readUnit(...args)
   }),
-  processEnv: process.env, checkBuild: checkEnvBuild, restart: restartForEnv
+  processEnv: process.env, checkBuild: checkEnvBuild, restart: restartForEnv, appLaunchBlockReason
 });
 const operationJournal = createOperationJournal(ROOT);
 // Manager runs the code it loaded at startup; a Git update changes only the files on disk.
 const loadedCode = new Map();
 const repoUpdater = createRepoUpdater({
   root: ROOT, execFile: childProcess.execFile, env: process.env, platform: process.platform,
-  gitPath: managerEnv("MANAGER_GIT_PATH", "git"), loadedFiles: () => loadedCode.keys()
+  gitPath: managerEnv("MANAGER_GIT_PATH", "git"), loadedFiles: () => loadedCode.keys(),
+  // Keep classifying later pulls against the contract installed by an earlier one.
+  schemaFiles: () => schemaContract?.files || SCHEMA_FILES
 });
 const REPO_STEP = { id: "repo" };
+const LOCAL_UPDATE_UNAVAILABLE = "Pull and update requires Windows PowerShell and npm.cmd. Use Pull only and update services manually on macOS.";
+const LOCAL_DEPENDENCY_STEP = "Verify root/CMS dependencies and install any remaining changes before restarting CMS.";
+const RETRY_LOCAL_UPDATE = "A local update is incomplete. Use Retry update in Source repository or stack pull-update to finish it first.";
+const SCHEMA_UPGRADE_COMMAND = "node scripts/setup-directus-schema.cjs --upgrade-only";
+let schemaContract;
 let repoStatusCache = null;
 let managerRestart = null;
 let releaseManagerRestartLock;
@@ -187,7 +197,24 @@ async function withOperation(label, operation, onStarted, prepare) {
     onStarted?.(accepted);
     try {
       const result = await operation(prepared);
+      if (result?.restartManager) {
+        // Check the newly installed code only after every service step succeeded.
+        // Keep the update result visible if just the restart preflight fails.
+        try {
+          await operationJournal.step("manager", "preflight", verifyManagerRestart);
+          result.message += " Manager restart requested.";
+        } catch (error) {
+          result.restartManager = false;
+          result.message = "Applications updated. Manager restart failed: " + error.message + " " + result.message;
+        }
+      }
       await operationJournal.finish(null, result);
+      if (result?.restartManager) {
+        // Finish the journal before handing off, even if the browser has left.
+        acceptManagerRestart(release);
+        release = null;
+        setTimeout(launchManagerRestart, 300);
+      }
       return result;
     } catch (error) {
       await operationJournal.finish(error);
@@ -567,7 +594,7 @@ async function getPortOwners(port) {
     .filter((value) => Number.isInteger(value) && value > 0);
 }
 
-async function getPortProcessTree(port) {
+async function getPortProcessTree(port, recovery = false) {
   const owners = await getPortOwners(port);
   if (!owners.length) return [];
   const command = [
@@ -590,7 +617,11 @@ async function getPortProcessTree(port) {
     "$name = [string]$proc.Name;",
     "$allowedAncestor = @('node.exe','cmd.exe') -contains $name.ToLowerInvariant();",
     "if ($depth -gt 0 -and -not $allowedAncestor) { break }",
-    "if ($depth -gt 0 -and ([string]$proc.CommandLine -notmatch '(?i)(npm(?:-cli\\.js|\\.cmd)|next|directus)' -or [string]$proc.CommandLine -match '(?i)(manager-dashboard|service-control|start-all-services|start-services)')) { break };",
+    // For recovery also inspect the cmd.exe wrapper between node src/server.cjs
+    // and npm's workspace runner, so the API can be positively identified.
+    "if ($depth -gt 0 -and ([string]$proc.CommandLine -notmatch '(?i)(npm(?:-cli\\.js|\\.cmd)|next|directus"
+      + (recovery ? "|src[\\\\/]server\\.cjs" : "")
+      + ")' -or [string]$proc.CommandLine -match '(?i)(manager-dashboard|service-control|start-all-services|start-services)')) { break };",
     "if (-not ($rows | Where-Object { $_.ProcessId -eq $current })) {",
     "$rows += [pscustomobject]@{",
     "ProcessId = [int]$proc.ProcessId;",
@@ -672,15 +703,17 @@ async function waitForPortStopped(service) {
   throw new Error(`${service.name} did not stop on port ${service.port}.`);
 }
 
-async function startProcessService(service, cmsEnv) {
+async function startProcessService(service, cmsEnv, recover = false) {
   const owners = await getPortOwners(service.port);
   if (owners.length > 0) {
-    await waitForProcessHealth(service, cmsEnv);
-    return {
-      ok: true,
-      message: `${service.name} is already running.`,
-      pids: owners
-    };
+    // A failed launch may still hold the port with the old configuration.
+    // Check the startup endpoint (including Web's homepage) before replacing it.
+    if (recover && !(await checkHttp(service.healthUrl)).ok) {
+      await serviceStep(service, "recovery-stop", () => stopProcessService(service, owners));
+    } else {
+      if (!recover) await waitForProcessHealth(service, cmsEnv);
+      return { ok: true, message: service.name + " is already running.", pids: owners };
+    }
   }
 
   const logDir = path.join(ROOT, "logs");
@@ -718,8 +751,25 @@ async function startProcessService(service, cmsEnv) {
   };
 }
 
-async function stopProcessService(service) {
-  const targets = await getPortProcessTree(service.port);
+async function stopProcessService(service, recoveryOwners) {
+  const unidentified = () => conflict("Cannot identify the listener on port " + service.port + ". Please stop "
+    + (service.id === "api" ? "API" : "Web") + " first, then Retry update.");
+  const targets = await getPortProcessTree(service.port, Boolean(recoveryOwners)).catch(error => {
+    throw recoveryOwners ? unidentified() : error;
+  });
+  if (recoveryOwners) {
+    // A port and a generic node.exe name do not establish ownership. Match
+    // the entry point and the checkout or npm workspace before an automatic stop.
+    const listeners = targets.filter(row => row.Depth === 0);
+    const entry = service.id === "api" ? /(?:^|[\s"/\\])src[\\/]server\.cjs(?:["\s]|$)/i
+      : /[\\/]next[\\/]dist[\\/](?:bin[\\/]next|server[\\/]lib[\\/]start-server\.js)(?:["\s]|$)/i;
+    const workspace = "@multi-master-video-blog/" + service.id;
+    const root = ROOT.toLowerCase() + path.sep;
+    const owned = row => recoveryOwners.includes(row.ProcessId) && /^node\.exe$/i.test(row.Name)
+      && entry.test(row.CommandLine) && (row.CommandLine.toLowerCase().includes(root)
+        || targets.some(parent => parent.Depth > 0 && parent.CommandLine?.includes(workspace)));
+    if (listeners.length !== recoveryOwners.length || !listeners.every(owned)) throw unidentified();
+  }
   if (targets.length === 0) {
     await waitForPortStopped(service);
     return { ok: true, message: `${service.name} is already stopped.` };
@@ -785,7 +835,8 @@ async function installAppDependencies() {
     "-WindowStyle Hidden", "-Wait", "-PassThru;", "Write-Output $process.ExitCode"
   ].join(" "));
   if (exitCode !== "0") {
-    throw new Error(`API + Web dependency installation failed with exit code ${exitCode}. API and Web remain stopped. Check logs/app.dependencies.err.log, fix the installation, then retry Update API + Web.`);
+    const retry = activeOperation === "pull-update" ? "Retry update" : "Update API + Web";
+    throw new Error(`API + Web dependency installation failed with exit code ${exitCode}. API and Web remain stopped. Check logs/app.dependencies.err.log, fix the installation, then choose ${retry}.`);
   }
   return { message: "API + Web dependencies installed. See logs/app.dependencies.out.log." };
 }
@@ -1032,10 +1083,7 @@ async function checkEnvBuild(source) {
 
 async function restartForEnv(id, rebuild, values, keys) {
   if (rebuild && systemd) {
-    await handleAction("web", "stop");
-    await serviceStep(serviceMap.get("web"), "build", buildSystemdWeb);
-    await handleAction("web", "start");
-    return;
+    return rebuildSystemdWeb();
   }
   // The helper may be the only reader of cms.env. Probe the credentials
   // from the version being activated, including during automatic recovery.
@@ -1050,6 +1098,13 @@ async function restartForEnv(id, rebuild, values, keys) {
     const tokens = publishingTokens(systemd ? saved : { ...saved, ...process.env });
     if (tokens.upload || tokens.article) await verifyPublishing(serviceMap.get(id), tokens);
   }
+}
+
+// Both callers validate the build unit before taking the site offline.
+async function rebuildSystemdWeb() {
+  await handleAction("web", "stop");
+  await serviceStep(serviceMap.get("web"), "build", buildSystemdWeb);
+  return handleAction("web", "start");
 }
 
 async function switchSystemdWeb(web, nextMode) {
@@ -1095,7 +1150,7 @@ async function getDatabaseStatus() {
   let db = null;
 
   try {
-    db = await openDirectusDatabase(loadDirectusEnv(), { connectionTimeoutMillis: 3000, query_timeout: 3000, statement_timeout: 3000 });
+    db = await openDirectusDatabase(loadDirectusEnv(process.env.CMS_ENV_FILE), { connectionTimeoutMillis: 3000, query_timeout: 3000, statement_timeout: 3000 });
     const tables = await db.listTables();
     const projects = await countTableRows(db, "video_projects", tables);
     const masters = await countTableRows(db, "video_masters", tables);
@@ -1118,7 +1173,7 @@ async function getDatabaseStatus() {
       name: "Directus Database",
       healthy: false,
       running: false,
-      path: "apps/cms/directus/.env",
+      path: process.env.CMS_ENV_FILE || "apps/cms/directus/.env",
       error: error.message
     };
   } finally {
@@ -1143,6 +1198,8 @@ function managerStatus() {
     name: "Service Manager",
     host: HOST,
     port: PORT,
+    basePath: MANAGER_BASE_PATH,
+    authEnabled: MANAGER_AUTH_ENABLED,
     pid: process.pid,
     uptime: Math.round(process.uptime()),
     node: process.version,
@@ -1239,14 +1296,17 @@ async function requestManagerRestart() {
   const release = await lockServiceOperations();
   try {
     await verifyManagerRestart();
-    managerRestart = { state: "pending", pid: process.pid, requestedAt: new Date().toISOString() };
-    // Keep CLI and dashboard operations out until the supervisor accepts the handoff.
-    releaseManagerRestartLock = release;
-    return { ...managerRestart };
+    return acceptManagerRestart(release);
   } catch (error) {
     await release();
     throw error;
   }
+}
+
+function acceptManagerRestart(release) {
+  managerRestart = { state: "pending", pid: process.pid, requestedAt: new Date().toISOString() };
+  releaseManagerRestartLock = release;
+  return { ...managerRestart };
 }
 
 async function verifyManagerRestart() {
@@ -1255,11 +1315,24 @@ async function verifyManagerRestart() {
   // A pull can bring Manager code that no longer loads. Refuse while this process
   // can still report it, instead of stopping the only Manager.
   try {
-    await execFileAsync(process.execPath, ["-e", "require(process.argv[1])", path.join(ROOT, "scripts", "manager-dashboard.cjs")],
+    // Never pass credentials on the command line. Refuse a handoff that would
+    // disable login or strand this browser at the old management address.
+    const probe = `
+      const next = require(process.argv[1]).managerStatus();
+      if (!next.authEnabled) process.exit(41);
+      if (JSON.stringify([next.host, next.port, next.basePath]) !== process.argv[2]) process.exit(42);
+    `;
+    await execFileAsync(process.execPath, ["-e", probe, path.join(ROOT, "scripts", "manager-dashboard.cjs"),
+      JSON.stringify([HOST, PORT, MANAGER_BASE_PATH])],
       { cwd: ROOT, timeout: 30000, windowsHide: true });
   } catch (error) {
-    throw Object.assign(new Error("The Manager code on disk does not load, so Manager was not restarted: "
-      + String(error.stderr || error.message).trim().split(/\r?\n/).slice(-6).join("\n")), { statusCode: 409 });
+    if (error.code === 41) throw conflict("The new configuration disables Manager login. Set MANAGER_AUTH_PASSWORD before restarting.");
+    if (error.code === 42) throw conflict("The Manager address or base path changed. Check the proxy and restart from the original launcher.");
+    // This can also become a persistent update step. Raw stderr may contain
+    // source lines or configuration values, so retain only the error kind.
+    const kind = String(error.stderr || "").match(/^([a-zA-Z]*Error):/m)?.[1];
+    const reason = error.killed ? "The check timed out." : (kind || "Load error") + ". Check the Manager code and dependencies.";
+    throw conflict("The Manager code on disk does not load, so Manager was not restarted.\n" + reason);
   }
   if (systemd) {
     try {
@@ -1271,24 +1344,21 @@ async function verifyManagerRestart() {
   }
 }
 
-function launchManagerRestart() {
+async function launchManagerRestart() {
   const attempt = managerRestart;
   const release = releaseManagerRestartLock;
   releaseManagerRestartLock = null;
-  let released = false;
-  const handoff = () => {
-    if (released) return;
-    released = true;
-    release().catch(error => console.error("Could not release Manager restart lock:", error.message));
-  };
   const fail = error => {
-    handoff();
     if (managerRestart !== attempt) return;
     managerRestart = { ...managerRestart, state: "failed", message: "Manager restart failed: " + cleanPowerShellError(error) };
   };
   try {
+    // Either supervisor can kill this process before an exit callback runs.
+    // Drop the disk lock first so the successor never inherits a stale lock.
+    // The pending state still blocks HTTP mutations until this process exits.
+    await release();
     if (systemd) {
-      execFileAsync("/usr/bin/sudo", ["-n", ...MANAGER_RESTART_COMMAND], { timeout: 15000 }).then(handoff, fail);
+      await execFileAsync("/usr/bin/sudo", ["-n", ...MANAGER_RESTART_COMMAND], { timeout: 15000 });
     } else {
       const logFile = path.join(ROOT, "logs", "manager.restart.log");
       fs.mkdirSync(path.dirname(logFile), { recursive: true });
@@ -1297,9 +1367,12 @@ function launchManagerRestart() {
         // The detached PowerShell outlives this process: it stops Manager, waits for
         // the port to close and starts the successor, exactly like npm run manager:restart.
         const child = childProcess.spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", WINDOWS_MANAGER_SCRIPT,
-          "restart", "-Port", String(PORT)], { cwd: ROOT, detached: true, windowsHide: true, stdio: ["ignore", output, output] });
+          "restart", "-Port", String(PORT), "-ExpectedPid", String(process.pid), "-NodePath", process.execPath],
+          { cwd: ROOT, detached: true, windowsHide: true, stdio: ["ignore", output, output] });
         child.once("error", fail);
-        child.once("spawn", handoff);
+        child.once("exit", (code, signal) => {
+          if (code !== 0) fail(new Error("Windows launcher exited (" + (code ?? signal) + "). Check logs/manager.restart.log."));
+        });
         child.unref();
       } finally {
         fs.closeSync(output);
@@ -1307,6 +1380,7 @@ function launchManagerRestart() {
     }
   } catch (error) {
     fail(error);
+    return;
   }
   setTimeout(() => {
     if (managerRestart === attempt) fail(new Error("Manager is still running after 60 s. Check logs/manager.restart.log or the Manager unit journal."));
@@ -1330,7 +1404,26 @@ async function allStatus() {
   };
 }
 
-async function handleAction(serviceId, action, cmsEnv) {
+function migrationBlockReason(schema) {
+  if (schema.signatureError && (schema.applied || schema.pending || schema.required)) return schema.signatureError;
+  if (schema.pending?.impact.schema && !schema.pending.completed.includes("schema:migrate")) {
+    return "CMS migration incomplete. Choose Retry update in Source repository before starting API and Web.";
+  }
+  if (schema.required) return "Choose Apply schema in Source repository before starting API and Web.";
+  return "";
+}
+
+async function appLaunchBlockReason() {
+  if (process.platform !== "win32") return "";
+  return migrationBlockReason(await readSchemaUpdate("confirmed"));
+}
+
+async function requireAppLaunch() {
+  const reason = await appLaunchBlockReason();
+  if (reason) throw conflict(reason);
+}
+
+async function handleAction(serviceId, action, cmsEnv, recover = false) {
   const service = serviceMap.get(serviceId);
   if (!service) {
     const error = new Error(`Unknown service: ${serviceId}`);
@@ -1340,6 +1433,14 @@ async function handleAction(serviceId, action, cmsEnv) {
 
   if (systemd && ["start", "stop", "restart"].includes(action)) {
     return serviceStep(service, action, () => controlSystemd(service, action, cmsEnv));
+  }
+  if (systemd && serviceId === "web" && action === "rebuild-restart") {
+    const unit = await readUnit(service.serviceName, "LoadState,User,WorkingDirectory,ExecStart");
+    if (unit.LoadState !== "loaded" || (await systemdWebMode(unit)).mode !== "production") {
+      throw conflict("Build + Restart requires a Production Web unit.");
+    }
+    await checkWebBuildUnit(unit);
+    return rebuildSystemdWeb();
   }
 
   if (service.kind === "windows-service") {
@@ -1352,7 +1453,8 @@ async function handleAction(serviceId, action, cmsEnv) {
   }
 
   if (service.kind === "process") {
-    if (action === "start") return serviceStep(service, "start", () => startProcessService(service));
+    if (action !== "stop" && ["api", "web"].includes(serviceId)) await requireAppLaunch();
+    if (action === "start") return serviceStep(service, "start", () => startProcessService(service, cmsEnv, recover));
     if (action === "stop") return serviceStep(service, "stop", () => stopProcessService(service));
     if (action === "restart") {
       await serviceStep(service, "stop", () => stopProcessService(service));
@@ -1393,6 +1495,7 @@ async function handleWebModeChange(modeValue) {
     };
   }
 
+  await requireAppLaunch();
   const previousMode = currentWebMode;
   // Stop before next build: both modes share the .next output directory.
   await serviceStep(web, "stop", () => stopProcessService(web));
@@ -1465,6 +1568,7 @@ async function handleUploadTokenChange(payload) {
   if (Object.keys(updates).length === 0) {
     throw Object.assign(new Error("Enter at least one new token or enable token sharing."), { statusCode: 400 });
   }
+  await requireAppLaunch();
   setEnvValues(API_ENV_PATH, updates, systemd);
   try {
     await handleAction("api", "restart");
@@ -1506,48 +1610,252 @@ async function verifyPublishing(api, tokens) {
   }
 }
 
-async function handleStackAction(action, options = {}) {
+function localUpdateBlockReason(impact) {
+  if (process.platform !== "win32") return LOCAL_UPDATE_UNAVAILABLE;
+  // A CMS restart can wait unless the migration needs the new runtime first.
+  if (impact.schema && impact.cmsRuntime) return "CMS runtime or root/CMS dependencies changed. Choose Pull only, install any required dependencies and restart CMS, then choose Apply schema.";
+  return "";
+}
+
+async function preflightLocalSchema() {
+  const cms = serviceMap.get("cms");
+  const status = await getProcessServiceStatus(cms);
+  if (!status.running || !status.healthy) throw conflict("Start Directus CMS and confirm it is healthy before applying the schema.");
+  const env = loadDirectusEnv(process.env.CMS_ENV_FILE);
+  if (!env.ADMIN_EMAIL?.trim() || !env.ADMIN_PASSWORD) throw conflict("CMS schema upgrades require ADMIN_EMAIL and ADMIN_PASSWORD in the CMS configuration.");
+  // The health account may be read-only. Authenticate the migration account
+  // separately, always against the same local service, including in the child.
+  checkSchemaUrl(env.DIRECTUS_URL);
+  checkSchemaUrl(cms.healthUrl);
+  env.DIRECTUS_URL = new URL(cms.healthUrl).origin;
+  async function request(route, options) {
+    try {
+      const response = await fetch(env.DIRECTUS_URL + route, {
+        ...options, redirect: "error", signal: AbortSignal.timeout(5000)
+      });
+      if (response.status === 204) return;
+      if (response.ok) return (await response.json())?.data;
+      await response.body?.cancel();
+    } catch {
+      // Neither the login response nor a redirect location belongs in the journal.
+      throw conflict("CMS administrator check failed at " + route + ". Check the local CMS connection and credentials.");
+    }
+    throw conflict("CMS administrator check failed at " + route + ". Check the local CMS credentials and permissions.");
+  }
+  const login = await request("/auth/login", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email: env.ADMIN_EMAIL, password: env.ADMIN_PASSWORD })
+  });
+  try {
+    if (!login?.access_token) throw conflict("CMS administrator login returned no access token.");
+    const globals = await request("/policies/me/globals", { headers: { Authorization: "Bearer " + login.access_token } });
+    if (globals?.admin_access !== true) throw conflict("CMS schema upgrades require an administrator with admin_access enabled.");
+    return env;
+  } finally {
+    if (login?.refresh_token) {
+      // A failed logout must not replace the policy error or reveal its body.
+      await request("/auth/logout", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: login.refresh_token })
+      }).catch(() => console.warn("CMS administrator preflight session cleanup failed."));
+    }
+  }
+}
+
+// Both HTTP admission and CLI execution run under the service lock. A stale
+// dialog must fail before a queued operation can inherit another plan's consent.
+async function authorizeLocalUpdate(options, pullOnly = false) {
+  if (process.platform !== "win32") {
+    if (options.supersedeTarget || options.applySchema) throw conflict(LOCAL_UPDATE_UNAVAILABLE);
+    return;
+  }
+  const schema = await readSchemaUpdate("admission");
+  const pending = schema.pending;
+  const target = options.target;
+  if (options.supersedeTarget && (pending?.target !== options.supersedeTarget || !target || target === pending.target)) {
+    throw conflict("Stale supersede target. Check for updates and review the pending and incoming commits again.");
+  }
+  if (pending && !options.supersedeTarget) {
+    if (options.applySchema || pullOnly) throw conflict(RETRY_LOCAL_UPDATE + " Pending target: " + pending.target + ".");
+    if (target && target !== pending.target) {
+      throw conflict("Pending update to " + pending.target + ". Retry that commit or review a newer commit and use stack pull-update "
+        + target + " --supersede " + pending.target + " for a supported combined update. For a mixed CMS update use repo pull "
+        + target + " --supersede " + pending.target + ".");
+    }
+  }
+  // Only an explicit CLI commit may imply Apply schema. HTTP always supplies
+  // a boolean, so an old Pull dialog naming today's HEAD cannot opt in.
+  const checkHead = pending || options.applySchema || (!pullOnly && options.applySchema === undefined && target && schema.needed);
+  if (!checkHead) return { schema };
+  const current = await repoUpdater.status();
+  const head = current.head?.hash;
+  if (pending) {
+    if (!current.available || current.inProgress || current.branch !== pending.branch
+      || (head !== pending.target && (head !== pending.from || pending.completed.includes("repo:pull")))) {
+      throw conflict("Unexpected HEAD or branch for the pending update to " + pending.target.slice(0, 7) + ". Inspect the checkout before retrying.");
+    }
+    if (options.supersedeTarget && head !== pending.target) throw conflict("Retry update to reach " + pending.target + " before superseding it.");
+    // Git may have moved HEAD immediately before a crash.
+    if (head === pending.target && pending.from !== head && !pending.completed.includes("repo:pull")) pending.completed.push("repo:pull");
+    return { schema, resume: head === pending.target && !options.supersedeTarget };
+  }
+  if (options.applySchema || (options.applySchema === undefined && head === target)) {
+    if (!current.available || !current.branch || current.inProgress || target !== head || !schema.needed) {
+      throw conflict("Apply schema requires the current HEAD and a pending schema upgrade. Refresh Source repository.");
+    }
+    return { schema, apply: { branch: current.branch, from: head, to: head, count: 0, upToDate: true,
+      impact: { schema: true }, message: "Applying the CMS schema at " + head.slice(0, 7) + "." } };
+  }
+  return { schema };
+}
+
+function outstandingImpact(schema, incoming) {
+  const impact = { ...incoming };
+  const pending = schema.pending;
+  if (pending) {
+    for (const [key, value] of Object.entries(pending.impact)) {
+      if (value && !(key === "schema" && pending.completed.includes("schema:migrate"))) impact[key] = true;
+    }
+  }
+  if (schema.required) impact.schema = true;
+  return impact;
+}
+
+async function prepareLocalUpdate(options, authorized, pullOnly = false) {
+  const { schema, apply, resume } = authorized;
+  const pending = schema.pending;
+  if (apply) {
+    if (schema.signatureError) throw conflict(schema.signatureError);
+    return apply;
+  }
+  const plan = resume
+    ? { ...pending, to: pending.target, upToDate: true, message: "Resuming the reviewed update at " + pending.target.slice(0, 7) + "." }
+    : await repoUpdater.prepare(options.target || pending?.target);
+  if (pending && !resume) {
+    const expected = options.supersedeTarget || pending.from;
+    if (plan.upToDate || plan.from !== expected || plan.branch !== pending.branch) {
+      throw conflict("Expected a fast-forward from " + expected + " on " + pending.branch + ". Inspect the checkout.");
+    }
+  }
+  if (!pending && plan.upToDate && !pullOnly) {
+    if (schema.required) throw conflict("Choose Apply schema or use stack pull-update " + plan.from + " before starting API and Web.");
+    throw conflict(plan.message + " Nothing to pull; use Update API + Web instead.");
+  }
+  if (schema.signatureError && plan.upToDate) throw conflict(schema.signatureError);
+  if (pending && !options.supersedeTarget) plan.impact = pending.impact;
+  else plan.impact = outstandingImpact(schema, plan.impact);
+  const reason = localUpdateBlockReason(plan.impact);
+  if (!pullOnly && reason) {
+    if (options.supersedeTarget) throw conflict(reason + " Use repo pull " + plan.to + " --supersede " + pending.target + ".");
+    throw conflict(reason);
+  }
+  if (pullOnly && options.supersedeTarget && !reason) throw conflict("This update can run together. Use stack pull-update " + plan.to + " --supersede " + pending.target + ".");
+  return plan;
+}
+
+async function updateLocalApps(pull, options, authorized) {
+  const results = [];
+  let pending, applied;
+  async function step(id, action, task) {
+    const key = id + ":" + action;
+    if (pending?.completed.includes(key)) {
+      // A previously healthy service can have exited while the update was
+      // paused. Recheck it before trusting its start checkpoint.
+      if (action === "start") {
+        if ((await getProcessServiceStatus(serviceMap.get(id))).healthy) return;
+      } else if (action === "stop") {
+        // A reboot or a manual start can invalidate a stop checkpoint. Do
+        // not take a healthy API back down when only Web startup remains.
+        const workLeft = !pending.completed.includes("app-dependencies:install")
+          || (pending.impact.schema && !pending.completed.includes("schema:migrate"))
+          || (currentWebMode === "production" && !pending.completed.includes("web:build"));
+        if (!workLeft || !(await getProcessServiceStatus(serviceMap.get(id))).running) return;
+      } else return;
+    }
+    try {
+      const result = await task();
+      if (pending && !pending.completed.includes(key)) {
+        pending.completed.push(key);
+        await saveSchemaUpdate(applied, pending);
+      }
+      results.push({ serviceId: id, action, ok: true, message: result?.message || "Completed." });
+      return result;
+    } catch (error) {
+      results.push({ serviceId: id, action, ok: false, message: cleanPowerShellError(error) });
+      error.results = results;
+      throw error;
+    }
+  }
+  try {
+    let plan, schemaEnv;
+    if (pull) {
+      const admission = authorized || await authorizeLocalUpdate(options);
+      const schema = admission.schema;
+      const check = admission.resume || admission.apply ? "resume" : "fetch";
+      plan = await step("repo", check, () => serviceStep(REPO_STEP, check, () => prepareLocalUpdate(options, admission)));
+      const retry = options.supersedeTarget ? null : schema.pending;
+      const completed = options.supersedeTarget && !plan.impact.schema && schema.pending.completed.includes("schema:migrate")
+        ? ["schema:migrate"] : [];
+      if (plan.impact.schema && !retry?.completed.includes("schema:migrate")) {
+        schemaEnv = await serviceStep({ id: "schema" }, "check-schema", preflightLocalSchema);
+      }
+      // Writing the first atomic checkpoint also proves logs/ is writable,
+      // before either process is stopped. Never persist credentials or consent.
+      applied = schema.applied;
+      const record = retry || {
+        branch: plan.branch, from: plan.from, target: plan.to, count: plan.count, impact: plan.impact, completed
+      };
+      await saveSchemaUpdate(applied, record);
+      pending = record;
+    } else if (process.platform === "win32") {
+      const schema = await readSchemaUpdate("confirmed");
+      if (schema.pending) throw conflict(RETRY_LOCAL_UPDATE);
+      const reason = migrationBlockReason(schema);
+      if (reason) throw conflict(reason);
+    }
+
+    // Release Windows file handles before Git and npm touch either workspace.
+    await step("web", "stop", () => handleAction("web", "stop"));
+    await step("api", "stop", () => handleAction("api", "stop"));
+    if (pull && !plan.upToDate) await step("repo", "pull", () => serviceStep(REPO_STEP, "pull", () => repoUpdater.fastForward(plan)));
+    await step("app-dependencies", "install", () => serviceStep({ id: "app-dependencies" }, "install", installAppDependencies));
+    if (schemaEnv) {
+      await step("schema", "migrate", () => serviceStep({ id: "schema" }, "migrate", async () => {
+        await waitForProcessHealth(serviceMap.get("cms"), schemaEnv);
+        const signature = await schemaSignature();
+        const result = await upgradeCmsSchema(schemaEnv, plan);
+        if (signature !== await schemaSignature()) throw conflict("Schema inputs changed during migration. Retry update.");
+        applied = signature;
+        return result;
+      }));
+    }
+    if (currentWebMode === "production") await step("web", "build", () => serviceStep(serviceMap.get("web"), "build", buildWeb));
+    await step("api", "start", () => handleAction("api", "start", undefined, pull));
+    await step("web", "start", () => handleAction("web", "start", undefined, pull));
+    if (!pull) return { ok: true, message: "API + Web updated. PostgreSQL and CMS were not restarted.", results };
+    await saveSchemaUpdate(applied, null);
+    const message = (plan.count ? "Pulled " + plan.count + " commit" + (plan.count === 1 ? "" : "s") + " to " + plan.to.slice(0, 7) + " and updated" : "Updated")
+      + " API + Web." + (plan.impact.schema ? " Applied required CMS schema upgrades." : "");
+    return { ok: true, results, ...repoUpdateResult(message, plan, options.restartManager, true) };
+  } catch (error) {
+    if (!pending) throw error;
+    const states = await Promise.all(["api", "web"].map(async id => {
+      const status = await getProcessServiceStatus(serviceMap.get(id));
+      const label = id === "api" ? "API" : "Web";
+      if (!status.running) return label + " stopped";
+      return label + (status.healthy ? " healthy" : " running but unhealthy");
+    }));
+    throw Object.assign(new Error(cleanPowerShellError(error) + " · " + states.join(", ") + ". Correct the failure and choose Retry update."), { results });
+  } finally {
+    if (pull) repoStatusCache = null;
+  }
+}
+
+async function handleStackAction(action, options = {}, authorized) {
   if (action === "refresh-app" || action === "pull-update") {
     if (systemd) throw new Error("Use the systemd unit and deployment workflow to change the Web build or mode.");
-    const pull = action === "pull-update";
-    let plan;
-    // Release loaded files before npm changes either workspace. Build before
-    // starting API so an install/build failure cannot start a partial rollout.
-    const results = [];
-    const steps = [
-      // Fetch and verify the reviewed commit while API and Web are still serving.
-      ...(pull ? [["repo", "fetch", async () => {
-        plan = await serviceStep(REPO_STEP, "fetch", () => repoUpdater.prepare(options.target));
-        if (plan.upToDate) throw Object.assign(new Error(plan.message + " Nothing to pull; use Update API + Web instead."), { statusCode: 409 });
-        return plan;
-      }]] : []),
-      ["web", "stop", () => handleAction("web", "stop")],
-      ["api", "stop", () => handleAction("api", "stop")],
-      // Windows cannot replace files a running process holds open, so update only after both stop.
-      ...(pull ? [["repo", "pull", () => serviceStep(REPO_STEP, "pull", () => repoUpdater.fastForward(plan))]] : []),
-      ["app-dependencies", "install", () => serviceStep({ id: "app-dependencies" }, "install", installAppDependencies)],
-      ...(currentWebMode === "production" ? [["web", "build", () => serviceStep(serviceMap.get("web"), "build", buildWeb)]] : []),
-      ["api", "start", () => handleAction("api", "start")],
-      ["web", "start", () => handleAction("web", "start")]
-    ];
-    try {
-      for (const [id, operation, task] of steps) {
-        try {
-          const result = await task();
-          results.push({ serviceId: id, action: operation, ok: true, message: result?.message || "Completed." });
-        } catch (error) {
-          results.push({ serviceId: id, action: operation, ok: false, message: cleanPowerShellError(error) });
-          error.results = results;
-          throw error;
-        }
-      }
-    } finally {
-      if (pull) repoStatusCache = null;
-    }
-    if (!pull) return { ok: true, message: "API + Web updated. PostgreSQL and CMS were not restarted.", results };
-    const followUp = repoNextSteps({ ...plan.impact, api: false, web: false, dependencies: false }, plan.to);
-    return { ok: true, message: "Pulled " + plan.count + " commit" + (plan.count === 1 ? "" : "s") + " to " + plan.to.slice(0, 7)
-      + " and updated API + Web." + (followUp ? " " + followUp : ""), results };
+    if (action === "pull-update" && process.platform !== "win32") throw conflict(LOCAL_UPDATE_UNAVAILABLE);
+    return updateLocalApps(action === "pull-update", options, authorized);
   }
   if (action === "start-all") {
     return runStackActions(["postgres", "cms", "api", "web"], "start");
@@ -1558,6 +1866,8 @@ async function handleStackAction(action, options = {}) {
   }
 
   if (action === "restart-all") {
+    // Check the entire restart before taking even the first service offline.
+    await requireAppLaunch();
     let stopError;
     try { await runStackActions(["web", "api", "cms", "postgres"], "stop"); }
     catch (error) { stopError = error; }
@@ -1585,6 +1895,7 @@ async function handleStackAction(action, options = {}) {
 }
 
 async function runStackActions(serviceIds, action) {
+  if (action === "start" && serviceIds.some(id => id === "api" || id === "web")) await requireAppLaunch();
   const results = [];
 
   for (const serviceId of serviceIds) {
@@ -1627,6 +1938,20 @@ function parseRepoTarget(value, required = false) {
   return value;
 }
 
+async function readPullOptions(req) {
+  const payload = await readJsonBody(req);
+  const target = parseRepoTarget(payload?.target, true);
+  if (payload.restartManager !== undefined && typeof payload.restartManager !== "boolean") {
+    throw Object.assign(new Error("restartManager must be a boolean."), { statusCode: 400 });
+  }
+  if (payload.applySchema !== undefined && typeof payload.applySchema !== "boolean") {
+    throw Object.assign(new Error("applySchema must be a boolean."), { statusCode: 400 });
+  }
+  const supersedeTarget = parseRepoTarget(payload.supersedeTarget, payload.supersedeTarget !== undefined);
+  if (supersedeTarget && payload.applySchema) throw conflict("Apply schema cannot supersede an update.");
+  return { target, supersedeTarget, restartManager: payload.restartManager === true, applySchema: payload.applySchema === true };
+}
+
 function repoStatus() {
   if (!repoStatusCache || Date.now() - repoStatusCache.at > 3000) {
     repoStatusCache = { at: Date.now(), promise: readRepoStatus() };
@@ -1650,10 +1975,34 @@ async function checkoutUnits(ids) {
 
 async function readRepoStatus() {
   const repo = { ...await repoUpdater.status(), mode: systemd ? "systemd" : "windows" };
+  if (process.platform === "win32") {
+    const schema = await readSchemaUpdate();
+    repo.appLaunchBlockReason = migrationBlockReason(schema);
+    if (repo.available) {
+      repo.signatureError = schema.signatureError;
+      repo.schemaUnconfirmed = !schema.applied && !schema.required && !schema.signatureError;
+      // Retry always describes the reviewed target, even if upstream now
+      // contains a different combination of CMS and schema changes.
+      repo.updateImpact = schema.pending?.impact;
+      const impact = repo.updateImpact || repo.impact;
+      if (schema.required) impact.schema = true;
+      repo.schemaPending = schema.pending ? Boolean(schema.pending.impact.schema && !schema.pending.completed.includes("schema:migrate")) : schema.needed;
+      repo.updatePending = Boolean(schema.pending);
+      repo.updateTarget = schema.pending?.target;
+      if (repo.updateTarget && repo.branch === schema.pending.branch && repo.head.hash === repo.updateTarget
+        && repo.behind && !repo.ahead && !repo.inProgress && !repo.conflicts.length) {
+        repo.supersedeImpact = outstandingImpact(schema, repo.impact);
+        repo.supersedeBlockReason = localUpdateBlockReason(repo.supersedeImpact);
+      }
+    }
+  } else if (!systemd) repo.mode = "darwin";
+  if (!systemd && repo.available) repo.updateBlockReason = localUpdateBlockReason(repo.updateImpact || repo.impact);
   if (systemd && repo.available) {
     repo.checkoutServices = Object.keys(await checkoutUnits(["cms", "api", "web"]));
+    repo.canMigrate = repo.checkoutServices.length === 3;
     if (repo.checkoutServices.length) {
-      const schema = await readSchemaUpdate(repo.checkoutServices.length === 3);
+      const schema = await readSchemaUpdate(repo.canMigrate);
+      repo.signatureError = schema.signatureError;
       repo.schemaPending = schema.needed;
       repo.updatePending = Boolean(schema.pending);
       repo.updateImpact = schema.pending?.impact;
@@ -1673,17 +2022,30 @@ function deployCommand(revision) {
   return "sudo bash " + shellQuote(path.join(ROOT, "deployment", "linux", "update-native.sh")) + " " + shellQuote(ROOT) + " " + revision;
 }
 
-function repoNextSteps(impact, revision) {
+function repoUpdateResult(message, plan, requested, updatedApps = false) {
+  // Only a successful pull touching the running controller may opt into a
+  // restart. Local retries refer to the original pull and require fresh consent.
+  const impact = plan.impact;
+  const restartManager = Boolean(requested && (!plan.upToDate || (updatedApps && plan.count)) && impact.manager);
   const steps = [];
-  if (systemd) {
-    if (impact.api || impact.web || impact.cms || impact.dependencies) steps.push("Deploy it to the services with " + deployCommand(revision) + ".");
-  } else {
-    if (impact.api || impact.web || impact.dependencies) steps.push("Run Update API + Web to load the API and Web changes.");
-    if (impact.cms) steps.push("Restart Directus CMS to load its changes.");
+  // systemd reports checkout and release units in its own update summary.
+  if (!systemd) {
+    if (impact.rootOrCmsDependencies) steps.push(LOCAL_DEPENDENCY_STEP);
+    if (impact.cms) steps.push("Restart Directus CMS.");
+    if (impact.schema && !updatedApps) {
+      steps.push(process.platform === "win32" ? "Choose Apply schema to upgrade the CMS schema and update API + Web."
+        : "Upgrade the CMS schema with " + SCHEMA_UPGRADE_COMMAND + " before updating API and Web.");
+    }
+    if (!updatedApps && process.platform !== "win32" && (impact.api || impact.web || impact.dependencies || impact.schema)) {
+      steps.push("Install API and Web dependencies, rebuild Production Web if needed and restart API, then Web.");
+    } else if (!updatedApps && !impact.schema && (impact.api || impact.web || impact.dependencies)) {
+      steps.push("Run Update API + Web to load the API and Web changes.");
+    }
   }
-  if (impact.manager) steps.push("Restart Manager to load its updated controller.");
+  if (impact.manager && !restartManager) steps.push("Restart Manager to load its updated controller.");
   if (impact.deployment) steps.push("Deployment files changed; review them before the next deployment.");
-  return steps.join(" ");
+  if (!systemd && !updatedApps && !steps.length && !restartManager) steps.push("No service restart is needed for these files.");
+  return { message: [message, ...steps].join(" "), restartManager };
 }
 
 async function handleRepoFetch() {
@@ -1694,66 +2056,153 @@ async function handleRepoFetch() {
   }
 }
 
-async function handleRepoPull(target) {
+async function handleRepoPull(target, restartManager = false, supersedeTarget, authorized) {
   try {
-    const plan = await serviceStep(REPO_STEP, "fetch", () => repoUpdater.prepare(target));
-    if (systemd) return await pullSystemdCheckout(plan);
-    if (plan.upToDate) return { message: plan.message };
+    const options = { target, supersedeTarget };
+    const admission = authorized || await authorizeLocalUpdate(options, true);
+    const schema = admission?.schema;
+    const plan = await serviceStep(REPO_STEP, "fetch", () => admission
+      ? prepareLocalUpdate(options, admission, true) : repoUpdater.prepare(target));
+    if (systemd) return await pullSystemdCheckout(plan, restartManager);
+    if (plan.upToDate) {
+      if (schema?.required) return { message: plan.message + " Choose Apply schema or use stack pull-update " + plan.from + "." };
+      return { message: plan.message };
+    }
+    // Keep the old pending record until HEAD proves this Pull only succeeded.
+    if (schema && plan.impact.schema) {
+      await saveSchemaUpdate(schema.applied, schema.pending, schema.required, { from: plan.from, target: plan.to, schema: true });
+    }
     const result = await serviceStep(REPO_STEP, "pull", () => repoUpdater.fastForward(plan));
-    return { message: result.message + " " + (repoNextSteps(plan.impact, plan.to) || "No service restart is needed for these files.") };
+    if (schema && plan.impact.schema) await saveSchemaUpdate(schema.applied, null, true);
+    return repoUpdateResult(result.message, plan, restartManager);
   } finally {
     repoStatusCache = null;
   }
 }
 
-async function readSchemaUpdate(checkSchema = true) {
-  let signature;
-  if (checkSchema) {
-    const files = await Promise.all(SCHEMA_FILES.map(file => fsp.readFile(path.join(ROOT, file))));
-    const hash = crypto.createHash("sha256");
-    files.forEach((bytes, index) => { hash.update(SCHEMA_FILES[index] + "\0"); hash.update(bytes); });
-    signature = hash.digest("hex");
+async function schemaInputs() {
+  const source = "scripts/manager-repo.cjs";
+  const bytes = await fsp.readFile(path.join(ROOT, source));
+  const hash = crypto.createHash("sha256").update(bytes).digest("hex");
+  if (schemaContract?.hash === hash) return schemaContract.files;
+  let files = SCHEMA_FILES;
+  if (loadedCode.get(source)?.hash !== hash) {
+    // Manager still owns its startup require cache. Ask a short-lived Node
+    // process for the installed contract, without loading it into this one.
+    const result = await execFileAsync(process.execPath, ["-e",
+      'process.stdout.write(JSON.stringify(require("./scripts/manager-repo.cjs").SCHEMA_FILES))'], {
+      cwd: ROOT, timeout: 5000, maxBuffer: 64 * 1024, windowsHide: true, env: {}
+    });
+    files = JSON.parse(result.stdout);
+    if (!Array.isArray(files) || !files.length || files.some(file => typeof file !== "string" || !file
+      || path.isAbsolute(file) || file.split(/[\\/]/).includes(".."))) throw new Error("Invalid schema input list.");
   }
-  const text = await fsp.readFile(path.join(ROOT, "logs", "schema-update.json"), "utf8").catch(error => {
+  schemaContract = { hash, files };
+  return files;
+}
+
+async function schemaSignature() {
+  let files;
+  try { files = await schemaInputs(); }
+  catch { throw conflict("CMS schema signature unavailable. Check SCHEMA_FILES in scripts/manager-repo.cjs."); }
+  const hash = crypto.createHash("sha256");
+  for (const file of files) {
+    hash.update(file + "\0");
+    try { hash.update(await fsp.readFile(path.join(ROOT, file))); }
+    catch { throw conflict("CMS schema signature unavailable. Restore the required file " + file + " or correct SCHEMA_FILES."); }
+  }
+  return hash.digest("hex");
+}
+
+async function readSchemaUpdate(checkSchema = true) {
+  // Recovery metadata remains useful even when the currently checked-out
+  // script or one of its inputs is missing.
+  const filename = path.join(ROOT, "logs", "schema-update.json");
+  const text = await fsp.readFile(filename, "utf8").catch(error => {
     if (error.code === "ENOENT") return "{}";
     throw error;
   });
   const saved = JSON.parse(text);
+  const pending = saved?.pending;
+  const intent = saved?.intent;
+  const validPending = !pending || (pending.impact && typeof pending.impact === "object" && (systemd
+    ? Array.isArray(pending.running) && pending.running.every(id => ["cms", "api", "web"].includes(id))
+    : COMMIT_ID.test(pending.target) && COMMIT_ID.test(pending.from) && typeof pending.branch === "string"
+      && Number.isSafeInteger(pending.count) && Array.isArray(pending.completed) && pending.completed.every(step => typeof step === "string")));
   if (!saved || typeof saved !== "object" || Array.isArray(saved)
-    || (saved.signature !== undefined && typeof saved.signature !== "string")
-    || (saved.pending && (!Array.isArray(saved.pending.running) || !saved.pending.impact
-      || saved.pending.running.some(id => !["cms", "api", "web"].includes(id))))) {
+    || (saved.signature !== undefined && !/^[a-f0-9]{64}$/.test(saved.signature)) || !validPending
+    || (saved.required !== undefined && typeof saved.required !== "boolean")
+    || (intent && (systemd || !COMMIT_ID.test(intent.from) || !COMMIT_ID.test(intent.target) || intent.schema !== true))) {
     throw new Error("Invalid logs/schema-update.json; restore the Manager update record before retrying.");
   }
-  return { signature, applied: saved.signature, needed: checkSchema && signature !== saved.signature, pending: saved.pending };
+  if (intent) {
+    // A polling process can be looking at a CLI's in-flight pull. Re-read
+    // under the shared lock before finalizing an abandoned intent on disk.
+    if (!activeOperation && checkSchema !== "admission") {
+      let release;
+      try { release = await lockServiceOperations(); }
+      catch (error) { if (error.statusCode !== 409) throw error; }
+      if (release) {
+        try { return await readSchemaUpdate("admission"); }
+        finally { await release(); }
+      }
+    }
+    const head = (await repoUpdater.status()).head?.hash;
+    if (head === intent.target) {
+      saved.required = true;
+      saved.pending = null;
+    } else if (head !== intent.from) throw conflict("Unexpected HEAD after Pull only. Inspect the checkout before retrying.");
+    if (checkSchema === "admission") await saveSchemaUpdate(saved.signature, saved.pending, saved.required);
+  }
+  let signature, signatureError;
+  if (checkSchema && (checkSchema !== "confirmed" || saved.signature !== undefined)) {
+    try { signature = await schemaSignature(); }
+    catch (error) { signatureError = error.message; }
+  }
+  const needed = saved.required === true || Boolean(signatureError) || (checkSchema && signature !== saved.signature);
+  const required = saved.required === true || (needed && saved.signature !== undefined);
+  if (!systemd && saved.pending && (required || (saved.pending.completed.includes("schema:migrate") && !saved.signature))) {
+    // A new schema invalidates the build and both health gates as well. Keep
+    // the original pull/install and stop checkpoints for a safe resume.
+    saved.pending.impact.schema = true;
+    saved.pending.completed = saved.pending.completed.filter(key => !["schema:migrate", "web:build", "api:start", "web:start"].includes(key));
+  }
+  return { signature, signatureError, applied: saved.signature, needed, required, pending: saved.pending };
 }
 
-async function saveSchemaUpdate(signature, pending) {
+async function saveSchemaUpdate(signature, pending, required, intent) {
   const filename = path.join(ROOT, "logs", "schema-update.json");
   await fsp.mkdir(path.dirname(filename), { recursive: true });
-  await fsp.writeFile(filename + ".tmp", JSON.stringify({ signature, pending }), { mode: 0o600 });
+  await fsp.writeFile(filename + ".tmp", JSON.stringify({ signature, pending, required, intent }), { mode: 0o600 });
   await fsp.rename(filename + ".tmp", filename);
 }
 
-async function upgradeCmsSchema(env) {
+async function upgradeCmsSchema(env, plan = {}) {
+  checkSchemaUrl(env.DIRECTUS_URL);
   const log = path.join(ROOT, "logs", "schema");
+  const head = plan.head?.hash || plan.to || (await repoUpdater.status()).head?.hash;
+  const commits = [head, plan.from, plan.target].filter(id => COMMIT_ID.test(id));
+  const redact = output => redactSchemaOutput(output, env, commits);
+  const writeLogs = (stdout, stderr) => Promise.all([
+    fsp.writeFile(log + ".out.log", redact(stdout)), fsp.writeFile(log + ".err.log", redact(stderr))
+  ]);
   await fsp.mkdir(path.dirname(log), { recursive: true });
-  await Promise.all([fsp.writeFile(log + ".out.log", ""), fsp.writeFile(log + ".err.log", "")]);
+  await writeLogs();
   try {
     // Use a fresh process so a pull runs the new schema code, not Manager's old
     // require cache. Credentials travel only in the environment, never argv/logs.
     const result = await execFileAsync(process.execPath, [path.join(ROOT, "scripts/setup-directus-schema.cjs"), "--upgrade-only"], {
-      cwd: ROOT, env, timeout: 5 * 60_000, maxBuffer: 8 * 1024 * 1024,
+      cwd: ROOT, env, windowsHide: true, timeout: 5 * 60_000, maxBuffer: 8 * 1024 * 1024,
     });
-    await Promise.all([fsp.writeFile(log + ".out.log", result.stdout || ""), fsp.writeFile(log + ".err.log", result.stderr || "")]);
+    await writeLogs(result.stdout, result.stderr);
     return { message: "Required CMS schema upgrades completed." };
   } catch (error) {
-    await Promise.all([fsp.writeFile(log + ".out.log", error.stdout || ""), fsp.writeFile(log + ".err.log", error.stderr || error.message)]);
-    throw new Error("CMS schema upgrade failed. See the Schema log and retry Pull after correcting the reported error.");
+    await writeLogs(error.stdout, error.stderr || error.message);
+    throw new Error("CMS schema upgrade failed. See the Schema log and " + (systemd ? "retry Pull" : "choose Retry update") + " after correcting the reported error.");
   }
 }
 
-async function pullSystemdCheckout(plan) {
+async function pullSystemdCheckout(plan, restartManager) {
   const units = await checkoutUnits(["cms", "api", "web"]);
   const canMigrate = Object.keys(units).length === 3;
   const schema = await readSchemaUpdate(canMigrate);
@@ -1786,6 +2235,7 @@ async function pullSystemdCheckout(plan) {
     if (units.cms.ActiveState !== "active" && !running.includes("cms")) throw new Error("Start the checkout's CMS before applying schema upgrades.");
     if (!schemaEnv.ADMIN_EMAIL || !schemaEnv.ADMIN_PASSWORD) throw new Error("CMS schema upgrades need ADMIN_EMAIL and ADMIN_PASSWORD in the CMS configuration. Set CMS_ENV_FILE for an external configuration file.");
     schemaEnv.DIRECTUS_URL ||= new URL(serviceMap.get("cms").healthUrl).origin;
+    checkSchemaUrl(schemaEnv.DIRECTUS_URL);
   }
   const pulled = plan.upToDate ? { message: plan.message }
     : await serviceStep(REPO_STEP, "pull", () => repoUpdater.fastForward(plan));
@@ -1806,8 +2256,10 @@ async function pullSystemdCheckout(plan) {
     if (running.includes("cms")) await handleAction("cms", "start");
     if (migrate) {
       await waitForProcessHealth(serviceMap.get("cms"));
-      await serviceStep({ id: "schema" }, "migrate", () => upgradeCmsSchema(schemaEnv));
-      applied = (await readSchemaUpdate()).signature;
+      const signature = await schemaSignature();
+      await serviceStep({ id: "schema" }, "migrate", () => upgradeCmsSchema(schemaEnv, plan));
+      if (signature !== await schemaSignature()) throw conflict("Schema inputs changed during migration. Retry Pull.");
+      applied = signature;
       await saveSchemaUpdate(applied, pending);
     }
     // Start API and build Web only after the new schema is available.
@@ -1826,9 +2278,9 @@ async function pullSystemdCheckout(plan) {
   if (rebuild) summary.push("Rebuilt production Web.");
   if (running.length) summary.push("Restarted and verified healthy in order: " + running.join(" → ") + ".");
   const outside = affected.filter(id => !units[id]);
-  if (outside.length) summary.push("Outside this checkout or not installed: " + outside.join(", ") + ". For release units use " + deployCommand(plan.to) + ".");
-  summary.push(repoNextSteps({ manager: plan.impact.manager, deployment: plan.impact.deployment }, plan.to));
-  return { message: summary.filter(Boolean).join(" ") };
+  if (outside.length) summary.push("Outside this checkout or not installed: " + outside.join(", ") + ".");
+  if (outside.length || (!canMigrate && plan.impact.schema)) summary.push("Deploy release units with " + deployCommand(plan.to) + ".");
+  return repoUpdateResult(summary.join(" "), plan, restartManager);
 }
 
 async function readServiceLogs(serviceId) {
@@ -1854,11 +2306,13 @@ async function readServiceLogs(serviceId) {
     return readUnitJournal(service, serviceId === "manager" ? MANAGER_UNIT : service.serviceName);
   }
 
+  const launcher = serviceId === "manager" && process.platform === "win32"
+    ? await tailFile(path.join(logDir, "manager.restart.log")) : "";
   return {
     serviceId,
     serviceName: service.name,
     updatedAt: new Date().toISOString(),
-    stdout: await tailFile(stdoutPath),
+    stdout: await tailFile(stdoutPath) + (launcher ? "\n[manager.restart.log]\n" + launcher : ""),
     stderr: await tailFile(stderrPath),
     files: {
       stdout: path.relative(ROOT, stdoutPath),
@@ -1942,7 +2396,12 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
 
     if (!isAuthenticated(req)) {
       if (req.method === "GET" && !pathname.startsWith("/api/")) redirectManager(res, "/login");
-      else sendJson(res, 401, { ok: false, error: "请登录 Manager 后继续。" });
+      else {
+        // A successor has no sessions. Only expose an opaque per-process
+        // identifier here, never the PID, restart errors or service state.
+        res.setHeader("X-Manager-Instance", MANAGER_INSTANCE);
+        sendJson(res, 401, { ok: false, error: "请登录 Manager 后继续。" });
+      }
       return;
     }
 
@@ -1978,9 +2437,19 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
 
     if (req.method === "POST" && pathname === "/api/repo/pull") {
       // The page sends the commit the operator reviewed; a newer upstream is never pulled unseen.
-      const target = parseRepoTarget((await readJsonBody(req)).target, true);
-      const operation = await beginManagedOperation("repo:pull", () => handleRepoPull(target));
+      const options = await readPullOptions(req);
+      if (options.applySchema) throw conflict("Apply schema requires the app update action.");
+      const operation = await beginManagedOperation("repo:pull",
+        admission => handleRepoPull(options.target, options.restartManager, options.supersedeTarget, admission),
+        () => authorizeLocalUpdate(options, true));
       sendJson(res, 202, { ok: true, operation });
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/api/manager/status") {
+      // A slow database or unhealthy application cannot delay reconnects.
+      res.setHeader("X-Manager-Instance", MANAGER_INSTANCE);
+      sendJson(res, 200, { ok: true, restart: managerRestart });
       return;
     }
 
@@ -2014,8 +2483,9 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
       if (!["start-all", "stop-all", "restart-all", "refresh-app", "pull-update"].includes(stackMatch[1])) {
         sendJson(res, 400, { ok: false, error: "Unsupported stack action." }); return;
       }
-      const options = stackMatch[1] === "pull-update" ? { target: parseRepoTarget((await readJsonBody(req)).target, true) } : {};
-      const operation = await beginManagedOperation(stackMatch[1], () => handleStackAction(stackMatch[1], options));
+      const options = stackMatch[1] === "pull-update" ? await readPullOptions(req) : {};
+      const operation = await beginManagedOperation(stackMatch[1], admission => handleStackAction(stackMatch[1], options, admission),
+        stackMatch[1] === "pull-update" ? () => authorizeLocalUpdate(options) : undefined);
       sendJson(res, 202, { ok: true, operation });
       return;
     }
@@ -2316,6 +2786,8 @@ function managerStyles() {
     .overview[data-tone="ok"] { --tone: var(--ok); --tone-bg: var(--ok-bg); --tone-line: var(--ok-line); }
     .overview[data-tone="warn"] { --tone: var(--warn); --tone-bg: var(--warn-bg); --tone-line: var(--warn-line); }
     .overview[data-tone="bad"] { --tone: var(--bad); --tone-bg: var(--bad-bg); --tone-line: var(--bad-line); }
+    /* Guard and help text must not widen the counts column and squeeze the title. */
+    .overview > p { grid-column: 1 / -1; }
     .overview-main { display: flex; align-items: center; gap: 16px; min-width: 0; }
     .overview-icon {
       flex: none;
@@ -2424,8 +2896,8 @@ function managerStyles() {
       .side { margin-top: calc(var(--activity-height, 0px) + 14px); }
     }
     @media (min-width: 1200px) and (min-height: 640px) {
-      /* Only the task card stays in view; the panels below it scroll with the page. */
-      .activity { position: sticky; top: 16px; z-index: 2; box-shadow: 0 6px 18px -10px rgba(20, 24, 33, .35); }
+      /* A long failure report must scroll away to expose Retry update below it. */
+      .activity:not(.update-pending) { position: sticky; top: 16px; z-index: 2; box-shadow: 0 6px 18px -10px rgba(20, 24, 33, .35); }
     }
 
     /* Settings change rarely, so they follow the console after a wider break. */
@@ -2543,6 +3015,13 @@ function managerStyles() {
     .commits small { grid-column: 2; color: var(--muted); font-size: 12px; }
     .impact { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; color: var(--muted); font-size: 12.5px; }
     .impact b { padding: 1px 9px; border: 1px solid var(--warn-line); border-radius: 999px; background: var(--warn-bg); color: var(--warn); font-size: 12px; }
+    .impact.touches b { border-color: var(--line-strong); background: transparent; color: var(--muted); }
+    .repo-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; padding-top: 14px; border-top: 1px solid var(--line); }
+    .repo-actions .button { padding-inline: 8px; white-space: normal; line-height: 1.25; }
+    .repo-foot { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+    .repo-foot details { min-width: 0; }
+    .repo-log { flex: none; padding: 0; border: 0; background: transparent; color: var(--muted); font: 13px/1.5 var(--font); cursor: pointer; }
+    .repo-log:hover, .repo-log:focus-visible { text-decoration: underline; }
 
     /* Live output */
     .log-panel { overflow: hidden; }
@@ -2679,11 +3158,28 @@ function managerStyles() {
 
     /* Dialog + toast */
     .action-dialog { width: min(420px, calc(100vw - 32px)); padding: 0; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface); color: var(--text); box-shadow: 0 24px 60px rgba(0, 0, 0, .3); }
+    .action-dialog:has(fieldset) { width: min(520px, calc(100vw - 32px)); }
     .action-dialog::backdrop { background: rgba(10, 12, 18, .55); }
-    .action-dialog form { padding: 20px; display: grid; gap: 12px; }
+    .action-dialog form { padding: 20px; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; gap: 12px; max-height: calc(100dvh - 48px); overflow-wrap: anywhere; }
     .action-dialog h2 { font-size: 17px; }
+    .dlg-content { overflow: auto; }
     .dlg-body { color: var(--muted); }
-    .dlg-ops { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
+    .dlg-choices fieldset { min-width: 0; margin: 14px 0 0; padding: 0; border: 0; }
+    .dlg-choices legend { padding: 0; font-weight: 700; }
+    .dlg-choices label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 9px; padding-top: 10px; cursor: pointer; }
+    .dlg-choices label:has(:disabled) { cursor: not-allowed; color: var(--muted); }
+    .dlg-choices .dlg-restart[hidden] { display: none; }
+    .dlg-choices .dlg-restart { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; }
+    .dlg-choices input { align-self: start; margin: 4px 0 0 4px; accent-color: var(--accent); }
+    .dlg-choices small { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 4px; background: var(--surface-2); color: var(--accent); font-weight: 600; }
+    .dlg-description, .dlg-warning { display: block; margin-top: 3px; font-size: 13px; color: var(--muted); }
+    .dlg-warning { color: var(--warn); font-weight: 600; }
+    .dlg-warning[hidden] { display: none; }
+    .dlg-after:not(:empty) { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+    .dlg-after ol { margin: 4px 0 0; padding-left: 22px; }
+    .dlg-after li { font-size: 13px; }
+    .dlg-after code { display: block; margin: 4px 0; }
+    .dlg-ops { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 6px; }
     .toast {
       position: fixed;
       left: 50%;
@@ -2727,7 +3223,7 @@ function managerStyles() {
       .log-paths { margin-left: 0; }
     }
     @media (pointer: coarse) {
-      .button, .chan-tab, .tally-chip, .cred-input { min-height: 42px; }
+      .button, .chan-tab, .tally-chip, .cred-input, .repo-log, .dlg-choices label { min-height: 42px; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
@@ -2787,6 +3283,7 @@ function html(csrfToken = "") {
           <button class="button danger" type="button" data-stack="stop-all">Stop all</button>
           ${systemd ? "" : '<button class="button" type="button" data-stack="refresh-app">Update API + Web</button>'}
         </div>
+        <p class="dlg-warning" data-launch-block hidden></p>
         <p class="service-help">Start: PostgreSQL → CMS → API → Web. Stop: reverse order. ${systemd ? "Units are managed by systemd." : "Restart reuses the current Web build. Update API + Web stops both services, installs their dependencies, then builds Web in Production and starts both services."}</p>
       </section>
 
@@ -2860,20 +3357,23 @@ function html(csrfToken = "") {
             <p class="notice" id="repoNotice" role="status" aria-live="polite">Reading Git status...</p>
             <dl class="ledger" id="repoMeta"></dl>
             <div id="repoIncoming"></div>
-            <div class="svc-ops">
+            <div class="repo-actions">
               <button class="button" type="button" data-repo="fetch">Check for updates</button>
-              <button class="button primary" type="button" data-repo="pull">Pull</button>
-              ${systemd ? "" : '<button class="button" type="button" data-repo="pull-update">Pull + Update API + Web</button>'}
-              <button class="button" type="button" data-log="repo" aria-label="Watch Git output">Git log</button>
+              <button class="button primary" type="button" data-repo="pull" disabled>Pull</button>
             </div>
-            <details class="command-reference">
-              <summary>Checkout, how updates work and commands</summary>
-              <dl class="ledger" id="repoLocation"></dl>
-              <p class="service-help">${systemd
-                ? "Pull updates the reviewed commit, applies pending CMS schema upgrades and restarts affected running checkout units. Production Web rebuilds before starting. Failed schema updates can be retried without another commit. Separate releases require deployment."
-                : "API, CMS and Web run from this checkout. Pull fast-forwards only to the commit you reviewed and keeps unrelated local edits. Pull + Update API + Web verifies the update while the site still serves, stops Web and API so Windows releases their files, then pulls, installs dependencies, builds Production Web and starts both."}</p>
-              <code>node scripts/service-control.cjs repo status</code><code>node scripts/service-control.cjs repo fetch</code><code>node scripts/service-control.cjs repo pull [COMMIT]</code>${systemd ? '<code id="repoDeployCommand"></code>' : "<code>node scripts/service-control.cjs stack pull-update [COMMIT]</code>"}
-            </details>
+            <div class="repo-foot">
+              <details class="command-reference">
+                <summary>Checkout and commands</summary>
+                <dl class="ledger" id="repoLocation"></dl>
+                <p class="service-help">${systemd
+                  ? "Pull updates the reviewed commit and restarts affected running checkout units. Automatic schema upgrades require CMS, API and Web in this checkout. Production Web rebuilds before starting. Separate releases require deployment."
+                  : process.platform === "win32"
+                    ? "Pull fast-forwards to the reviewed commit and keeps unrelated edits. Pull and update API + Web installs dependencies and applies required CMS schema changes before building and starting the apps. Pull only leaves service updates to you. Retry update can resume the saved commit or replace it with a reviewed fast-forward."
+                    : LOCAL_UPDATE_UNAVAILABLE}</p>
+                <code>node scripts/service-control.cjs repo status</code><code>node scripts/service-control.cjs repo fetch</code><code>node scripts/service-control.cjs repo pull [COMMIT]</code>${systemd ? '<code id="repoDeployCommand"></code>' : ""}${process.platform === "win32" ? "<code>node scripts/service-control.cjs stack pull-update [COMMIT]</code><code>node scripts/service-control.cjs stack pull-update NEW --supersede PENDING</code><code>node scripts/service-control.cjs repo pull NEW --supersede PENDING</code>" : ""}
+              </details>
+              <button class="repo-log" type="button" data-log="repo">Git output</button>
+            </div>
           </div>
         </section>
 
@@ -2916,6 +3416,7 @@ function html(csrfToken = "") {
           </header>
           <div class="panel-body">
             <p class="cred-desc" id="tokenSource">Checking the API configuration source…</p>
+            <p class="dlg-warning" data-launch-block hidden></p>
             <form class="token-form" id="tokenForm" novalidate>
               <div class="cred-grid">
                 <div class="field">
@@ -2996,7 +3497,11 @@ function html(csrfToken = "") {
   <dialog id="actionDialog" class="action-dialog" aria-labelledby="actionDialogTitle" aria-describedby="actionDialogMessage">
     <form method="dialog">
       <h2 id="actionDialogTitle">Confirm service operation</h2>
-      <p class="dlg-body" id="actionDialogMessage"></p>
+      <div class="dlg-content">
+        <p class="dlg-body" id="actionDialogMessage"></p>
+        <div class="dlg-choices"></div>
+        <div class="dlg-after" aria-live="polite"></div>
+      </div>
       <div class="dlg-ops">
         <button class="button" value="cancel" autofocus>Cancel</button>
         <button class="button warn" id="actionDialogConfirm" value="confirm">Continue</button>
@@ -3007,6 +3512,7 @@ function html(csrfToken = "") {
 
   <script>
     const API_BASE = ${JSON.stringify(MANAGER_BASE_PATH)};
+    const PAGE_INSTANCE = ${JSON.stringify(MANAGER_INSTANCE)};
     const MUTATION_HEADERS = {
       "Content-Type": "application/json",
       "X-Manager-CSRF": ${JSON.stringify(csrfToken)}
@@ -3061,16 +3567,27 @@ function html(csrfToken = "") {
       manager: "Service Manager"
     });
     const IMPACT_LABELS = Object.freeze({
-      manager: "Manager restart", api: "API", web: "Web", dependencies: "Dependencies", cms: "CMS", schema: "CMS schema", deployment: "Deployment files"
+      api: "API", web: "Web", dependencies: "Dependencies", cms: "CMS", schema: "CMS schema", manager: "Manager", deployment: "Deployment files"
+    });
+    const AFTER_LABELS = Object.freeze({
+      rootOrCmsDependencies: ${JSON.stringify(LOCAL_DEPENDENCY_STEP)}, cms: "Restart Directus CMS",
+      schema: "Upgrade CMS schema", release: "Deploy release units", manager: "Restart Manager", deployment: "Review deployment files"
     });
     const ERROR_PATTERN = /error|fail|exception|fatal|unhandled|refused|traceback|panic|cannot find/i;
     const WARN_PATTERN = /warn|deprecat|retry|slow|pending/i;
+
+    function successorAnswered(response) {
+      const instance = response.headers.get("X-Manager-Instance");
+      return Boolean(instance && instance !== PAGE_INSTANCE);
+    }
 
     async function managerFetch(url, options) {
       const response = await fetch(url, options);
       if (response.status === 401) {
         // Session expiry changes only navigation; accepted service work continues.
-        location.replace(API_BASE + "/login");
+        if (!managerRestartPending || successorAnswered(response)) {
+          location.replace(API_BASE + "/login" + (successorAnswered(response) ? "?restarted=1" : ""));
+        }
         throw new Error("登录已过期，请重新登录。");
       }
       if (response.status === 403) {
@@ -3152,6 +3669,7 @@ function html(csrfToken = "") {
     let lastOperationKey = "";
     let lastStatusLatencyMs = null;
     let managerRestartPending = null;
+    let managerRestartFeedback = null;
 
     function esc(value) {
       return String(value ?? "N/A")
@@ -3174,9 +3692,18 @@ function html(csrfToken = "") {
     }
 
     function syncActionControls() {
+      const launchBlock = repo?.appLaunchBlockReason || "";
+      document.querySelectorAll("[data-launch-block]").forEach(note => {
+        note.textContent = launchBlock;
+        note.hidden = !launchBlock;
+      });
       document.querySelectorAll("[data-action], [data-stack], [data-web-mode], [data-repo], [data-manager], #tokenForm button, #tokenForm input").forEach(control => {
         let reason = busy ? "A service operation is running." : !statusAvailable ? "Refresh service status before running a command." : "";
         if (control.form === tokenForm) reason ||= state?.uploadTokens?.blocked;
+        if (control.dataset.stack === "refresh-app" && repo?.updateTarget) reason ||= ${JSON.stringify(RETRY_LOCAL_UPDATE)};
+        if ((["api", "web"].includes(control.dataset.id) && control.dataset.action !== "stop")
+          || control.dataset.webMode || ["start-all", "restart-all", "refresh-app"].includes(control.dataset.stack)
+          || (control.form === tokenForm && control.type === "submit")) reason ||= launchBlock;
         const service = state?.services?.find(item => item.id === control.dataset.id);
         if (!reason && service) {
           if (control.dataset.action === "start" && service.running) reason = "Already running. Use Restart if unhealthy.";
@@ -3196,20 +3723,21 @@ function html(csrfToken = "") {
           if (state?.manager) renderManagerStatus(state.manager, control, reason);
         }
         control.disabled = Boolean(reason);
-        if (control.matches("[data-action], [data-stack], [data-web-mode], [data-repo], [data-manager]")) control.title = reason;
+        if (control.matches("[data-action], [data-stack], [data-web-mode], [data-repo], [data-manager], #tokenForm [type=submit]")) control.title = reason;
       });
     }
 
     function renderCurrentTasks(operation) {
       // Use accepted journal records for all four services, including CLI commands
       // and reloads. Completed/interrupted records stay in the detail panel only.
-      const names = { postgres: "PostgreSQL", cms: "CMS", api: "API", web: "web", "app-dependencies": "API 与 Web 依赖", schema: "CMS 数据结构", repo: "Git 仓库" };
+      const names = { postgres: "PostgreSQL", cms: "CMS", api: "API", web: "web", "app-dependencies": "API 与 Web 依赖", schema: "CMS 数据结构", repo: "Git 仓库", manager: "Manager" };
       const actions = { start: "启动", stop: "停止", restart: "重启", "rebuild-restart": "构建并重启" };
       const labels = { "start-all": "启动全部服务", "stop-all": "停止全部服务", "restart-all": "重启全部服务", "refresh-app": "更新 API 和 web", "upload-tokens": "保存令牌并重启 API",
         "env:save": "保存配置", "env:apply": "保存并应用配置",
-        "repo:fetch": "检查仓库更新", "repo:pull": "拉取仓库更新", "pull-update": "拉取仓库并更新 API 和 web" };
+        "repo:fetch": "检查仓库更新", "repo:pull": "拉取仓库更新", "pull-update": "拉取仓库并更新 API 和 Web" };
       const phases = { install: "安装依赖", start: "启动并检查健康状态", stop: "停止并等待退出", build: "构建生产版本", "recovery-stop": "停止服务以恢复", "recovery-build": "重新构建原模式", "recovery-start": "恢复原模式",
-        migrate: "升级数据结构", fetch: "获取并检查远程提交", pull: "快进到目标提交" };
+        migrate: "升级数据结构", "check-schema": "检查 CMS 健康状态和管理员权限", resume: "核对待完成的提交",
+        fetch: "获取并检查远程提交", pull: "快进到目标提交", preflight: "重启前检查" };
       let markup = '<p>当前没有正在执行的任务</p>';
       if (operation?.state === "running") {
         const [service, action] = operation.label.split(":");
@@ -3242,12 +3770,14 @@ function html(csrfToken = "") {
         finishedOperations.add(operation.id);
         if (finishedOperations.size > 24) finishedOperations.delete(finishedOperations.values().next().value);
       }
-      const names = { postgres: "PostgreSQL", cms: "Directus CMS", api: "Upload API", web: "Frontend Web", "app-dependencies": "API + Web dependencies", schema: "CMS schema", repo: "Git repository" };
+      const names = { postgres: "PostgreSQL", cms: "Directus CMS", api: "Upload API", web: "Frontend Web", "app-dependencies": "API + Web dependencies", schema: "CMS schema", repo: "Git repository", manager: "Manager" };
       const phases = { install: "Install dependencies", start: "Start and verify", stop: "Stop and wait", build: "Build production Web", "recovery-stop": "Stop for recovery", "recovery-build": "Rebuild previous mode", "recovery-start": "Restore previous mode",
-        migrate: "Upgrade schema", fetch: "Fetch and check", pull: "Fast-forward" };
+        migrate: "Upgrade schema", "check-schema": "Check CMS health and admin access", resume: "Verify saved target",
+        fetch: "Fetch and check", pull: "Fast-forward", preflight: "Check restart" };
       const labels = { "start-all": "Start all services", "stop-all": "Stop all services", "restart-all": "Restart all services", "refresh-app": "Update API + Web", "upload-tokens": "Save tokens and restart API",
         "env:save": "Save configuration", "env:apply": "Save and apply configuration",
-        "repo:fetch": "Check for updates", "repo:pull": "Pull repository updates", "pull-update": "Pull + Update API + Web" };
+        "web:rebuild-restart": "Build and restart Web",
+        "repo:fetch": "Check for updates", "repo:pull": "Pull repository updates", "pull-update": "Pull and update API + Web" };
       const parts = operation.label.split(":");
       const label = labels[operation.label] || (parts[0] === "web-mode" ? "Switch Web to " + parts[1] : (names[parts[0]] || parts[0]) + (parts[1] ? " · " + parts[1] : ""));
       const panel = document.getElementById("operationPanel");
@@ -3284,9 +3814,16 @@ function html(csrfToken = "") {
           (trackedOperationId === operation.id || operation.startedAt > trackedOperationStartedAt)) {
         // The shared lock serializes operations. A newer terminal operation also
         // proves the previously tracked one ended, even if its last poll was missed.
+        const restarting = trackedOperationId === operation.id && operation.state === "succeeded"
+          && operation.restartAccepted === true
+          && operation.steps.some(step => step.serviceId === "manager" && step.phase === "preflight" && step.state === "succeeded");
         trackedOperationId = null;
         trackedOperationStartedAt = "";
         clearTimeout(operationPollTimer);
+        if (restarting) {
+          reconnectManager();
+          return;
+        }
         setActionReadout("");
         // Revalidate service states before enabling commands against the old cards.
         statusAvailable = false;
@@ -3356,18 +3893,78 @@ function html(csrfToken = "") {
 
     let confirmationPending = false;
     async function confirmAction(message, label) {
-      if (confirmationPending || busy) return false;
-      confirmationPending = true;
+      const choice = await confirmPlan({
+        title: "Confirm service operation", summary: message,
+        selected: { value: "confirm", confirmLabel: label, style: "warn" }
+      });
+      return choice === "confirm";
+    }
+
+    async function confirmPlan({ title, summary, choices = [], selected, afterSteps, offerRestart }) {
+      if (confirmationPending || busy) return null;
       const dialog = document.getElementById("actionDialog");
-      document.getElementById("actionDialogMessage").textContent = message;
-      document.getElementById("actionDialogConfirm").textContent = label;
+      const options = dialog.querySelector(".dlg-choices");
+      const after = dialog.querySelector(".dlg-after");
+      const confirm = document.getElementById("actionDialogConfirm");
+      document.getElementById("actionDialogTitle").textContent = title;
+      document.getElementById("actionDialogMessage").textContent = summary;
+      options.innerHTML = choices.length ? '<fieldset><legend>Update method</legend>' + choices.map((choice, index) =>
+        '<label><input type="radio" name="plan" value="' + esc(choice.value) + '" aria-labelledby="planLabel' + index
+        + '" aria-describedby="planDetails' + index + '"' + (choice === selected ? ' checked' : '') + (choice.disabled ? ' disabled' : '') + '>'
+        + '<span><strong id="planLabel' + index + '">' + esc(choice.label) + '</strong><span id="planDetails' + index + '">'
+        + (choice === selected ? '<small>Recommended</small>' : '')
+        + (choice.description ? '<span class="dlg-description">' + esc(choice.description) + '</span>' : '')
+        + (choice.warning ? '<span class="dlg-warning">' + esc(choice.warning) + '</span>' : '')
+        + '</span></span></label>').join("") + '</fieldset>' : "";
+      if (offerRestart || choices.some(choice => choice.offerRestart)) {
+        options.insertAdjacentHTML("beforeend", '<label class="dlg-restart"><input type="checkbox" name="restartManager">'
+          + '<span><strong>Restart Manager after a successful update</strong>'
+          + '<span class="dlg-description">Checks the new Manager code first. All Manager sessions will end. Sign in again to see the result.</span></span></label>');
+      }
+      const restart = options.querySelector('[name="restartManager"]');
+
+      function showChoice(choice) {
+        if (restart && confirm.value !== choice.value) {
+          restart.checked = false;
+          restart.disabled = !(choice.offerRestart ?? offerRestart);
+          restart.closest("label").hidden = restart.disabled;
+        }
+        confirm.value = choice.value;
+        confirm.textContent = choice.confirmLabel;
+        confirm.className = "button " + choice.style;
+        const steps = afterSteps?.(choice.value, restart?.checked);
+        if (!steps) {
+          after.replaceChildren();
+          return;
+        }
+        if (!steps.length && restart?.checked) {
+          after.textContent = "This page will reconnect when the new Manager is ready.";
+          return;
+        }
+        after.innerHTML = steps.length ? '<strong>After pulling</strong><ol>' + steps.map(step =>
+          '<li>' + esc(step.text) + (step.command ? ' <code>' + esc(step.command) + '</code>' : '') + '</li>'
+        ).join("") + '</ol>' : '<p class="dlg-body">Nothing else to do afterwards.</p>';
+      }
+
+      confirm.value = "";
+      showChoice(selected);
+      options.onchange = () => {
+        const value = options.querySelector('input[name="plan"]:checked')?.value;
+        showChoice(choices.find(choice => choice.value === value) || selected);
+      };
+      // Escape closes a native dialog without updating the previous return value.
       dialog.returnValue = "cancel";
+      confirmationPending = true;
       try {
         return await new Promise((resolve) => {
-          dialog.addEventListener("close", () => resolve(dialog.returnValue === "confirm"), { once: true });
+          dialog.addEventListener("close", () => resolve(dialog.returnValue === "cancel" ? null : dialog.returnValue), { once: true });
           dialog.showModal();
+          dialog.querySelector(".dlg-content").scrollTop = 0;
         });
-      } finally { confirmationPending = false; }
+      } finally {
+        options.onchange = null;
+        confirmationPending = false;
+      }
     }
 
     function notify(message) {
@@ -3484,7 +4081,7 @@ function html(csrfToken = "") {
           + '<button class="button ' + (item.mode === "production" ? "active" : "") + '" type="button" data-web-mode="production" aria-pressed="' + (item.mode === "production") + '">Production</button>'
           + '</div>'
         : "";
-      const rebuild = item.id === "web" && item.kind !== "systemd" && item.mode === "production"
+      const rebuild = item.id === "web" && item.mode === "production"
         ? '<button class="button" type="button" data-action="rebuild-restart" data-id="' + esc(item.id) + '" aria-label="Build and restart ' + esc(item.name) + '">Build + Restart</button>'
         : "";
       const open = item.openUrl
@@ -3512,7 +4109,8 @@ function html(csrfToken = "") {
           : 'Restart reloads CMS configuration. PostgreSQL should be healthy first.') + '</p>'
         + '<details class="command-reference"><summary>Equivalent commands</summary>'
         + (item.kind === "systemd" ? ['start', 'restart', 'stop', 'status'].map(action => '<code>systemctl ' + action + ' ' + esc(item.serviceName) + '</code>').join('') : ['start', 'restart', 'stop', 'status', 'health'].map(action => '<code>npm run ' + esc(item.id) + ':' + action + '</code>').join(''))
-        + (item.id === 'web' && item.kind !== 'systemd' ? '<code>npm run web:rebuild-restart</code>' : '') + '</details>'
+        + (item.id === 'web' && item.mode === 'production' ? '<code>node scripts/service-control.cjs web rebuild-restart</code>' : '') + '</details>'
+        + (["api", "web"].includes(item.id) ? '<p class="dlg-warning" data-launch-block hidden></p>' : "")
         + '<div class="svc-ops">'
         + webMode
         + '<button class="button' + (item.running ? "" : " primary") + '" type="button" data-action="start" data-id="' + esc(item.id) + '" aria-label="Start ' + esc(item.name) + '">Start</button>'
@@ -3680,23 +4278,45 @@ function html(csrfToken = "") {
       if (!repo) return ["", "Reading Git status..."];
       if (!repo.available) return ["bad", repo.error];
       if (!repo.branch) return ["warn", "HEAD is detached. Check out the deployment branch in a terminal to enable updates."];
+      if (repo.updateTarget && !repo.inProgress) return ["warn", "The update to " + repo.updateTarget.slice(0, 7)
+        + " is incomplete. " + (repo.supersedeImpact ? "Retry this commit or review the newer update." : "Retry update to finish this commit."), "Retry update"];
+      if (repo.mode === "windows" && !repo.upstream && !repo.inProgress && repo.schemaPending) {
+        return ["warn", "Apply the CMS schema at the checked-out commit. No upstream is needed.", "Apply schema"];
+      }
       if (!repo.upstream) return ["warn", repo.branch + " has no upstream branch. Run git branch --set-upstream-to=origin/" + repo.branch + " once in a terminal."];
       if (repo.inProgress) return ["warn", "A merge, rebase, cherry-pick or revert is in progress. Finish or abort it in a terminal."];
       if (repo.ahead && repo.behind) return ["bad", repo.branch + " has diverged: " + plural(repo.ahead, "local commit") + " and " + plural(repo.behind, "upstream commit") + ". Manager only fast-forwards; reconcile the branch in a terminal."];
       if (repo.conflicts.length) return ["bad", "Local changes to " + repo.conflicts.join(", ") + " conflict with the update. Commit, stash or discard them in a terminal; Manager never discards local work."];
-      if (repo.updatePending) return ["warn", "The previous update is incomplete. Retry Pull to finish schema/build steps and restore its services."];
-      if (repo.schemaPending && !repo.behind) return ["warn", "Code is up to date; required CMS schema upgrades are pending."];
-      if (repo.behind) return ["warn", plural(repo.behind, "new commit") + " on " + repo.upstream + "." + (repo.localChanges ? " " + plural(repo.localChanges, "local modification") + " will be kept." : "")];
-      if (repo.ahead) return ["ok", repo.branch + " is " + plural(repo.ahead, "commit") + " ahead of " + repo.upstream + "; there is nothing to pull."];
-      return ["ok", repo.branch + " matches " + repo.upstream + " as of the last check (" + formatTime(repo.lastFetchedAt) + ")."];
+      if (repo.updatePending) return ["warn", "The previous update is incomplete. Retry update to finish schema/build steps and restore its services.", "Retry update"];
+      if (repo.behind) return ["warn", plural(repo.behind, "new commit") + " on " + repo.upstream + "." + (repo.localChanges ? " " + plural(repo.localChanges, "local modification") + " will be kept." : "")
+        + (repo.schemaUnconfirmed ? " The local CMS schema is unconfirmed." : ""), "Pull " + plural(repo.behind, "commit")];
+      if (repo.schemaUnconfirmed) return ["warn", "The local CMS schema is unconfirmed. Choose Apply schema once to upgrade it and record the current version.", "Apply schema"];
+      if (repo.schemaPending) return ["warn", "Code is up to date; required CMS schema upgrades are pending.", "Apply schema"];
+      if (repo.ahead) return ["ok", repo.branch + " is " + plural(repo.ahead, "commit") + " ahead of " + repo.upstream + "; there is nothing to pull.", "Up to date"];
+      return ["ok", repo.branch + " matches " + repo.upstream + " as of the last check (" + formatTime(repo.lastFetchedAt) + ").", "Up to date"];
+    }
+
+    // The dialog can use a different impact for each reviewed revision.
+    function repoFollowUp(impact = repo.updateTarget ? repo.updateImpact : repo.impact) {
+      const systemd = repo.mode === "systemd";
+      return {
+        rootOrCmsDependencies: !systemd && impact.rootOrCmsDependencies,
+        schema: !systemd && !repo.updateTarget && impact.schema && repo.updateBlockReason,
+        cms: !systemd && impact.cms,
+        release: systemd && ((!repo.canMigrate && impact.schema) || ["cms", "api", "web"].some(id =>
+          (repo.impact[id] || repo.updateImpact?.[id]) && !repo.checkoutServices.includes(id))),
+        manager: impact.manager,
+        deployment: impact.deployment
+      };
     }
 
     function renderRepo() {
-      const [tone, text] = repoNotice();
+      const [tone, notice, pullLabel = "Pull"] = repoNotice();
+      const text = repo?.signatureError ? repo.signatureError + " " + notice : notice;
+      document.getElementById("activity").classList.toggle("update-pending", Boolean(repo?.updatePending));
       repoNoticeLine.dataset.tone = tone;
       if (repoNoticeLine.textContent !== text) repoNoticeLine.textContent = text;
-      const pull = document.querySelector('[data-repo="pull"]');
-      pull.textContent = repo?.updatePending ? "Retry update" : repo?.behind ? "Pull " + plural(repo.behind, "commit") : repo?.schemaPending ? "Apply schema" : "Pull";
+      document.querySelector('[data-repo="pull"]').textContent = pullLabel;
       const deploy = document.getElementById("repoDeployCommand");
       if (deploy) deploy.textContent = repo?.deployCommand || "";
       if (!repo?.available) {
@@ -3727,15 +4347,22 @@ function html(csrfToken = "") {
       setMarkup(repoMeta, rows.join(""));
       setMarkup(repoLocation, ledgerRow("Checkout", repo.root) + ledgerRow("Remote", repo.remote || "N/A"));
       // The rail shows the newest three; the rest stay one disclosure away.
-      const impact = Object.keys(IMPACT_LABELS).filter(key => repo.impact?.[key]);
+      const touched = repo.supersedeImpact || (repo.updateTarget ? repo.updateImpact : repo.impact);
+      const impact = Object.keys(IMPACT_LABELS).filter(key => touched[key]);
+      const followUp = repoFollowUp();
+      const afterwards = Object.keys(AFTER_LABELS).filter(key => followUp[key]);
       const more = repo.incoming.slice(3);
       const unlisted = repo.behind - repo.incoming.length;
-      setMarkup(repoIncoming, repo.incoming.length
+      const incoming = repo.incoming.length
         ? '<ul class="commits" aria-label="Incoming commits">' + repo.incoming.slice(0, 3).map(commitItem).join("") + '</ul>'
           + (more.length ? '<details class="command-reference more-commits"><summary>' + esc("Show " + plural(more.length, "more commit")) + '</summary>'
             + '<ul class="commits">' + more.map(commitItem).join("") + '</ul></details>' : "")
           + (unlisted > 0 ? '<p class="service-help">' + esc(plural(unlisted, "older commit") + " not listed") + '</p>' : "")
-          + '<p class="impact">' + (impact.length ? "Affects " + impact.map(key => '<b>' + esc(IMPACT_LABELS[key]) + '</b>').join("") : "No service code changes") + '</p>'
+        : "";
+      setMarkup(repoIncoming, incoming || repo.updateTarget
+        ? incoming
+          + '<p class="impact touches">' + (impact.length ? "Touches " + impact.map(key => '<b>' + esc(IMPACT_LABELS[key]) + '</b>').join("") : "No service code changes") + '</p>'
+          + (afterwards.length ? '<p class="impact afterwards">Afterwards ' + afterwards.map(key => '<b>' + esc(AFTER_LABELS[key]) + '</b>').join("") + '</p>' : "")
         : "");
     }
 
@@ -3755,8 +4382,13 @@ function html(csrfToken = "") {
     function repoBlockReason(action) {
       if (!repo) return repoError || "Reading Git status.";
       if (!repo.available) return repo.error;
+      if (action === "pull" && repo.updateTarget && repo.branch && !repo.inProgress && !repoError) {
+        return repo.supersedeImpact ? "" : repo.updateBlockReason;
+      }
+      if (action === "pull" && repo.mode === "windows" && repo.branch && !repo.behind && repo.schemaPending && !repo.inProgress && !repoError) return "";
       if (!repo.branch || !repo.upstream) return "Requires a checked-out branch with an upstream.";
       if (action === "fetch") return "";
+      if (repoError) return repoError;
       if (repo.inProgress) return "Finish the merge or rebase in a terminal first.";
       if (repo.ahead && repo.behind) return "The branch has diverged; Manager only fast-forwards.";
       if (repo.conflicts.length) return "Local changes conflict with the incoming commits.";
@@ -3770,38 +4402,129 @@ function html(csrfToken = "") {
         await submitOperation("/api/repo/fetch", "Check for updates");
         return;
       }
-      const target = repo.behind ? repo.upstreamHead : repo.head;
-      const label = action === "pull-update" ? "Pull + Update API + Web" : repo.updatePending ? "Retry update" : repo.behind ? "Pull" : "Apply schema";
-      let message = repo.behind ? "Fast-forward " + repo.branch + " from " + repo.head.short + " to " + target.short + " (" + plural(repo.behind, "commit") + " from " + repo.upstream + ")?"
-        : "Finish the pending update for " + repo.head.short + "?";
-      if (action === "pull-update") {
-        const production = state?.services?.find(item => item.id === "web")?.mode === "production";
-        message += " The update is verified first. Then Web and API stop, the checkout updates, API and Web dependencies install"
-          + (production ? ", Production Web rebuilds" : "") + " and both start. A failure after stopping leaves API and Web stopped.";
-      } else if (repo.mode === "systemd") {
-        const schema = repo.schemaPending || repo.impact?.schema;
-        const local = (repo.checkoutServices || []).filter(id => repo.impact?.[id] || repo.updateImpact?.[id] || (schema && ["api", "web"].includes(id)));
-        if (schema) message += " Apply required CMS schema upgrades before API/Web start; site content, custom validation and access policies are preserved.";
-        if (local.length) {
-          message += " After pulling, restart affected running checkout services (" + local.join(", ") + ").";
-          if (local.includes("api")) message += " Active uploads and conversions may be interrupted.";
-          if (repo.impact?.dependencies) message += " Install dependencies before restarting.";
-          if (local.includes("web") && state?.services?.find(item => item.id === "web")?.mode === "production") message += " Rebuild Production Web before starting it.";
-        }
-        if (["cms", "api", "web"].some(id => repo.impact?.[id] && !local.includes(id))) message += " Services outside this checkout need a separate deployment.";
+      const target = repo.updateTarget
+        ? { hash: repo.updateTarget, short: repo.updateTarget.slice(0, 7) }
+        : (repo.behind ? repo.upstreamHead : repo.head);
+      const label = repo.updatePending ? "Retry update" : repo.behind ? "Pull" : "Apply schema";
+      // Bind both targets before opening the dialog. Polling can replace repo
+      // while the operator is still deciding which revision to authorize.
+      const newer = repo.supersedeImpact && repo.upstreamHead;
+      const choice = await confirmPlan(repoPullPlan(target, label));
+      if (!choice) return;
+      const replace = choice === "supersede" || choice === "supersede-pull";
+      const body = replace ? { target: newer.hash, supersedeTarget: target.hash } : { target: target.hash };
+      if (document.querySelector('#actionDialog [name="restartManager"]:checked')) body.restartManager = true;
+      if (choice === "pull-update" || choice === "supersede") {
+        if (label === "Apply schema") body.applySchema = true;
+        await submitOperation("/api/stack/pull-update", label === "Pull" || replace ? "Pull and update API + Web" : label, body);
       } else {
-        message += " API and Web keep running the code they loaded, and Development Web may reload changed files. Pull + Update API + Web applies API and Web changes in one step.";
+        await submitOperation("/api/repo/pull", replace ? "Pull only" : label, body);
       }
-      if (repo.localChanges) message += " " + plural(repo.localChanges, "local modification") + " will be kept.";
-      if (repo.impact?.manager) message += " Manager files change: restart Manager afterwards.";
-      if (!await confirmAction(message, label)) return;
-      await submitOperation(action === "pull-update" ? "/api/stack/pull-update" : "/api/repo/pull", label, { target: target.hash });
+    }
+
+    function repoPullPlan(target, label) {
+      const title = label === "Pull" ? "Pull " + plural(repo.behind, "commit") + " to " + target.short : label;
+      let summary = repo.behind ? "Fast-forward " + repo.branch + " from " + repo.head.short + " to " + target.short + " (" + plural(repo.behind, "commit") + " from " + repo.upstream + ")?"
+        : "Finish the pending update for " + repo.head.short + "?";
+      if (repo.localChanges) summary += " " + plural(repo.localChanges, "local modification") + " will be kept.";
+      const production = state.services.find(item => item.id === "web")?.mode === "production";
+      const original = repoFollowUp();
+      const replacement = repo.supersedeImpact && repoFollowUp(repo.supersedeImpact);
+      const darwin = repo.mode === "darwin";
+      const schemaChange = repo.impact.schema;
+      const schemaWarning = "The site stays offline while the CMS schema upgrades; some steps rewrite tables. Active uploads and conversions are interrupted.";
+      const choices = [];
+      let selected = { value: "pull", confirmLabel: label, style: "warn" };
+      if (repo.mode === "systemd") {
+        const schema = repo.canMigrate && (repo.schemaPending || repo.impact.schema);
+        const local = repo.checkoutServices.filter(id => repo.impact[id] || repo.updateImpact?.[id] || (schema && ["api", "web"].includes(id)));
+        if (schema) summary += " Apply required CMS schema upgrades before API/Web start; site content, custom validation and access policies are preserved.";
+        if (local.length) {
+          summary += " After pulling, restart affected running checkout services (" + local.join(", ") + ").";
+          if (local.includes("api")) summary += " Active uploads and conversions may be interrupted.";
+          if (repo.impact.dependencies || repo.updateImpact?.dependencies) summary += " Install dependencies before restarting.";
+          if (local.includes("web") && production) summary += " Rebuild Production Web before starting it.";
+        }
+        if (!repo.canMigrate && repo.impact.schema) summary += " Apply the CMS schema through the release deployment.";
+        if (original.release) summary += " Services outside this checkout need a separate deployment.";
+      } else if (repo.updatePending || label === "Apply schema") {
+        selected.value = "pull-update";
+        if (repo.updatePending) {
+          summary = "Resume the update to " + target.short + " from its last completed step. Newer commits will wait.";
+          if (repo.schemaPending) summary += " " + schemaWarning;
+          if (replacement) {
+            const next = repo.upstreamHead.short;
+            const only = Boolean(repo.supersedeBlockReason);
+            const impact = repo.supersedeImpact;
+            selected = { ...selected, label: "Retry update to " + target.short, description: summary,
+              disabled: Boolean(repo.updateBlockReason), warning: repo.updateBlockReason };
+            summary = "Resume the incomplete update or replace it with a reviewed fast-forward from " + target.short + " to " + next + ".";
+            if (repo.localChanges) summary += " " + plural(repo.localChanges, "local modification") + " will be kept.";
+            choices.push(selected, {
+              value: only ? "supersede-pull" : "supersede",
+              label: only ? "Pull " + next + " only" : "Update to " + next + " (" + plural(repo.behind, "commit") + ")",
+              confirmLabel: only ? "Pull only" : "Pull and update", style: only ? "primary" : "warn",
+              offerRestart: replacement.manager && !managerBlockReason(),
+              description: "Touches " + Object.keys(IMPACT_LABELS).filter(key => impact[key]).map(key => IMPACT_LABELS[key]).join(", ") + ". "
+                + (only ? "Leaves API and Web as they are. The schema upgrade remains required."
+                  : "Stops Web and API, pulls, installs dependencies" + (impact.schema ? ", upgrades the CMS schema" : "")
+                    + (production ? ", rebuilds Production Web" : "") + " and starts both. The site is offline during install and build."),
+              warning: repo.supersedeBlockReason || (impact.schema ? schemaWarning : "Active uploads and conversions are interrupted.")
+            });
+            if (selected.disabled) selected = choices[1];
+          }
+        } else {
+          summary = (repo.schemaUnconfirmed ? "The local CMS schema is unconfirmed. This one-time upgrade records the current schema version. " : "")
+            + "Stop Web and API, install dependencies, apply the schema at " + target.short
+            + (production ? ", rebuild Production Web" : "") + " and start both services. " + schemaWarning;
+        }
+      } else if (schemaChange || repo.impact.api || repo.impact.web || repo.impact.dependencies) {
+        const update = {
+          value: "pull-update", label: "Pull and update API + Web", confirmLabel: "Pull and update", style: "warn",
+          disabled: Boolean(repo.updateBlockReason),
+          description: repo.updateBlockReason ? "" : "Checks the update while the site keeps serving, then stops Web and API, pulls, installs dependencies"
+            + (schemaChange ? ", upgrades the CMS schema" : "") + (production ? ", rebuilds Production Web" : "")
+            + " and starts both. The site is offline during install and build. If either fails, API and Web stay stopped.",
+          warning: repo.updateBlockReason || (schemaChange ? schemaWarning : "Active uploads and conversions are interrupted.")
+        };
+        const pull = {
+          value: "pull", label: "Pull only", confirmLabel: "Pull only", style: "primary",
+          description: "API and Web keep running the code they already loaded." + (production ? "" : " Development Web may hot-reload.")
+        };
+        choices.push(update, pull);
+        selected = update.disabled ? pull : update;
+      } else {
+        summary += " Only the checkout changes. API and Web keep running.";
+      }
+
+      // Status describes the current HEAD. Pin the post-pull command to the reviewed
+      // revision and keep the whole plan stable if status refreshes during review.
+      const deploy = repo.deployCommand?.replace(" " + repo.head.hash, " " + target.hash);
+      function afterSteps(value, restartManager) {
+        const followUp = value.startsWith("supersede") ? replacement : original;
+        const steps = [];
+        if (followUp.rootOrCmsDependencies) steps.push({ text: AFTER_LABELS.rootOrCmsDependencies });
+        if (followUp.cms) steps.push({ text: AFTER_LABELS.cms });
+        if (choices.length && (value === "pull" || value === "supersede-pull")) {
+          if (schemaChange || value === "supersede-pull") steps.push(darwin
+            ? { text: "Upgrade the CMS schema before API and Web load the new code", command: ${JSON.stringify(SCHEMA_UPGRADE_COMMAND)} }
+            : { text: "Choose Apply schema to upgrade the CMS schema and update API + Web" });
+          if (darwin) steps.push({ text: "Install API and Web dependencies, rebuild Production Web if needed and restart API, then Web" });
+          else if (!schemaChange && value !== "supersede-pull") steps.push({ text: "Run Update API + Web (Services panel)" });
+        }
+        if (followUp.release) steps.push({ text: "Deploy release units with", command: deploy });
+        if (followUp.manager && !restartManager) steps.push({ text: "Restart Manager" });
+        if (followUp.deployment) steps.push({ text: "Review the changed deployment files" });
+        return steps;
+      }
+      return { title, summary, choices, selected, afterSteps, offerRestart: original.manager && !managerBlockReason() };
     }
 
     function managerState(manager, blockReason) {
       if (managerRestartPending || manager.restart?.state === "pending") {
-        return { cls: "warn", label: "Restarting", tone: "warn", issue: "Restart requested. The new Manager takes over in a few seconds." };
+        return { cls: "warn", label: "Restarting", tone: "warn", issue: "Waiting for a new Manager instance. This page will reconnect automatically." };
       }
+      if (managerRestartFeedback) return managerRestartFeedback;
       if (manager.restart?.state === "failed") return { cls: "off", label: "Restart failed", tone: "bad", issue: manager.restart.message };
       if (manager.changedCode?.length) {
         return { cls: "warn", label: "Restart needed", tone: "warn",
@@ -3854,22 +4577,42 @@ function html(csrfToken = "") {
     async function restartManager() {
       if (busy || !statusAvailable || managerBlockReason()) return;
       if (!await confirmAction("Restart Service Manager? PostgreSQL, CMS, API and Web keep running. Manager first checks that its code on disk loads. This page reconnects when the new Manager is ready; sign in again because sessions are kept in memory.", "Restart Manager")) return;
+      if (busy || !statusAvailable || managerBlockReason()) return;
+      managerRestartFeedback = { cls: "warn", label: "Checking", tone: "warn", issue: "Checking the launcher, login settings and Manager code…" };
       setBusy(true);
       setActionReadout("Restart Manager · checking the new code and requesting restart...");
       try {
         const response = await managerFetch(apiPath("/api/manager/restart"), { method: "POST", headers: MUTATION_HEADERS, body: "{}", signal: AbortSignal.timeout(45000) });
         const data = await response.json();
-        if (!response.ok || !data.ok) throw new Error(data.error || "Restart was not accepted.");
-        managerRestartPending = { pid: data.restart.pid, startedAt: Date.now() };
-        clearTimeout(logPollTimer);
-        syncActionControls();
-        setActionReadout("Manager is restarting. This page reconnects automatically; sign in again when the login page appears.");
-        watchManagerRestart(managerRestartPending);
-      } catch (error) {
-        setBusy(false);
-        setActionReadout("Manager was not restarted: " + error.message, "error");
-        await refresh(true);
+        if (response.status === 202 && data.restart?.state === "pending") {
+          reconnectManager();
+          return;
+        }
+        if (data.ok === false && data.error) {
+          managerRestartFeedback = { cls: "off", label: "Restart blocked", tone: "bad", issue: data.error };
+          setBusy(false);
+          setActionReadout("Manager was not restarted: " + data.error, "error");
+          await refresh(true);
+          return;
+        }
+      } catch {
+        // The supervisor may have stopped Manager before the proxy forwarded
+        // the 202. Probe for a successor without replaying the POST.
       }
+      reconnectManager("Restart response lost. Checking whether Manager restarted…");
+    }
+
+    function reconnectManager(message = "Manager is restarting. Sign in again when the login page appears.") {
+      if (managerRestartPending) return;
+      managerRestartFeedback = null;
+      managerRestartPending = { startedAt: Date.now() };
+      statusGeneration++;
+      clearTimeout(logPollTimer);
+      logRequestController?.abort();
+      setBusy(true);
+      setActionReadout(message);
+      setSyncState("connecting", "Waiting for Manager…");
+      watchManagerRestart(managerRestartPending);
     }
 
     async function watchManagerRestart(pending) {
@@ -3877,24 +4620,33 @@ function html(csrfToken = "") {
         await new Promise(resolve => setTimeout(resolve, 1000));
         let response;
         try {
-          response = await fetch(apiPath("/api/status"), { cache: "no-store", signal: AbortSignal.timeout(4000) });
+          response = await fetch(apiPath("/api/manager/status"), { cache: "no-store", signal: AbortSignal.timeout(4000) });
         } catch {
           // The old process has exited; wait for its successor to listen.
           setSyncState("offline", "Manager restarting...");
         }
-        // Sessions are in memory: the successor answers with 401 once it serves.
-        if (response?.status === 401) { location.replace(API_BASE + "/login?restarted=1"); return; }
-        const data = await response?.json().catch(() => null);
-        if (data?.manager?.pid && data.manager.pid !== pending.pid) { location.reload(); return; }
-        const failed = data?.manager?.restart?.state === "failed";
-        if (failed || Date.now() - pending.startedAt > 90000) {
-          managerRestartPending = null;
-          setBusy(false);
-          setActionReadout(failed ? data.manager.restart.message : "Manager restart was not confirmed after 90 s. Check the Manager log before retrying.", "error");
-          if (data?.manager) render(data);
-          scheduleLogPoll(logPollIntervalMs);
+        // Ignore proxy errors and expired sessions on the original process.
+        if ((response?.status === 401 || response?.ok) && successorAnswered(response)) {
+          if (response.status === 401) location.replace(API_BASE + "/login?restarted=1");
+          else location.reload();
           return;
         }
+        const data = await response?.json().catch(() => null);
+        const failed = data?.restart?.state === "failed";
+        const elapsed = Math.floor((Date.now() - pending.startedAt) / 1000);
+        if (failed || elapsed >= 90) {
+          managerRestartPending = null;
+          const issue = failed ? data.restart.message : "Manager restart was not confirmed after 90 s. Check the Manager log before retrying.";
+          managerRestartFeedback = { cls: "off", label: failed ? "Restart failed" : "Unconfirmed", tone: "bad", issue };
+          statusAvailable = false;
+          setBusy(false);
+          setActionReadout(issue, "error");
+          setSyncState("offline", "Restart not confirmed");
+          scheduleLogPoll(logPollIntervalMs);
+          refresh(true);
+          return;
+        }
+        setSyncState("connecting", "Waiting for Manager · " + elapsed + " s");
       }
     }
 
@@ -3928,6 +4680,7 @@ function html(csrfToken = "") {
         if (focusKey) cards.querySelector(focusKey)?.focus({ preventScroll: true });
       }
       renderOperation(data.operation);
+      if (data.manager.restart?.state === "pending") reconnectManager();
       // A finished pull or fetch changes the checkout; reread it once per transition.
       const operationKey = data.operation ? data.operation.id + ":" + data.operation.state : "";
       if (operationKey !== lastOperationKey) {
@@ -3994,7 +4747,8 @@ function html(csrfToken = "") {
       if (!service) return;
       const label = action === "rebuild-restart" ? "Build + Restart" : action[0].toUpperCase() + action.slice(1);
       if (["stop", "restart", "rebuild-restart"].includes(action)) {
-        const impact = id === "api" ? " Active uploads and conversions will be interrupted."
+        const impact = action === "rebuild-restart" ? " Web will be offline during the build. If it fails, Web stays stopped. Check the Build log before retrying."
+          : id === "api" ? " Active uploads and conversions will be interrupted."
           : id === "postgres" ? " CMS and dependent requests will lose database access."
           : id === "cms" ? " Content and management requests may fail until CMS is healthy." : " Website requests will be interrupted.";
         if (!await confirmAction(label + " " + service.name + "?" + impact, label)) return;
