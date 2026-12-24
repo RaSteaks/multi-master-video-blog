@@ -180,6 +180,35 @@ async function main() {
     assert.ok(!(await (await fetch(origin)).text()).includes(marker), "the first request drops the withdrawn project");
     fixture.collections.external_projects.pop();
     pass("project events refresh the contact strip on the next request, including withdrawal");
+    const videoRow = { id: 25, title: "OldVideoTitle", slug: "repaired-video", published: true, masters: [] };
+    fixture.collections.video_projects.push(videoRow);
+    const detail = async () => (await fetch(origin + "/videos/repaired-video")).text();
+    const videoList = async () => (await fetch(origin + "/videos")).text();
+    await invalidate("video_projects");
+    assert.ok((await detail()).includes("还没有版本"));
+    assert.ok((await videoList()).includes("OldVideoTitle"));
+    const link = { id: 40, project_id: 25, type: "custom", label: "Web cut", status: "ready",
+      verification_status: null, processing_mode: "bilibili", file_url: "https://www.bilibili.com/video/BV1B7411m7LV/?p=2" };
+    fixture.collections.video_masters.push(link);
+    await invalidate("video_masters", { event: "video_masters.items.create", key: link.id });
+    assert.match(await detail(), /player\.bilibili\.com[^"]*p=2/);
+    assert.ok((await videoList()).includes("Web cut"));
+    // A nested Directus update may notify just video_projects, without a separate child event.
+    link.file_url = link.file_url.replace("p=2", "p=3");
+    videoRow.title = "ChangedVideoTitle";
+    await invalidate("video_projects", { event: "video_projects.items.update", key: videoRow.id });
+    const changedVideo = await detail();
+    assert.ok(changedVideo.includes("ChangedVideoTitle"));
+    assert.match(changedVideo, /player\.bilibili\.com[^"]*p=3/);
+    assert.ok(!(await videoList()).includes("OldVideoTitle"));
+    videoRow.published = false;
+    await invalidate("video_projects", { event: "items.update", key: videoRow.id, payload: { published: false } });
+    assert.doesNotMatch(await detail(), /ChangedVideoTitle|BV1B7411m7LV/);
+    assert.ok(!(await videoList()).includes("ChangedVideoTitle"));
+    fixture.collections.video_projects.pop();
+    fixture.collections.video_masters.pop();
+    pass("video webhooks refresh a previously empty player, nested source edits, titles and withdrawals immediately");
+
 
     const curationUrl = fixture.apiUrl + "/home-curation";
     const authorHeaders = { "X-Upload-Token": fixture.token, "Content-Type": "application/json" };

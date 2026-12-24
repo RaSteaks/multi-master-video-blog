@@ -623,8 +623,9 @@ async function main() {
     data.posts.push({ id: 3, title: "银幕上的夜色", slug: "cinema", published: true, content: "一次放映记录。" },
       { id: 4, title: "镜头与画幅", slug: "frame", published: true, content: "相同的景物，试一试不同的构图。", cover_image: data.album_photos[1].sdr_image });
     for (const [i, title] of ["穿过街巷", "夜幕降临"].entries()) {
-      data.video_projects.push({ id: i + 4, title, slug: "film-" + i, published: true, cover_image: data.album_photos[i + 1].sdr_image,
-        masters: [{ id: i + 20, type: "sdr", hls_url: "/media/mock/playlist.m3u8", verification_status: "ready", resolution_height: 1080 }] });
+      data.video_projects.push({ id: i + 4, title, slug: "film-" + i, published: true, cover_image: data.album_photos[i + 1].sdr_image });
+      data.video_masters.push({ id: i + 20, project_id: i + 4, type: "sdr", hls_url: "/media/mock/playlist.m3u8",
+        verification_status: "ready", resolution_height: 1080 });
     }
     for (const engine of [firefox, webkit]) {
       const browser = await engine.launch({ headless: true });

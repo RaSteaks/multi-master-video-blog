@@ -70,7 +70,7 @@ HDR10 must include mastering display metadata and MaxCLL/MaxFALL. HLG must use `
 
 With one ready master the player loads its HLS directly. With alternatives it checks the display and exact codec/range configuration, preferring supported HDR and falling back to verified SDR. Manual choices take precedence over pending detection.
 
-The frontend player uses Shaka Player and only exposes masters with `verification_status=ready`.
+Shaka Player receives only HLS masters with a manifest and `verification_status=ready`. Bilibili versions use the separate official player and keep a null verification status.
 
 ## Automated Upload Workflow
 
@@ -80,7 +80,7 @@ single row of version labels when embedded and uploaded versions coexist. Switch
 between the iframe and HLS unloads the previous player. The iframe does not expose
 its current position to the host, so playback position is preserved only between
 HLS masters. Platform links never enter HDR probing or verified SDR fallback.
-See [storage targets and schema upgrade](upload-api.md#video-versions-and-storage-targets).
+See [storage targets and schema upgrade](upload-api.md#video-versions-and-storage-targets) and [editing an existing video](upload-api.md#editing-an-existing-video).
 
 For a project with both HLS and Bilibili versions, copying a timestamp includes
 the active HLS master ID, for example `?t=42&master=7`. If the ID is absent or
@@ -114,7 +114,7 @@ Dolby Vision, HDR10, and HLG uploads must use `mode=copy` to avoid stripping or 
 
 ## Paired Uploads and Automatic HDR SDR Version
 
-Upload HDR with an optional matching SDR file to create two masters with one set of project information. From a video's page, choose "添加视频母版" / "补充 SDR 母版" to add a version later; the upload page also searches existing projects after authentication. Adding a master preserves project information and the existing default unless explicitly changed.
+Upload HDR with an optional matching SDR file to create two masters with one set of project information. From a video's page, choose "添加播放版本" / "补充 SDR 母版" to add a version later; the upload page also searches existing projects after authentication. Adding a master preserves project information and the existing default unless explicitly changed.
 
 Only new-project HDR10, HLG and Dolby Vision uploads without a supplied SDR attempt automatic SDR conversion. The original HDR stream is copied and verified first; conversion never modifies it. A supplied SDR is kept as a manual master and suppresses automatic conversion.
 

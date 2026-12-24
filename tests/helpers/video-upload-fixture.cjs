@@ -40,24 +40,36 @@ async function startFixture({ oss = false } = {}) {
       if (req.method === "GET") {
         let selected = rows.filter(row => !id || String(row.id) === id);
         for (const [key, value] of url.searchParams) {
-          const match = key.match(/^filter\[(\w+)\]\[_(eq|neq)\]$/);
+          const match = key.match(/^filter\[(\w+)\]\[_(eq|neq|in)\]$/);
+          if (match?.[2] === "in") {
+            selected = selected.filter(row => value.split(",").includes(String(row[match[1]])));
+            continue;
+          }
           if (match) selected = selected.filter(row => match[2] === "eq"
             ? String(row[match[1]]) === value : String(row[match[1]]) !== value);
         }
-        if (collection === "video_projects" && url.searchParams.get("fields")?.includes("masters.")) {
-          selected = selected.map(row => ({ ...row, masters: collections.video_masters.filter(master => master.project_id === row.id) }));
-        }
+        // Model an installation whose reverse alias is empty. The actual foreign keys remain readable.
+        if (collection === "video_projects") selected = selected.map(row => ({ ...row, masters: [] }));
+        if (url.searchParams.get("sort") === "id") selected.sort((a, b) => a.id - b.id);
+        const offset = Number(url.searchParams.get("offset") || 0);
+        const limit = Number(url.searchParams.get("limit") || 100);
+        selected = selected.slice(offset, limit === -1 ? undefined : offset + limit);
         return json(res, { data: id ? selected[0] : selected });
       }
       let data = "";
       for await (const chunk of req) data += chunk;
       const body = data ? JSON.parse(data) : {};
-      if (req.method === "POST") {
-        const row = { ...body, id: rows.length + 1 }; rows.push(row);
-        return json(res, { data: row });
+      const row = req.method === "POST" ? { id: rows.length + 1 } : rows.find(item => String(item.id) === id);
+      if (collection === "video_projects" && body.masters) {
+        const versions = collections.video_masters;
+        for (const patch of body.masters.update || []) Object.assign(versions.find(version => version.id === patch.id), patch);
+        for (const child of Array.isArray(body.masters) ? body.masters : body.masters.create || []) {
+          versions.push({ ...child, project_id: row.id, id: versions.length + 1 });
+        }
+        delete body.masters;
       }
-      const row = rows.find(item => String(item.id) === id);
       if (row) Object.assign(row, body);
+      if (req.method === "POST") rows.push(row);
       return json(res, { data: row || null });
     } catch (error) { json(res, { errors: [{ message: error.message }] }, 500); }
   });
@@ -113,7 +125,7 @@ async function startFixture({ oss = false } = {}) {
     start("fixture-api", ["apps/api/src/server.cjs"], apiEnv);
     await ready("http://127.0.0.1:18060/health");
     const proxy = http.createServer((req, res) => {
-      const upload = req.method === "PATCH";
+      const upload = req.method === "PATCH" && req.url.startsWith("/uploads/video-sessions/");
       if (req.method === "PUT") stats.creates++;
       if (upload) stats.patches.push({ offset: Number(req.headers["upload-offset"]), startedAt: Date.now() });
       const lose = upload && stats.loseNext;

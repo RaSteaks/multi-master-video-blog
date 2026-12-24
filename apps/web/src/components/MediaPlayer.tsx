@@ -5,7 +5,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { trackAnalyticsEvent } from "@/components/AnalyticsTracker";
 import type { VideoMaster } from "@/lib/directus";
 import { masterResolution, mediaUrl } from "@/lib/directus";
-import { embeddedVideo, getDefaultMaster, getSdrFallback, hasDolbySignal, isPlayableMaster, isSdrMaster, playbackErrorMessage } from "@/lib/video-playback";
+import { embeddedVideo, getDefaultMaster, getSdrFallback, hasDolbySignal, isPlayableMaster, isSdrMaster, playbackErrorMessage, unavailablePlayback } from "@/lib/video-playback";
 import { isHdrVideo, selectAutomaticMaster } from "@/lib/video-capabilities";
 import { playbackFormat } from "@/lib/video-format";
 import {
@@ -95,6 +95,11 @@ function VersionPicker({ versions, activeId, onSelect, addMaster }: VersionPicke
     </> : null}
     {device && addMaster ? <Link href={addMaster.href}>{addMaster.label}</Link> : null}
   </div>;
+}
+
+export function VideoEditLink({ projectId }: { projectId: number }) {
+  const device = useAuthorDevice();
+  return device ? <Link className="video-edit-link" href={`/upload?projectId=${projectId}&edit=1`}>编辑视频</Link> : null;
 }
 
 export function MediaPlayer(props: MediaPlayerProps) {
@@ -723,8 +728,7 @@ function HlsPlayer({ masters, poster, videoProjectId, addMaster, versions, playa
         <p>
           {playableMasters.length
             ? "没有确认到这台设备能直接播放的母版，请手动选择一个版本。"
-            : masters.length ? "母版还在处理或验证中，暂时没有可以播放的版本。"
-              : "这个作品还没有上传母版。"}
+            : unavailablePlayback(masters).message}
         </p>
         {versions.map(master => <button key={master.id} type="button" onClick={() => switchMaster(master)}>{master.label}</button>)}
         {addMaster && device ? (

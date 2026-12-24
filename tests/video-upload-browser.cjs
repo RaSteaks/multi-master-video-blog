@@ -173,6 +173,105 @@ async function checkVideoVersions(page, fixture, pass) {
   await page.goto(new URL("/videos", fixture.url).href);
   await page.locator('a[href="/videos/only-link"]').getByText("预告片", { exact: true }).waitFor();
   pass("A link alone creates a listed project, with no redundant picker, HLS player, or invented HDR label");
+  await page.locator('a[href="/videos/only-link"]').click();
+  await page.locator("iframe.video-embed").waitFor();
+  assert.equal(await page.getByRole("link", { name: "编辑视频" }).count(), 0);
+  // A remembered device only exposes the entry point. Loading and saving still require authentication.
+  await page.context().addCookies([{ name: "author_device", value: "1", url: fixture.url }]);
+  await page.reload();
+  const edit = page.getByRole("link", { name: "编辑视频", exact: true });
+  await edit.click();
+  const read = page.getByRole("button", { name: "读取此项目" });
+  await read.waitFor();
+  assert.equal(await read.isEnabled(), false);
+  await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
+  await read.click();
+  const title = page.getByLabel("标题", { exact: true });
+  await title.waitFor();
+  const currentLink = fixture.collections.video_masters.at(-1);
+  const linkId = currentLink.id;
+  const count = fixture.collections.video_masters.length;
+  assert.equal(await title.inputValue(), "Only link");
+  assert.equal(await input.inputValue(), currentLink.file_url);
+  await title.fill("新版 · 光与影");
+  await page.getByLabel("版本名称").fill("正式版");
+  await input.fill("https://bilibili.com.invalid/video/BV1B7411m7LV");
+  const save = page.getByRole("button", { name: "保存更改", exact: true });
+  assert.equal(await save.isEnabled(), false);
+  await input.fill("https://www.bilibili.com/video/BV1B7411m7LV/?p=3&t=12&spm=ignored");
+  await page.getByRole("button", { name: "预览", exact: true }).click();
+  await page.frameLocator("iframe.video-embed").getByText("Official player fixture").waitFor();
+  await page.screenshot({ path: path.join(fixture.output, "video-edit-desktop.png"), fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await page.screenshot({ path: path.join(fixture.output, "video-edit-mobile.png"), fullPage: true });
+  await save.click();
+  await page.getByText("已保存视频更改。", { exact: true }).waitFor();
+  assert.equal(fixture.collections.video_masters.length, count);
+  assert.equal(currentLink.id, linkId);
+  assert.equal(currentLink.file_url, "https://www.bilibili.com/video/BV1B7411m7LV/?p=3&t=12");
+  await page.getByRole("link", { name: "查看作品" }).click();
+  await page.locator('iframe[title="视频：正式版"]').waitFor();
+  assert.equal(new URL(page.url()).pathname, "/videos/only-link");
+  assert.match(await page.locator("h1").textContent(), /新版/);
+  assert.match(embeds.at(-1), /p=3&t=12&/);
+  pass("An empty reverse relation still reads by project ID; editing a link changes its title, name and part in place");
+
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(new URL("/videos/mixed-versions", fixture.url).href);
+  await edit.click();
+  await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
+  await read.click();
+  await page.getByRole("radio", { name: "默认播放 · SDR", exact: true }).check();
+  await save.click();
+  await page.getByText("已保存视频更改。", { exact: true }).waitFor();
+  assert.equal(master.is_default, true);
+  assert.equal(linked.is_default, false);
+  assert.equal(other.is_default, false);
+  await page.getByRole("link", { name: "查看作品" }).click();
+  await page.waitForFunction(() => document.querySelector("video")?.readyState >= 2);
+  assert.equal(await versions.locator('button[aria-pressed="true"]').textContent(), "SDR");
+  pass("Switching the default from a Bilibili link to a verified local version changes normal playback");
+
+  await edit.click();
+  await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
+  await read.click();
+  const oldUrl = master.hls_url, otherUrl = other.hls_url;
+  // Select the second file explicitly. Both are SDR, and list order differs from insertion order.
+  await page.getByRole("button", { name: "更换文件", exact: true }).nth(1).click();
+  await page.getByLabel("视频存储目标").locator("option[value=local]").waitFor({ state: "attached" });
+  await page.locator('input[type="file"]').first().setInputFiles(fixture.video);
+  await page.getByRole("button", { name: "更换文件", exact: true }).click();
+  await page.getByText("上传完成，服务器已检测到元数据。", { exact: true }).waitFor({ timeout: 60000 });
+  assert.equal(fixture.collections.video_masters.length, count);
+  assert.notEqual(master.hls_url, oldUrl);
+  assert.equal(other.hls_url, otherUrl);
+  assert.equal(master.is_default, true);
+  assert.equal(master.verification_status, "ready");
+  assert.equal((await page.request.get(new URL(master.hls_url, fixture.url).href)).status(), 200);
+  pass("Replacing one selected file keeps its ID and default, runs actual media verification and leaves the other SDR untouched");
+
+  // A CMS editor can also set the URL. Do not load an invalid host or mistake this for an unfinished HLS job.
+  currentLink.file_url = "https://outside.invalid/video/BV1B7411m7LV/";
+  const rejectedPage = await page.goto(new URL("/videos/only-link", fixture.url).href);
+  await page.getByText("外链暂不可用", { exact: true }).waitFor();
+  assert.doesNotMatch(await rejectedPage.text(), /outside\.invalid/);
+  assert.equal(await page.locator("iframe.video-embed,video").count(), 0);
+  await edit.click();
+  await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
+  await read.click();
+  await input.waitFor();
+  assert.equal(await input.inputValue(), "");
+  await input.fill("https://www.bilibili.com/video/BV1B7411m7LV/?cid=42");
+  await save.click();
+  await page.getByText("已保存视频更改。", { exact: true }).waitFor();
+  await page.getByRole("link", { name: "查看作品" }).click();
+  await page.frameLocator("iframe.video-embed").getByText("Official player fixture").waitFor();
+  assert.match(embeds.at(-1), /cid=42&/);
+  assert.equal(currentLink.id, linkId);
+  pass("An invalid CMS embed stays private and can be repaired in place without uploading a file");
+
+
 }
 
 // This suite only launches headless WebKit with a fresh browser context.

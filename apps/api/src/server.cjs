@@ -61,6 +61,7 @@ const { createDirectusClient } = require("./directus-client.cjs");
 const { createTaskLimiter, createKeyedQueue, waitForShared } = require("./task-limiter.cjs");
 const { createVideoUploadStore } = require("./video-upload-store.cjs");
 const { createVideoStorage } = require("./video-storage.cjs");
+const { createVideoProjects, newVideoProject, VIDEO_EDIT_FIELDS } = require("./video-projects.cjs");
 const { parseBilibiliVideo } = require("../../../shared/bilibili-video.cjs");
 const { createContentArchive } = require("./content-archive.cjs");
 const { createCachedProbe } = require("./cached-probe.cjs");
@@ -284,6 +285,12 @@ const authorizeAsset = createAssetAuthorizer({
 const homePortfolio = require("./home-portfolio.cjs").createHomePortfolio(
   async (route, options) => directusRequest(route, await directusLogin(), options)
 );
+const videoProjects = createVideoProjects({
+  request: async (route, options) => directusRequest(route, await directusLogin(), options),
+  uploadCover: async (file, title) => directusUploadFile(await directusLogin(), file, `${title} cover`, { storageKind: "video" }),
+  removeUploadedCover: async id => rollbackDirectusFiles(await directusLogin(), [id]),
+  parseTags
+});
 const externalProjects = createExternalProjects({
   request: async (route, options) => directusRequest(route, await directusLogin(), options),
   uploadCover: async (file, title) => directusUploadFile(await directusLogin(), file, title),
@@ -496,19 +503,19 @@ function parseNullableInteger(value) {
 }
 
 function parseTags(value) {
-  if (!value) {
-    return [];
+  if (!value) return [];
+  // The append path serializes existing tags as a JSON array. A single typed
+  // tag such as "2026" is plain text even though it also happens to be JSON.
+  const text = String(value).trim();
+  if (text.startsWith("[")) {
+    try {
+      const tags = JSON.parse(text);
+      if (Array.isArray(tags)) return tags.map(String);
+    } catch {
+      // Brackets are also valid text in comma-separated labels.
+    }
   }
-
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed.map(String) : [];
-  } catch {
-    return String(value)
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean);
-  }
+  return text.split(/[,，]/).map(item => item.trim()).filter(Boolean);
 }
 
 function validateSlug(slug) {
@@ -7882,20 +7889,7 @@ async function saveVideoProject(token, metadata, files, project) {
   if (project) return project;
   const existingProject = await findProjectBySlug(token, metadata.slug);
   const coverImageId = await directusUploadFile(token, files.cover, `${metadata.title} cover`, { storageKind: "video" });
-  const projectPayload = {
-    title: metadata.title,
-    slug: metadata.slug,
-    description: metadata.description,
-    category: metadata.category,
-    tags: metadata.tags,
-    published: metadata.published,
-    sort_order: 0
-  };
-
-  if (coverImageId) {
-    projectPayload.cover_image = coverImageId;
-  }
-
+  const projectPayload = newVideoProject(metadata, coverImageId);
   const route = existingProject ? `/items/video_projects/${existingProject.id}` : "/items/video_projects";
   return (await directusRequest(route, token, {
     method: existingProject ? "PATCH" : "POST", body: projectPayload
@@ -7914,34 +7908,7 @@ async function registerVideoLink(req, res) {
     const { metadata, project: existing } = await resolveVideoUploadProject({
       ...parsed.fields, masterType: "custom", label: parsed.fields.label?.trim() || "标准版"
     });
-    const token = await directusLogin();
-    if (existing) {
-      const query = new URLSearchParams({
-        "filter[project_id][_eq]": String(existing.id), "filter[label][_eq]": metadata.label,
-        fields: "id", limit: "1"
-      });
-      const matches = await directusRequest(`/items/video_masters?${query}`, token);
-      if (matches.data.length) throw httpError(409, "此作品已有同名版本，请更换版本名称。");
-    }
-    const project = await saveVideoProject(token, metadata, parsed.files, existing);
-    // A valid link is not evidence of a verified codec, HDR format or live availability.
-    const createVersion = hlsUrl => directusRequest("/items/video_masters", token, {
-      method: "POST",
-      body: {
-        project_id: project.id, type: "custom", processing_mode: "bilibili",
-        label: metadata.label, file_url: link.url, hls_url: hlsUrl, status: "ready",
-        verification_status: null, is_default: metadata.isDefault ?? false,
-        notes: metadata.notes, uploaded_at: new Date().toISOString()
-      }
-    });
-    const { data: master } = await createVersion(null).catch(error => {
-      // Older installations require a non-null string. Retry only a rejected insert,
-      // never a lost response, and keep the external URL out of the HLS player.
-      if (error.directusValidation?.field !== "hls_url" || error.directusValidation.type !== "nnull") throw error;
-      return createVersion("");
-    });
-    if (master.is_default) await clearDefaultMasters(token, project.id, master.id);
-    sendJson(res, 201, { status: "ok", sourceKind: "bilibili", project, master });
+    sendJson(res, 201, await videoProjects.register(existing, metadata, link, parsed.files.cover));
   } catch (error) {
     // A denied CMS write is a service error. Only the author's own 401/403
     // should invalidate the authenticated thumbnails on the upload page.
@@ -8035,9 +8002,18 @@ async function createOrUpdateDirectusRecords(
     notes: metadata.notes
   };
 
-  const existingMasters = metadata.overwrite
-    ? (await findMastersByIdentity(token, project.id, metadata)).filter(master => master.processing_mode !== "bilibili")
-    : [];
+  let existingMasters = [];
+  if (metadata.replaceMasterId) {
+    // A resumable upload may finish long after the edit started. Recheck ownership
+    // and keep the latest display settings instead of matching (or deleting) by label.
+    const target = await replacementMaster(token, project.id, metadata);
+    existingMasters = [target];
+    masterPayload.label = target.label;
+    masterPayload.sort_order = target.sort_order;
+    masterPayload.notes = target.notes;
+  } else if (metadata.overwrite) {
+    existingMasters = (await findMastersByIdentity(token, project.id, metadata)).filter(master => master.processing_mode !== "bilibili");
+  }
   // Omission preserves an overwritten master's default; a newly appended master defaults to false.
   masterPayload.is_default = metadata.isDefault ?? existingMasters[0]?.is_default ?? false;
   if (HDR_MASTER_TYPES.has(metadata.masterType)) {
@@ -8112,6 +8088,18 @@ async function clearDefaultMasters(token, projectId, keepMasterId) {
   }
 }
 
+async function replacementMaster(token, projectId, metadata) {
+  const params = new URLSearchParams({
+    fields: "id,project_id,processing_mode,type,is_default,sort_order,label,notes",
+    "filter[project_id][_eq]": String(projectId), "filter[id][_eq]": String(metadata.replaceMasterId), limit: "1"
+  });
+  const [row] = (await directusRequest(`/items/video_masters?${params}`, token)).data;
+  if (!row || row.processing_mode === "bilibili" || row.type !== metadata.masterType) {
+    throw httpError(409, "要替换的文件版本已变更或类型不匹配，请重新读取此项目。");
+  }
+  return row;
+}
+
 async function resolveVideoUploadProject(fields) {
   const token = await directusLogin();
   let project;
@@ -8131,30 +8119,42 @@ async function resolveVideoUploadProject(fields) {
   } : fields);
   // Preserve omission until registration can distinguish an append from an overwrite.
   if (project && fields.isDefault == null) metadata.isDefault = undefined;
+  if (fields.replaceMasterId !== undefined) {
+    if (!fields.projectId || !/^[1-9]\d*$/.test(fields.replaceMasterId) || !Number.isSafeInteger(Number(fields.replaceMasterId))) {
+      throw httpError(400, "替换文件需要有效的作品和版本编号。");
+    }
+    metadata.replaceMasterId = Number(fields.replaceMasterId);
+    metadata.isDefault = undefined;
+    metadata.label = (await replacementMaster(token, project.id, metadata)).label;
+  }
   return { project, metadata };
 }
 
 async function handleVideoUploadProjects(req, res, url) {
+  requireUploadAuth(req);
+  res.setHeader("Cache-Control", "private, no-store");
+  let parsed;
   try {
-    requireUploadAuth(req);
-    const token = await directusLogin();
-    const fields = "id,title,slug,description,tags,category,published,masters.id,masters.type,masters.label";
-    const id = url.searchParams.get("id");
-    if (id) {
-      if (!/^[1-9]\d*$/.test(id)) throw httpError(400, "Invalid project ID.");
-      const result = await directusRequest(`/items/video_projects/${id}?${new URLSearchParams({ fields })}`, token);
-      if (!result.data) throw httpError(404, "Video project no longer exists.");
-      sendJson(res, 200, { projects: [result.data], hasMore: false });
+    if (url.pathname === "/uploads/video-projects" && req.method === "GET") {
+      const page = Math.max(1, Math.min(100000, Number.parseInt(url.searchParams.get("page"), 10) || 1));
+      const search = (url.searchParams.get("search") || "").trim().slice(0, 200);
+      sendJson(res, 200, await videoProjects.list({ id: url.searchParams.get("id"), page, search }));
       return;
     }
-    const page = Math.max(1, Math.min(100000, Number.parseInt(url.searchParams.get("page"), 10) || 1));
-    const params = new URLSearchParams({ fields, limit: "21", offset: String((page - 1) * 20), sort: "-id" });
-    const search = (url.searchParams.get("search") || "").trim().slice(0, 200);
-    if (search) params.set("search", search);
-    const result = await directusRequest(`/items/video_projects?${params}`, token);
-    sendJson(res, 200, { projects: (result.data || []).slice(0, 20), hasMore: result.data?.length > 20 });
+    const match = url.pathname.match(/^\/uploads\/video-projects\/([1-9]\d*)$/);
+    if (!match || !Number.isSafeInteger(Number(match[1]))) throw httpError(404, "视频作品编号无效。");
+    if (req.method !== "PATCH") throw httpError(405, "不支持此请求方法。");
+    const multipart = String(req.headers["content-type"] || "").startsWith("multipart/form-data");
+    parsed = multipart ? await parseArticleMultipart(req, VIDEO_EDIT_FIELDS) : null;
+    if (parsed?.files.inlineImages.length) throw httpError(400, "视频资料仅接受一张封面。");
+    if (parsed?.files.cover) await assertArticleImageContents(parsed.files.cover);
+    const input = parsed?.fields ?? await readJsonBody(req, 128 * 1024);
+    const project = await videoProjects.save(Number(match[1]), input, parsed?.files.cover);
+    sendJson(res, 200, { project });
   } catch (error) {
-    sendJson(res, error.statusCode || 500, { error: error.message });
+    throw cmsAccessError(error);
+  } finally {
+    if (parsed) await fsp.rm(parsed.tempDir, { recursive: true, force: true });
   }
 }
 
@@ -8300,6 +8300,9 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
     // A caller that left while queued must not start a costly conversion.
     if (!background && res.destroyed) return;
     const { metadata, project: existingProject } = await resolveVideoUploadProject(parsed.fields);
+    if (metadata.replaceMasterId && (parsed.files.sdrVideo || parsed.files.videos?.length > 1)) {
+      throw httpError(400, "一次只能替换一个播放版本。");
+    }
     metadata.storageTargetId = videoStorage.target(parsed.fields.storageTargetId);
     if (metadata.storageTargetId === "nas") await videoStorage.checkNas();
     await identifyPairedSources(parsed, metadata);
@@ -8784,7 +8787,7 @@ async function handleRequest(req, res) {
     return;
   }
 
-  if (req.method === "GET" && url.pathname === "/uploads/video-projects") {
+  if (url.pathname === "/uploads/video-projects" || url.pathname.startsWith("/uploads/video-projects/")) {
     await handleVideoUploadProjects(req, res, url);
     return;
   }

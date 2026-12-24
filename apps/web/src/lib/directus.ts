@@ -12,6 +12,7 @@ import {
   type DirectusFileId,
   type ImageDimensions,
 } from "./asset-url";
+import { embeddedVideo, readVideoVersions } from "../../../../shared/video-versions.cjs";
 import { sanitizeSourceFormat, type SourceFormat } from "../../../../shared/video-source-format.cjs";
 
 // Re-exported so existing importers keep one entry point for asset helpers.
@@ -224,12 +225,10 @@ const POST_LIST_FIELDS =
 const POST_DETAIL_FIELDS =
   "id,title,slug,content,cover_image,backgroundimage,tags,category,published,created_at,updated_at";
 
-const VIDEO_LIST_FIELDS =
-  "id,title,slug,description,cover_image,category,tags,published,sort_order,created_at," +
-  // Cards and detail pages apply the same HLS verification or official link checks.
-  "masters.id,masters.label,masters.type,masters.hls_url,masters.hls_video_range," +
-  "masters.processing_mode,masters.status,masters.file_url," +
-  "masters.dolby_profile,masters.dolby_rpu_present,masters.verification_status,masters.is_default,masters.sort_order";
+const VIDEO_LIST_FIELDS = "id,title,slug,description,cover_image,category,tags,published,sort_order,created_at";
+const VIDEO_LIST_MASTER_FIELDS =
+  "id,project_id,label,type,hls_url,hls_video_range,processing_mode,status,file_url," +
+  "dolby_profile,dolby_rpu_present,verification_status,is_default,sort_order";
 // Explicit fields also bound the props serialized across the server/client boundary.
 const VIDEO_MASTER_FIELDS = [
   "id", "project_id", "label", "type", "hls_url", "file_url", "codec",
@@ -241,9 +240,7 @@ const VIDEO_MASTER_FIELDS = [
   "chroma_location", "hls_video_range", "verification_status", "verified_at",
   "conversion_intent", "uploaded_at", "source_format",
 ] as const satisfies readonly (keyof VideoMaster)[];
-const VIDEO_DETAIL_FIELDS =
-  "id,title,slug,description,cover_image,category,tags,published,sort_order,created_at,updated_at," +
-  VIDEO_MASTER_FIELDS.map((field) => `masters.${field}`).join(",");
+const VIDEO_DETAIL_FIELDS = VIDEO_LIST_FIELDS + ",updated_at";
 const ALBUM_LIST_FIELDS =
   "id,title,slug,description,cover_image,published,created_at,updated_at," +
   "photos.id,photos.sdr_image,photos.hdr_image,photos.published,photos.sort_order";
@@ -532,7 +529,7 @@ type HomeRows = {
 };
 
 const homeCollections = {
-  videos: { name: "video_projects", fields: VIDEO_LIST_FIELDS + ",masters.resolution_width,masters.resolution_height" },
+  videos: { name: "video_projects", fields: VIDEO_LIST_FIELDS },
   posts: { name: "posts", fields: POST_LIST_FIELDS + ",content" },
   projects: { name: "external_projects", fields: "id,title,description,group_name,url,preview_url,preview_enabled,open_mode,cover_image,published" },
 };
@@ -556,7 +553,11 @@ export async function getHomeWorks<K extends keyof HomeRows>(section: K, rule: H
   const automatic = rule.mode === "manual" ? [] : await arrangedOrDated(read, "sort_order,-id", "-id");
   const missing = rule.mode === "auto" ? [] : rule.ids.filter(id => !automatic.some(item => item.id === id));
   const pinned = missing.length ? await read("id", missing) : [];
-  return homeSelection(section, rule, [...automatic, ...pinned], automatic);
+  const selected = homeSelection(section, rule, [...automatic, ...pinned], automatic);
+  if (section === "videos") {
+    return withVideoVersions(selected, VIDEO_LIST_MASTER_FIELDS + ",resolution_width,resolution_height");
+  }
+  return selected;
 }
 
 /** Whether opening this article counts a view: published, and not on a draft-preview site. */
@@ -628,7 +629,15 @@ export async function getVideoProjects(limit = 24, sort = "sort_order,-id", offs
     `/items/video_projects?${params.toString()}`,
     ["videos:list"],
   );
-  return response.data.map(sortMasters);
+  return withVideoVersions(response.data, VIDEO_LIST_MASTER_FIELDS);
+}
+
+async function withVideoVersions<T extends { id: number }>(projects: T[], fields: string, tags = ["videos:list"]) {
+  const versions = await readVideoVersions(projects.map(project => project.id), fields, async path => {
+    const response = await directusFetch<DirectusListResponse<VideoMaster>>(path, tags);
+    return response.data;
+  });
+  return projects.map(project => ({ ...project, masters: versions.get(Number(project.id)) ?? [] }));
 }
 
 // The per-fetch timeout opts out of automatic fetch memoization. Metadata and
@@ -640,18 +649,20 @@ export const getVideoProject = cache(async (slug: string) => {
     limit: "1",
   });
   addPublishedFilter(params);
+  const tags = ["videos:list", `videos:slug:${slug}`];
   const response = await directusFetch<DirectusListResponse<VideoProject>>(
-    `/items/video_projects?${params.toString()}`,
-    ["videos:list", `videos:slug:${slug}`],
+    `/items/video_projects?${params.toString()}`, tags,
   );
-  const project = response.data[0] ?? null;
-  if (!project) return null;
+  if (!response.data.length) return null;
+  const [project] = await withVideoVersions(response.data, VIDEO_MASTER_FIELDS.join(","), tags);
   // Serialize only the public projection, even if a CMS adapter returns extra
   // properties. The player never receives raw probes or local archive paths.
-  return sortMasters({ ...project, masters: project.masters?.map(master => ({
+  return { ...project, masters: project.masters.map(master => ({
     ...Object.fromEntries(VIDEO_MASTER_FIELDS.map(field => [field, master[field]])) as VideoMaster,
+    // HLS reads only the manifest. Keep original file paths and rejected CMS URLs off the client.
+    file_url: embeddedVideo(master)?.url ?? null,
     source_format: sanitizeSourceFormat(master.source_format)
-  })) });
+  })) };
 });
 
 export function filterPublishedAlbums(albums: Album[]) {
@@ -929,17 +940,6 @@ function aggregateCount(response: DirectusAggregateResponse) {
   }
 
   return Number(count ?? 0);
-}
-
-function sortMasters(project: VideoProject) {
-  return {
-    ...project,
-    masters: [...(project.masters ?? [])].sort((a, b) => {
-      const orderA = a.sort_order ?? 0;
-      const orderB = b.sort_order ?? 0;
-      return orderA !== orderB ? orderA - orderB : a.id - b.id;
-    }),
-  };
 }
 
 export type AssetDimensions = { width: number; height: number };

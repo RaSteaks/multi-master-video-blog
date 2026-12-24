@@ -1,5 +1,5 @@
 import { timingSafeEqual } from "node:crypto";
-import { revalidateTag } from "next/cache";
+import { revalidatePath, revalidateTag } from "next/cache";
 import {
   collectRevalidateTags,
   type RevalidateRequest,
@@ -64,6 +64,11 @@ export async function POST(request: Request): Promise<Response> {
     || body.collection === "album_photo_renditions" || deleted
     || (body.payload && typeof body.payload === "object" && "published" in body.payload);
   for (const tag of tags) revalidateTag(tag, immediate ? { expire: 0 } : "max");
+  // A nested source edit can emit only a project update. Refresh its list and
+  // player immediately without evicting the homepage's last good counts.
+  if (!immediate && (body.collection === "video_projects" || body.collection === "videos")) {
+    revalidatePath("/videos", "layout");
+  }
 
   console.log(
     `[revalidate] collection=${String(body.collection)} event=${String(

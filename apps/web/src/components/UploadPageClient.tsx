@@ -4,30 +4,32 @@ import { useState } from "react";
 import { UploadVideoForm } from "@/components/UploadVideoForm";
 
 export type Lang = "en" | "zh";
+export type VideoFormMode = "new" | "append" | "edit";
 
 const pageText = {
   en: {
-    title: "Upload Video",
+    title: "Upload Video", edit: "Edit video", append: "Add a version",
     summary:
-      "Choose where to store a video master or add a Bilibili link to your project.",
+      "Upload a file, add a Bilibili link or edit an existing video.",
   },
   zh: {
-    title: "上传视频",
-    summary: "选择存储目标并上传视频母版，或粘贴 Bilibili 链接添加播放版本。",
+    title: "上传视频", edit: "编辑视频", append: "添加播放版本",
+    summary: "上传视频母版、添加 Bilibili 链接，或编辑已有作品和播放版本。",
   },
 };
 
-export function UploadPageClient({ initialProjectId, initialSessionId }: { initialProjectId?: string; initialSessionId?: string }) {
+export function UploadPageClient({ initialProjectId, initialSessionId, initialEdit }: { initialProjectId?: string; initialSessionId?: string; initialEdit: boolean }) {
   // Preserve the target across locale changes; the form loads its current CMS details.
   const [lang, setLang] = useState<Lang>("zh");
   const text = pageText[lang];
+  const startMode = initialProjectId ? "append" : "new";
+  const [mode, setMode] = useState<VideoFormMode>(initialEdit ? "edit" : startMode);
 
   return (
-    <>
-      <main className="shell page-stack upload-page">
+    <main className="shell page-stack upload-page" data-video-mode={mode}>
       <div className="upload-page-intro">
         <header className="page-header upload-page-header">
-          <h1>{initialProjectId ? (lang === "zh" ? "添加视频母版" : "Add video master") : text.title}</h1>
+          <h1>{mode === "new" ? text.title : text[mode]}</h1>
           <p className="summary">{text.summary}</p>
         </header>
 
@@ -49,8 +51,8 @@ export function UploadPageClient({ initialProjectId, initialSessionId }: { initi
         </div>
       </div>
 
-      <UploadVideoForm key={initialSessionId} lang={lang} initialProjectId={initialProjectId} initialSessionId={initialSessionId} />
+      <UploadVideoForm projectMode={mode} onMode={setMode} lang={lang}
+        initialProjectId={initialProjectId} initialSessionId={initialSessionId} />
     </main>
-    </>
   );
 }

@@ -70,6 +70,7 @@ Vulkan. These capabilities are not guaranteed by the bundled static binaries.
 
 - `GET /health`
 - `GET /uploads/video-targets` and `POST /uploads/video-links` ([versions and storage](../../docs/upload-api.md#video-versions-and-storage-targets))
+- `GET /uploads/video-projects` and `PATCH /uploads/video-projects/:id` ([editing and source replacement](../../docs/upload-api.md#editing-an-existing-video))
 - `POST /uploads/videos`
 - `POST /articles`
 - `GET /albums/manage`

@@ -11,6 +11,7 @@ function loadServer(root, ffmpeg, ffprobe) {
     ...require("../../src/video-integrity.cjs"), ...require("../../src/hls-metadata.cjs"),
     ...require("../../src/video-color-evidence.cjs"),
     ...require("../../src/multipart-utils.cjs"),
+    newVideoProject: require("../../src/video-projects.cjs").newVideoProject,
     // VM fixtures share the production resource and cross-volume upload adapters.
     ...require("../../src/resource-io.cjs"),
     mediaContext: new (require("node:async_hooks").AsyncLocalStorage)(),

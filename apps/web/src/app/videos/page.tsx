@@ -7,7 +7,7 @@ import { SortableGrid } from "@/components/SortableGrid";
 import { calendarDate } from "@/lib/calendar-date";
 import { assetUrl, getVideoProjects } from "@/lib/directus";
 import { masterFormatLabels } from "@/lib/video-format";
-import { isPlayableMaster } from "@/lib/video-playback";
+import { isPlayableMaster, unavailablePlayback } from "@/lib/video-playback";
 
 export default async function VideosPage({
   searchParams,
@@ -38,7 +38,7 @@ export default async function VideosPage({
                 className="content-card"
                 data-coverless={cover ? undefined : ""}
                 href={`/videos/${video.slug}`}
-                aria-label={`${video.title}，${masterCount ? `${masterCount} 个版本：${formats.join("、")}` : video.masters?.length ? "版本处理中" : "还没有版本"}`}
+                aria-label={`${video.title}，${masterCount ? `${masterCount} 个版本：${formats.join("、")}` : unavailablePlayback(video.masters).label}`}
               >
                 <MediaCard
                   morphTitle

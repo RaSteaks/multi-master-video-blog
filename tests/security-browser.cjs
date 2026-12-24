@@ -74,6 +74,77 @@ async function checkVideoCover(page, fixture) {
   await page.setViewportSize({ width: 1280, height: 900 });
 }
 
+async function checkVideoEditing(page, fixture) {
+  const address = fixture.web + "/videos/empty-project";
+  await page.route("https://player.bilibili.com/**", route => route.fulfill({
+    contentType: "text/html", body: "<p>Official player fixture</p>"
+  }));
+  await page.goto(address);
+  await page.getByText("这个作品还没有添加播放版本。", { exact: true }).waitFor();
+  const entry = page.getByRole("link", { name: "编辑视频", exact: true });
+  await entry.waitFor();
+  const href = await entry.getAttribute("href");
+  const projectId = new URL(href, address).searchParams.get("projectId");
+  assert.ok(projectId);
+  await entry.click();
+  const title = page.getByLabel("标题", { exact: true });
+  await title.waitFor();
+  assert.equal(await title.inputValue(), "Empty project");
+  await page.getByRole("button", { name: "添加 Bilibili 链接", exact: true }).click();
+  await page.getByLabel("Bilibili 视频链接").fill("https://www.bilibili.com/video/BV1B7411m7LV/?p=2");
+  const registered = page.waitForResponse(response => response.url().endsWith("/api/uploads/video-links"));
+  await page.getByRole("button", { name: "保存版本" }).click();
+  const saved = await (await registered).json();
+  assert.equal(String(saved.master.project_id), projectId);
+  await page.getByText("已保存视频链接。", { exact: true }).waitFor();
+  await page.getByText("已有版本 · 标准版", { exact: true }).waitFor();
+
+  await page.goto(fixture.web + href);
+  await title.fill("保留原网址的作品");
+  await page.getByLabel("Bilibili 视频链接").fill("https://www.bilibili.com/video/BV1B7411m7LV/?p=4");
+  const picture = await require("sharp")({ create: { width: 240, height: 135, channels: 3, background: "#285779" } }).png().toBuffer();
+  await page.getByLabel(/封面图片/).setInputFiles({ name: "new-cover.png", mimeType: "image/png", buffer: picture });
+  await page.getByLabel("发布", { exact: true }).uncheck();
+  const save = page.getByRole("button", { name: "保存更改", exact: true });
+  await save.click();
+  await page.getByText("已保存视频更改。", { exact: true }).waitFor();
+  await page.waitForFunction(() => document.querySelector('img[alt="当前封面"]')?.naturalWidth > 0);
+  // Streaming may commit a 200 shell before notFound(). Verify what an anonymous
+  // visitor receives, including the serialized payload, not just the status.
+  const guest = await page.context().browser().newPage();
+  try {
+    await guest.route("https://player.bilibili.com/**", route => route.abort());
+    const hidden = await guest.goto(address);
+    await guest.locator('main[data-route-status="not-found"]').waitFor();
+    assert.ok(hidden.status() === 404 || (hidden.status() === 200 &&
+      await guest.locator('meta[name="robots"][content*="noindex"]').count() > 0));
+    assert.doesNotMatch(await hidden.text(), /保留原网址的作品|BV1B7411m7LV/);
+    assert.equal(await guest.locator("video,iframe.video-embed").count(), 0);
+    await guest.goto(fixture.web + "/videos");
+    assert.equal(await guest.locator('a[href="/videos/empty-project"]').count(), 0);
+  } finally { await guest.close(); }
+  await page.reload();
+  await title.waitFor();
+  assert.equal(await title.inputValue(), "保留原网址的作品");
+  await page.getByLabel("移除当前封面").check();
+  await page.getByLabel("发布", { exact: true }).check();
+  await save.click();
+  await page.getByText("已保存视频更改。", { exact: true }).waitFor();
+  assert.equal(await page.getByRole("img", { name: "当前封面" }).count(), 0);
+  await page.getByRole("link", { name: "查看作品" }).click();
+  await page.waitForURL(address);
+  await page.frameLocator("iframe.video-embed").getByText("Official player fixture").waitFor();
+  assert.equal(page.url(), address);
+  assert.match(await page.locator("iframe.video-embed").getAttribute("src"), /[?&]p=4&/);
+  assert.equal(await entry.getAttribute("href"), href);
+  assert.equal(await page.locator("h1").textContent(), "保留原网址的作品");
+  await page.goto(fixture.web + href);
+  await title.waitFor();
+  await page.screenshot({ path: path.join(output, "video-editor.png") });
+  await page.locator(".upload-panel").filter({ has: page.getByRole("heading", { name: "播放版本" }) })
+    .screenshot({ path: path.join(output, "video-versions.png") });
+}
+
 (async () => {
   const fixture = JSON.parse(await fs.readFile(path.join(output, "../cms-integration/fixture.json"), "utf8"));
   await fs.mkdir(output, { recursive: true });
@@ -83,6 +154,11 @@ async function checkVideoCover(page, fixture) {
   await context.tracing.start({ screenshots: true, snapshots: true });
   const page = await context.newPage();
   page.on("pageerror", error => report.errors.push(error.message));
+  page.on("console", message => {
+    if (page.url().includes("/upload") && /hydration failed|tree hydrated|hydration-mismatch/i.test(message.text())) {
+      report.errors.push("Upload form hydration mismatch");
+    }
+  });
   try {
     await checkVideoCover(page, fixture);
     report.checks.push("Long filenames fit at 1280, 840 and 390px. Rejected settings and saves clear private previews, preserving the local cover for retry");
@@ -125,6 +201,8 @@ async function checkVideoCover(page, fixture) {
     assert.equal(await nextPage.count(), 0);
     assert.equal(await page.getByLabel(/Cover image/).count(), 0);
     report.checks.push("An author session pages through the library across a locale change and appending a version hides cover controls");
+    await checkVideoEditing(page, fixture);
+    report.checks.push("A signed-in author repairs an empty project, edits its BV source and cover, unpublishes and republishes it at its original URL");
 
     const detailRoute = `**/api/albums/${fixture.albumId}/manage`;
     await page.route(detailRoute, route => route.fulfill({ status: 503, contentType: "application/json", body: '{"error":"相簿载入失败，请重试。"}' }));

@@ -503,7 +503,7 @@ const collections = [
     meta: {
       collection: "video_masters",
       icon: "switch_video",
-      note: "Playable SDR, HDR10, HLG, Dolby Vision, or custom HLS masters.",
+      note: "Verified HLS masters and embedded Bilibili playback versions.",
       display_template: "{{label}}"
     },
     schema: {}
@@ -1653,6 +1653,20 @@ async function repairSiteColorValidation(token) {
   }
 }
 
+async function verifyVideoVersionRelation(token) {
+  // Reading versions uses the foreign key. Transactional creates and edits also
+  // need the inverse name, which older one-way relations may not have registered.
+  const endpoint = "/relations/video_masters/project_id";
+  let relation = (await request(endpoint, { token })).data;
+  if (relation?.related_collection === "video_projects" && !relation.meta?.one_field) {
+    await request(endpoint, { token, method: "PATCH", body: { meta: { one_field: "masters" } } });
+    relation = (await request(endpoint, { token })).data;
+  }
+  if (relation?.related_collection !== "video_projects" || relation.meta?.one_field !== "masters") {
+    throw new Error("Expected video_projects.masters to reference video_masters.project_id. Check the existing CMS relation.");
+  }
+}
+
 async function ensureVideoVersions(token) {
   const endpoint = "/fields/video_masters/hls_url";
   let field = (await request(endpoint, { token })).data;
@@ -1734,7 +1748,10 @@ async function main() {
 
   if (args.includes("--video-versions-only")) {
     await ensureField(token, "video_masters", fields.video_masters.find(field => field.field === "storage_target"));
+    await ensureField(token, "video_projects", fields.video_projects.find(field => field.field === "masters"));
     await ensureVideoVersions(token);
+    await ensureRelation(token, relations.find(relation => relation.collection === "video_masters" && relation.field === "project_id"));
+    await verifyVideoVersionRelation(token);
     return;
   }
 
@@ -1764,6 +1781,7 @@ async function main() {
     await ensureRelation(token, relation);
   }
   await verifyArticleGrantRelation(token);
+  await verifyVideoVersionRelation(token);
 
   await repairSiteColorValidation(token);
   await verifyVideoSourceFormat(token);

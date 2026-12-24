@@ -1380,6 +1380,17 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
   margin: 0;
 }
 
+.video-edit-link {
+  color: var(--text-secondary);
+  font-size: 0.85rem;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.video-edit-link:hover {
+  color: var(--accent);
+}
+
 .video-notes {
   max-width: 880px;
 }
@@ -5512,6 +5523,22 @@ body:has(main[data-route-status]) .create-menu {
 .upload-form {
   display: grid;
   gap: 18px;
+}
+
+/* Keep the selected video and author status compact above the editing fields. */
+.upload-page[data-video-mode="edit"] {
+  gap: 18px;
+}
+
+.upload-page[data-video-mode="edit"] .upload-page-intro {
+  margin-bottom: 14px;
+}
+
+@media (min-width: 920px) {
+  .video-edit-target {
+    grid-template-columns: minmax(260px, 1fr) minmax(0, 2fr);
+    align-items: start;
+  }
 }
 
 .upload-panel {

@@ -7,7 +7,7 @@ const { pipeline } = require("node:stream/promises");
 const lockfile = require("proper-lockfile");
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-const FIELDS = new Set(["projectId", "sourceKind", "storageTargetId", "dolbyXmlClipName", "title", "slug",
+const FIELDS = new Set(["projectId", "replaceMasterId", "sourceKind", "storageTargetId", "dolbyXmlClipName", "title", "slug",
   "description", "tags", "masterType", "label", "mode", "notes", "published", "isDefault", "overwrite"]);
 const fail = (statusCode, message) => Object.assign(new Error(message), { statusCode });
 const inside = (root, target) => {

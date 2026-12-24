@@ -1,20 +1,19 @@
 import type { VideoMaster } from "./directus";
-import { parseBilibiliVideo } from "../../../../shared/bilibili-video.cjs";
+import { isPlayableMaster } from "../../../../shared/video-versions.cjs";
+
+export { embeddedVideo, isPlayableMaster } from "../../../../shared/video-versions.cjs";
 
 type PlaybackMaster = Pick<VideoMaster,
   "id" | "type" | "is_default" | "verification_status" | "hls_url" | "derived_from_master_id"
 > & Partial<Pick<VideoMaster, "hls_video_range" | "dolby_profile" | "dolby_rpu_present" | "processing_mode" | "file_url" | "status">>;
 
-export function embeddedVideo(master: PlaybackMaster) {
-  if (master.processing_mode !== "bilibili" || master.status !== "ready" ||
-      master.verification_status != null || master.type !== "custom") return null;
-  // CMS editors can also change links. Never pass a stored URL straight to an iframe.
-  return parseBilibiliVideo(master.file_url);
-}
-
-export function isPlayableMaster(master: PlaybackMaster) {
-  if (master.processing_mode === "bilibili") return Boolean(embeddedVideo(master));
-  return master.verification_status === "ready" && Boolean(master.hls_url?.trim());
+/** No local upload or processing stage is expected for an embedded video. */
+export function unavailablePlayback(masters?: readonly Pick<VideoMaster, "processing_mode">[]) {
+  if (!masters?.length) return { label: "还没有版本", message: "这个作品还没有添加播放版本。" };
+  if (masters.some(master => master.processing_mode === "bilibili")) {
+    return { label: "外链暂不可用", message: "Bilibili 链接或版本状态无效，暂时无法播放。" };
+  }
+  return { label: "版本处理中", message: "母版还在处理或验证中，暂时没有可以播放的版本。" };
 }
 
 export function hasDolbySignal(master: Pick<VideoMaster, "type"> & Partial<Pick<VideoMaster, "dolby_profile" | "dolby_rpu_present">>) {

@@ -132,7 +132,7 @@ async function fixture(t) {
     "summarizeProbe", "saveVideoProject", "createOrUpdateDirectusRecords", "findMastersByIdentity", "clearDefaultMasters",
     "sha256File", "mediaUrlFromPath", "prettyCodec", "prettyColorSpace", "prettyTransferFunction",
     "defaultCodec", "defaultColorSpace", "defaultTransferFunction", "defaultLabel", "handleUpload", "handleUploadNow",
-    "resolveVideoUploadProject", "handleVideoUploadProjects", "identifyPairedSources", "inspectCompanionSdr", "saveCompanionSdr", "moveSourceFile",
+    "resolveVideoUploadProject", "replacementMaster", "handleVideoUploadProjects", "identifyPairedSources", "inspectCompanionSdr", "saveCompanionSdr", "moveSourceFile",
     "normalizeUpload", "parseTags", "parseBoolean", "parseNullableInteger", "parseDecimal", "validateSlug"
   ];
   const declarations = names.map(name => {
@@ -145,6 +145,7 @@ async function fixture(t) {
   const context = vm.createContext({
     ...require("../../../shared/video-source-format.cjs"),
     ...require("../src/video-color-evidence.cjs"),
+    newVideoProject: require("../src/video-projects.cjs").newVideoProject,
     ...sdr, ...hls, ...integrity, moveUploadFile: require("../src/resource-io.cjs").moveUploadFile, fs, fsp, path, spawn, setTimeout, clearTimeout, crypto, URLSearchParams,
     ROOT: root, REPO_ROOT: root, MEDIA_ROOT: root, FFMPEG_PATH: ffmpeg, FFPROBE_PATH: ffprobe,
     VIDEO_SDR_PROCESS_TIMEOUT_MS: 30000,
@@ -447,6 +448,38 @@ test("append resolves stable project identity and ignores stale project metadata
   await assert.rejects(api.resolveVideoUploadProject({ projectId: "7" }), /no longer exists/);
 });
 
+test("file replacement binds to one project and version and rechecks the target before publication", async t => {
+  const { api, root, masters } = await fixture(t);
+  const project = { id: 7, slug: "fixture", title: "Original" };
+  const target = masters[0];
+  Object.assign(target, { type: "sdr", label: "Cut", is_default: false, sort_order: 12, notes: "Keep" });
+  masters.push({ id: 11, project_id: 8, type: "sdr", label: "Cut" },
+    { id: 12, project_id: 7, type: "custom", processing_mode: "bilibili", is_default: true },
+    { id: 13, project_id: 7, type: "sdr", label: "Cut", hls_url: "/original.m3u8" });
+  const request = api.directusRequest;
+  api.directusRequest = (url, ...args) => url === "/items/video_projects/7" ? { data: project } : request(url, ...args);
+  const fields = { projectId: "7", masterType: "sdr", replaceMasterId: "10", isDefault: "true", overwrite: "true" };
+  await assert.rejects(api.resolveVideoUploadProject({ ...fields, replaceMasterId: "10x" }), { statusCode: 400 });
+  await assert.rejects(api.resolveVideoUploadProject({ ...fields, replaceMasterId: "11" }), { statusCode: 409 });
+  await assert.rejects(api.resolveVideoUploadProject({ ...fields, replaceMasterId: "12", masterType: "custom" }), { statusCode: 409 });
+  await assert.rejects(api.resolveVideoUploadProject({ ...fields, masterType: "hdr10" }), { statusCode: 409 });
+  const { metadata } = await api.resolveVideoUploadProject(fields);
+  const publish = () => api.createOrUpdateDirectusRecords(metadata, path.join(root, "source.mp4"),
+    path.join(root, "master.m3u8"), {}, {}, {}, { project, sourceHash: "new-source", sourceContract: {}, outputContract: {} });
+  target.project_id = 8;
+  await assert.rejects(publish(), { statusCode: 409 });
+  target.project_id = 7;
+  const { master } = await publish();
+  assert.equal(master.id, 10);
+  assert.equal(master.is_default, false);
+  assert.equal(master.label, "Cut");
+  assert.equal(master.sort_order, 12);
+  assert.equal(master.notes, "Keep");
+  assert.equal(masters.length, 4);
+  assert.equal(masters[2].is_default, true);
+  assert.equal(masters[3].hls_url, "/original.m3u8");
+});
+
 test("existing-project registration preserves omitted defaults on overwrite and respects explicit choices", async t => {
   // Cover omission separately from explicit false, and retain non-default behavior on append.
   for (const scenario of [
@@ -632,17 +665,24 @@ test("project discovery requires upload authorization and bounds list results", 
   let response;
   api.sendJson = (res, code, body) => { response = { code, body }; };
   api.requireUploadAuth = () => { throw Object.assign(new Error("Unauthorized"), { statusCode: 401 }); };
-  await api.handleVideoUploadProjects({}, {}, new URL("http://fixture/uploads/video-projects"));
-  assert.equal(response.code, 401);
+  const req = { method: "GET" };
+  const res = { setHeader() {} };
+  await assert.rejects(api.handleVideoUploadProjects(req, res, new URL("http://fixture/uploads/video-projects")), { statusCode: 401 });
+  api.videoProjects = require("../src/video-projects.cjs").createVideoProjects({ request: route => api.directusRequest(route) });
   api.requireUploadAuth = () => {};
   api.directusRequest = async url => {
     const params = new URL(url, "http://fixture").searchParams;
+    if (url.startsWith("/items/video_masters?")) {
+      assert.equal(params.get("filter[project_id][_in]").split(",").length, 20);
+      return { data: [{ id: 42, project_id: 7, label: "Ready" }] };
+    }
     assert.equal(params.get("limit"), "21");
     assert.equal(params.get("offset"), "20");
     assert.equal(params.get("search"), "film");
     return { data: Array.from({ length: 21 }, (_, id) => ({ id: id + 1 })) };
   };
-  await api.handleVideoUploadProjects({}, {}, new URL("http://fixture/uploads/video-projects?page=2&search=film"));
+  await api.handleVideoUploadProjects(req, res, new URL("http://fixture/uploads/video-projects?page=2&search=film"));
+  assert.equal(response.body.projects[6].masters[0].id, 42);
   assert.equal(response.code, 200);
   assert.equal(response.body.projects.length, 20);
   assert.equal(response.body.hasMore, true);

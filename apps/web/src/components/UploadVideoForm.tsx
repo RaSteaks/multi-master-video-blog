@@ -12,7 +12,8 @@ import { denyImageLibraryAccess, ImageLibraryProvider, RemoteImageGallery } from
 import { ImageLibraryStatus } from "./ImageLibraryStatus";
 import { MAX_IMAGE_BYTES } from "@/lib/markdown-import";
 import { IMAGE_LIBRARY_UPDATED } from "@/lib/image-library";
-import type { Lang } from "@/components/UploadPageClient";
+import type { Lang, VideoFormMode } from "@/components/UploadPageClient";
+import { VideoProjectEditor } from "./VideoProjectEditor";
 import { SLUG_MAX_LENGTH, SLUG_PATTERN, sanitizeSlugInput, slugify, slugifyFileName, timestampSlug } from "@/lib/slug";
 import { VideoProjectPicker, type UploadProject } from "./VideoProjectPicker";
 import { VideoFormatInfo } from "./VideoFormatInfo";
@@ -32,7 +33,7 @@ type UploadResponse = {
   status: string;
   processingInterrupted?: boolean;
   sourceFormat?: SourceFormat | null;
-  master?: { type: string };
+  master?: { id?: number; type: string; project_id?: number; processing_mode?: string; file_url?: string };
   hlsUrl?: string;
   colorContract?: {
     displayGamutLabel?: string | null;
@@ -54,6 +55,7 @@ type UploadResponse = {
   project?: {
     id?: number;
     slug?: string;
+    published?: boolean | number;
   };
   companionSdr?: { status: "ready" | "failed"; hlsUrl?: string; error?: string } | null;
   error?: string;
@@ -88,6 +90,9 @@ const translations = {
     sourcePairNote: "Select or drop one master, or an HDR + SDR pair together. The server identifies the two formats from video metadata, regardless of file order.",
     autoHdrType: "HDR type will be detected from the two source videos.", tooMany: "Select at most two source videos: one HDR and one SDR.",
     removeSource: "Remove", selectedPair: "Two source masters selected",
+    edit: "Edit an existing video", editLink: "Edit video", replace: "Replace file", cancelReplace: "Cancel replacement",
+    replacing: "Replace one file, keeping its version name and default setting. Match the current master type.",
+    single: "Select one replacement file.", unconfirmed: "Playback version not confirmed. Reload the project to check.",
     target: "Project", newProject: "Create a project", existingProject: "Add to an existing project",
     existingNote: "Project information is read from the server and will not be changed by this upload.",
     pairedSdr: "Include an SDR master", pairedNote: "Upload your matching BT.709 MP4/MOV export. Both masters share this project's information; no automatic SDR is generated.",
@@ -187,10 +192,13 @@ const translations = {
     sourcePairNote: "可选择或拖入一份母版，也可一次加入 HDR 和 SDR 两份母版。服务器根据视频元数据识别类型，无需按顺序选择。",
     autoHdrType: "已选择两份源视频，HDR 类型将根据视频元数据自动识别。", tooMany: "最多选择两份源视频：一份 HDR 和一份 SDR。",
     removeSource: "移除", selectedPair: "已选择两份源视频母版",
-    target: "所属项目", newProject: "新建项目", existingProject: "为已有项目添加母版",
-    existingNote: "使用服务器中保存的项目资料。本次上传不会修改标题、简介、标签、封面或发布状态。",
+    target: "所属项目", newProject: "新建项目", existingProject: "为已有项目添加版本",
+    existingNote: "添加版本时会保留原作品的标题、简介、标签、封面和发布状态。",
+    edit: "编辑已有视频", editLink: "编辑视频", replace: "更换文件", cancelReplace: "取消更换",
+    replacing: "仅替换此版本的文件，保留版本名称与默认设置。新文件须与原母版类型一致。",
+    single: "请选择一个文件替换此版本。", unconfirmed: "播放版本保存结果未确认，请重新读取此项目后核对。",
     pairedSdr: "同时上传 SDR 母版", pairedNote: "选择同一作品的 BT.709 MP4/MOV 导出。两份母版共用项目资料，不再自动生成 SDR。",
-    pairedFile: "配对 SDR 母版", removeFile: "移除 SDR 文件", addMaster: "继续添加母版", addSdr: "为此项目补充 SDR",
+    pairedFile: "配对 SDR 母版", removeFile: "移除 SDR 文件", addMaster: "继续添加版本", addSdr: "为此项目补充 SDR",
     pairedComplete: "HDR 和你上传的 SDR 母版已保存到同一项目。",
     pairedPartial: "HDR 已保存，但配对 SDR 保存失败。可为此项目补充 SDR，无需重传 HDR。",
     access: "访问凭证",
@@ -416,14 +424,21 @@ function defaultMasterLabel(sourceKind: SourceKind, masterType: string) {
 
 // ── UploadVideoForm ───────────────────────────────────────────────────────────
 
-export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionId }: { lang?: Lang; initialProjectId?: string; initialSessionId?: string }) {
+export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionId, projectMode, onMode }: {
+  lang?: Lang; initialProjectId?: string; initialSessionId?: string;
+  projectMode: VideoFormMode; onMode: (value: VideoFormMode) => void;
+}) {
   const t = translations[lang];
   const author = useAuthorSession();
 
   const [token, setToken] = useState("");
   const [showToken, setShowToken] = useState(false);
-  const [appendProject, setAppendProject] = useState(Boolean(initialProjectId));
+  const appendProject = projectMode !== "new";
+  const editing = projectMode === "edit";
+  const [editorLocked, setEditorLocked] = useState(false);
+  const [replacementId, setReplacementId] = useState<number>();
   const [selectedProject, setSelectedProject] = useState<UploadProject | null>(null);
+  const replacement = selectedProject?.masters.find(item => item.id === replacementId);
   const [pairedSdr, setPairedSdr] = useState(false);
   const [sdrVideo, setSdrVideo] = useState<File | null>(null);
   const requestRef = useRef<AbortController | null>(null);
@@ -472,7 +487,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const isHdr = ["hdr10", "hlg", "dolby_vision"].includes(masterType);
   const storageTarget = target && targets.includes(target) ? target : targets[0];
   const credential = token.trim() || (author.author ? author.csrf : "");
-  const needsUploadSettings = !linked || Boolean(cover);
+  const needsUploadSettings = (!editing && !linked) || Boolean(cover);
   const observeUploadResponse = useCallback((status: number) => {
     observeAuthorResponse(status, token);
     if (status === 401 || status === 403) denyImageLibraryAccess("video", credential);
@@ -517,11 +532,14 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   }, [title, video, appendProject, slugTouched]);
 
   useEffect(() => {
-    if (!selectedProject) return;
-    setTitle(selectedProject.title); setSlug(selectedProject.slug);
-    setDescription(selectedProject.description || ""); setTags((selectedProject.tags || []).join(", "));
-    setPublished(Boolean(selectedProject.published)); setIsDefault(false); setCover(null);
-  }, [selectedProject]);
+    if (!appendProject) return;
+    // A credential change clears the picker. Clear draft details and any
+    // replacement target from the previous author at the same time.
+    if (!selectedProject) setReplacementId(undefined);
+    setTitle(selectedProject?.title ?? ""); setSlug(selectedProject?.slug ?? "");
+    setDescription(selectedProject?.description || ""); setTags((selectedProject?.tags || []).join(", "));
+    setPublished(Boolean(selectedProject?.published)); setIsDefault(false); setCover(null);
+  }, [appendProject, selectedProject]);
 
   useEffect(() => {
     // File selections cannot be restored after navigation; warn before losing a queued upload.
@@ -532,11 +550,12 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   }, [video, sdrVideo, masterPackageFiles.length, state]);
 
   useEffect(() => {
-    setSessionId(initialSessionId || rememberedVideoUpload());
+    // An explicit project link must not be replaced by an unrelated recovery bookmark.
+    setSessionId(initialSessionId || (initialProjectId ? null : rememberedVideoUpload()));
     // Keep SSR inputs inert until React owns changes and the recovery bookmark has loaded.
     setHydrated(true);
     return () => { requestRef.current?.abort(); };
-  }, [initialSessionId]);
+  }, [initialSessionId, initialProjectId]);
 
   const readLinkedSession = useEffectEvent(() => {
     if (linkedRead.current || !canAuthorize(token)) return;
@@ -715,7 +734,8 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     setSlugTouched(true);
   };
   const canSubmit = Boolean(
-    canAuthorize(token) &&
+    !editing && (replacementId === undefined || replacement) &&
+      canAuthorize(token, "upload", author) &&
       title.trim() &&
       slug.trim() &&
       !slugInvalid &&
@@ -733,13 +753,32 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     release: t.dropRelease,
   };
 
-  function updateSourceKind(value: SourceKind) {
+  function switchProjectMode(next: VideoFormMode) {
+    onMode(next);
+    setState("idle"); setMessage(""); setResult(null); setProgress(0);
+    setReplacementId(undefined); setOverwrite(false); setIsDefault(next === "new");
+    setCover(null);
+    if (editing || next === "edit" || replacement) {
+      setLink(""); setNotes(""); setVideo(null); updateSourceKind("embedded", true);
+    }
+    if (next === "new") {
+      setSelectedProject(null); setTitle(""); setSlug(""); setSlugTouched(false);
+      setDescription(""); setTags(""); setPublished(true);
+    }
+  }
+
+  function updateSourceKind(value: SourceKind, reset = false) {
     setSourceKind(value);
     setPreview(false);
     setProgress(0);
     setMessage("");
     setResult(null);
     setPairedSdr(false); setSdrVideo(null); setSourceError("");
+    if (!reset && replacement && value !== "bilibili") {
+      setVideo(null); setMasterPackageFiles([]);
+      setMasterType(replacement.type); setLabel(replacement.label); setMode("copy");
+      return;
+    }
     if (value === "bilibili") {
       setVideo(null);
       setMasterPackageFiles([]);
@@ -771,12 +810,13 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   }
 
   function selectSourceFiles(files: File[]) {
+    if (replacement && files.length > 1) { setSourceError(t.single); return; }
     if (files.length > 2) { setSourceError(t.tooMany); return; }
     setSourceError("");
     setVideo(files[0] || null); setSdrVideo(files[1] || null);
     setPairedSdr(files.length === 2);
     if (files.length === 2) { setMode("copy"); setLabel("HDR"); }
-    else setLabel(defaultMasterLabel(sourceKind, masterType));
+    else setLabel(replacement?.label ?? defaultMasterLabel(sourceKind, masterType));
   }
 
   async function saveLink(form: FormData) {
@@ -788,9 +828,16 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         method: "POST", headers: authorHeaders(token), body: form, signal: withDeadline(controller.signal, 120000)
       });
       observeUploadResponse(response.status);
-      const payload: UploadResponse = await response.json();
-      if (!response.ok || !payload.project?.id) throw new Error(payload.error || `HTTP ${response.status}`);
+      const payload: UploadResponse & { project?: UploadProject } = await response.json();
+      if (!response.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+      if (!payload.project?.id || payload.project.slug !== slug.trim() || (selectedProject && selectedProject.id !== payload.project.id) ||
+          payload.sourceKind !== "bilibili" || !payload.master?.id || payload.master.project_id !== payload.project.id ||
+          payload.master.processing_mode !== "bilibili" || payload.master.file_url !== parsedLink?.url ||
+          !payload.project.masters?.some(item => item.id === payload.master?.id && item.playable && item.url === parsedLink?.url)) {
+        throw new Error(t.unconfirmed);
+      }
       if (cover) window.dispatchEvent(new Event(IMAGE_LIBRARY_UPDATED));
+      if (selectedProject) setSelectedProject(payload.project);
       setResult(payload);
       setProgress(100);
       setState("success");
@@ -825,7 +872,8 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     form.append("label", label.trim() || defaultMasterLabel(sourceKind, masterType));
     form.append("notes", notes.trim());
     form.append("published", String(published));
-    form.append("isDefault", String(isDefault));
+    if (replacement) form.append("replaceMasterId", String(replacement.id));
+    else form.append("isDefault", String(isDefault));
     if (parsedLink) {
       form.append("url", parsedLink.url);
       void saveLink(form);
@@ -854,7 +902,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     void runUpload(form);
   }
 
-  const projectHref = result?.project?.slug
+  const projectHref = result?.project?.slug && result.project.published !== false && result.project.published !== 0
     ? `/videos/${result.project.slug}`
     : null;
   const packageSummary =
@@ -864,8 +912,32 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         ? t.hlsSelectFolder
         : t.dvSelectFolder;
 
-  return (
-    <form className="upload-form" noValidate onSubmit={submit}>
+  const coverInput = <ImageLibraryProvider scope="video" token={token} lang={lang}>
+    <div className="upload-cover">
+      <label>
+        {t.coverImage}
+        <FileDropZone
+          accept="image/jpeg,image/png,image/webp,image/gif,image/avif"
+          fileName={cover?.name || ""}
+          preview={cover && !coverError && <CoverPreview file={cover} lang={lang} />}
+          texts={dropTexts}
+          onChange={setCover}
+        />
+      </label>
+      {cover && <div className="upload-source-file">
+        {coverError ? <span className="slug-error" role="alert">{coverError}</span>
+          : <ImageLibraryStatus file={cover} maxBytes={maxCoverBytes} />}
+        <button type="button" onClick={() => setCover(null)}>{t.removeCover}</button>
+      </div>}
+    </div>
+    <RemoteImageGallery />
+  </ImageLibraryProvider>;
+
+  const fileAction = replacement ? t.replace : t.uploadVideo;
+  const submitLabel = linked ? t.linkSave : fileAction;
+
+  return <>
+    <form className={editing && !sessionId ? "upload-form video-edit-target" : "upload-form"} noValidate onSubmit={submit}>
       {/* ── Access ── */}
       <section className="upload-panel">
         <h2>{t.access}</h2>
@@ -931,24 +1003,30 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         </div>
         {!busy && !ended ? <p className="field-note">{copy.forgetNote}</p> : null}
       </section> : null}
-      <fieldset className="upload-form upload-fields" disabled={!hydrated || busy || Boolean(sessionId)} hidden={Boolean(sessionId)}>
+      <fieldset className="upload-form upload-fields" disabled={!hydrated || busy || editorLocked || Boolean(sessionId)} hidden={Boolean(sessionId)}>
       <section className="upload-panel">
         <h2>{t.target}</h2>
         <div className="upload-checks">
-          <label><input type="radio" name="projectTarget" checked={!appendProject} onChange={() => {
-            setAppendProject(false); setSelectedProject(null); setTitle(""); setSlug(""); setSlugTouched(false); setDescription(""); setTags(""); setIsDefault(true);
-          }} />{t.newProject}</label>
-          <label><input type="radio" name="projectTarget" checked={appendProject} onChange={() => {
-            setAppendProject(true); setIsDefault(false); setCover(null);
-          }} />{t.existingProject}</label>
+          <label><input type="radio" name="projectTarget" checked={!appendProject}
+            onChange={() => switchProjectMode("new")} />{t.newProject}</label>
+          <label><input type="radio" name="projectTarget" checked={projectMode === "append"}
+            onChange={() => switchProjectMode("append")} />{t.existingProject}</label>
+          <label><input type="radio" name="projectTarget" checked={editing}
+            onChange={() => switchProjectMode("edit")} />{t.edit}</label>
         </div>
-        {appendProject ? <>
-          <p className="field-note">{t.existingNote}</p>
-          <VideoProjectPicker token={token} lang={lang} initialProjectId={initialProjectId}
+        {appendProject ? <div hidden={Boolean(replacement)}>
+          {!editing && <p className="field-note">{t.existingNote}</p>}
+          <VideoProjectPicker token={token} lang={lang} initialProjectId={initialProjectId} editing={editing}
             selected={selectedProject} onSelect={setSelectedProject} />
-        </> : null}
+        </div> : null}
+        {replacement && <div className="upload-source-file">
+          <strong>{replacement.label} · {replacement.type.toUpperCase()}</strong>
+          <button type="button" onClick={() => switchProjectMode("edit")}>{t.cancelReplace}</button>
+          <p className="field-note upload-wide">{t.replacing}</p>
+        </div>}
       </section>
 
+      {!editing && <>
       {/* ── Source ── */}
       <section className="upload-panel">
         <h2>{t.source}</h2>
@@ -957,7 +1035,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
           role="radiogroup"
           aria-label={t.videoSourceType}
         >
-          {t.sourceModes.map((item) => (
+          {t.sourceModes.filter(item => !replacement || item.value !== "bilibili").map(item => (
             <label
               className={
                 item.value === sourceKind ? "source-mode active" : "source-mode"
@@ -1009,14 +1087,14 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
               {t.sourceVideo}
               <FileDropZone
                 accept="video/*,.mov,.mkv,.mp4,.m4v"
-                multiple
+                multiple={!replacement}
                 fileName={embeddedPair ? t.selectedPair : video?.name || ""}
                 texts={dropTexts}
                 onChange={setVideo}
                 onFilesChange={selectSourceFiles}
               />
             </label>
-            <p className="field-note">{t.sourcePairNote}</p>
+            {!replacement && <p className="field-note">{t.sourcePairNote}</p>}
             {sourceError ? <p role="alert">{sourceError}</p> : null}
             {[video, sdrVideo].filter((file): file is File => Boolean(file)).map((file, index, files) =>
               <div className="upload-source-file" key={`${index}-${file.name}`}>
@@ -1058,26 +1136,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
             </>
           )}
 
-          {!appendProject && !sessionId ? <ImageLibraryProvider scope="video" token={token} lang={lang}>
-            <div className="upload-cover">
-              <label>
-                {t.coverImage}
-                <FileDropZone
-                  accept="image/jpeg,image/png,image/webp,image/gif,image/avif"
-                  fileName={cover?.name || ""}
-                  preview={cover && !coverError && <CoverPreview file={cover} lang={lang} />}
-                  texts={dropTexts}
-                  onChange={setCover}
-                />
-              </label>
-              {cover && <div className="upload-source-file">
-                {coverError ? <span className="slug-error" role="alert">{coverError}</span>
-                  : <ImageLibraryStatus file={cover} maxBytes={maxCoverBytes} />}
-                <button type="button" onClick={() => setCover(null)}>{t.removeCover}</button>
-              </div>}
-            </div>
-            <RemoteImageGallery />
-          </ImageLibraryProvider> : null}
+          {!appendProject && !sessionId ? coverInput : null}
 
           {preview && parsedLink ? <iframe className="upload-wide video-embed" src={parsedLink.embedUrl}
             title={t.preview} allowFullScreen /> : null}
@@ -1089,7 +1148,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
           ) : null}
         </div>
         {/* Keep the optional SDR controls together instead of distributing them across the field grid. */}
-        {isHdr && sourceKind !== "embedded" ? (
+        {!replacement && isHdr && sourceKind !== "embedded" ? (
           <div className="upload-companion">
             <div className="upload-checks">
               <label>
@@ -1128,7 +1187,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       </section>
 
       {/* ── Metadata ── */}
-      <section className="upload-panel">
+      {!replacement && <section className="upload-panel">
         <h2>{t.metadata}</h2>
         <div className="upload-grid">
           <label>
@@ -1200,7 +1259,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
             />
           </label>
         </div>
-      </section>
+      </section>}
 
       {/* ── Master ── */}
       <section className="upload-panel">
@@ -1210,6 +1269,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
             {t.masterType}
             {embeddedPair ? <p className="field-note">{t.autoHdrType}</p> : <select
               value={masterType}
+              disabled={Boolean(replacement)}
               onChange={(event) => updateMasterType(event.target.value)}
             >
               {masterTypes.map((type) => (
@@ -1223,6 +1283,8 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
             {linked ? t.versionName : t.labelField}
             <input
               value={label}
+              maxLength={255}
+              readOnly={Boolean(replacement)}
               onChange={(event) => setLabel(event.target.value)}
             />
           </label>
@@ -1237,7 +1299,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
               <option value="transcode">{t.transcodeSdr}</option>
             </select>
           </label> : null}
-          <label className="upload-wide">
+          {!replacement && <label className="upload-wide">
             {t.notes}
             <textarea
               value={notes}
@@ -1245,10 +1307,10 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
               onChange={(event) => setNotes(event.target.value)}
               rows={4}
             />
-          </label>
+          </label>}
         </div>
 
-        <div className="upload-checks">
+        {!replacement && <div className="upload-checks">
           <label>
             <input
               type="checkbox"
@@ -1274,19 +1336,20 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
             />
             {t.overwriteHls}
           </label> : null}
-        </div>
+        </div>}
       </section>
 
       {/* ── Actions ── */}
       {isHdr && !pairedSdr && !embeddedPair ? <p className="field-note">{t.automaticSdr}</p> : null}
       <div className="upload-actions">
         <button type="submit" disabled={!canSubmit}>
-          {linked ? t.linkSave : state === "uploading" ? t.uploading : t.uploadVideo}
+          {state === "uploading" && !linked ? t.uploading : submitLabel}
         </button>
         <div className="upload-progress" aria-live="polite">
           <span style={{ width: `${progress}%` }} />
         </div>
       </div>
+      </>}
       </fieldset>
 
       {/* ── Status / Result ── */}
@@ -1313,6 +1376,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
           {/* Name the actual delivery format even when the uploaded archive contains Dolby metadata. */}
           {result?.verification?.conversion?.intent === "imf_rgb_to_hdr10" ? <p>{t.imfConverted}</p> : null}
           {result?.companionSdr?.error ? <p>{result.companionSdr.error}</p> : null}
+          {result?.project?.id ? <p><a href={`/upload?projectId=${result.project.id}&edit=1`}>{t.editLink}</a></p> : null}
           {result?.project?.id ? <p><a href={`/upload?projectId=${result.project.id}`}>
             {result.companionSdr?.status === "failed" || result.sdrDerivative?.status === "failed" ? t.addSdr : t.addMaster}
           </a></p> : null}
@@ -1348,5 +1412,20 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         </div>
       ) : null}
     </form>
-  );
+    {editing && selectedProject && !sessionId && <VideoProjectEditor key={selectedProject.id}
+      project={selectedProject} token={token} lang={lang} cover={cover} coverInput={coverInput}
+      coverBlocked={Boolean(coverError || checkingCoverLimit)} onClearCover={() => setCover(null)}
+      onSaved={setSelectedProject} onLock={setEditorLocked} onResponse={observeUploadResponse}
+      onAdd={isLink => {
+        switchProjectMode("append");
+        if (isLink) updateSourceKind("bilibili");
+        setIsDefault(!selectedProject.masters.length);
+      }}
+      onReplace={version => {
+        switchProjectMode("append");
+        setReplacementId(version.id);
+        setMasterType(version.type); setLabel(version.label);
+      }}
+    />}
+  </>;
 }

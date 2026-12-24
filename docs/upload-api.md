@@ -24,7 +24,11 @@ For an existing installation run `node scripts/setup-directus-schema.cjs --video
 against the intended CMS before updating the API and Web services. Full schema setup and
 `--upgrade-only` also apply this change. It adds `video_masters.storage_target`, makes
 `hls_url` nullable for embeds and adds the Bilibili processing mode. The upgrade checks
-the field again after changing it. Existing HLS URLs and default versions remain unchanged.
+the field again after changing it, verifies the project relation and restores a
+missing inverse field for nested writes. Existing HLS URLs and default versions
+remain unchanged. If a different inverse name is configured, review it before
+upgrading. Enable the existing Directus revalidation flows for immediate public
+updates, or allow the configured Web cache interval to elapse.
 
 The routes below accept the same upload credentials or author session as
 resumable uploads. Paths are relative to the public `/api` prefix.
@@ -45,7 +49,12 @@ resumable uploads. Paths are relative to the public `/api` prefix.
   Only the official player is embedded. Private/unavailable videos and platform restrictions
   can still prevent playback. A valid link has no HLS or FFprobe verification claim.
   The API writes `hls_url: null`. If a legacy Directus schema explicitly rejects
-  that null value, the API retries just the version insert once with an empty string.
+  that null value, the API retries the rejected operation once with an empty string.
+  Creating a project and its first link is a single Directus nested write. The API
+  reads back the version by `project_id` and checks the canonical URL, playback
+  eligibility and default state before returning 201 with `project.masters` and
+  `master`. A missing confirmation returns an error. Reload the project before
+  retrying because a lost response can hide a committed write.
 - `GET /uploads/video-targets` returns configured IDs in default-first order and
   `maxCoverBytes` (the `MAX_ARTICLE_IMAGE_BYTES` setting, default 12 MiB). Both file
   uploads and Bilibili links use this limit when a cover is selected. Local disk
@@ -526,9 +535,50 @@ behavior. SDR failure is reported separately without discarding verified HDR10.
 - A single HDR upload may include an optional `sdrVideo` file (a browser-deliverable BT.709 MP4/MOV master). Both files use the same project title, slug, description, tags and cover. The SDR is validated before publishing HDR, then packaged in copy mode as an independent manual `SDR` master. It is not an automatic derivative and does not replace an existing master.
 - `companionSdr.status=ready|failed` reports the supplied SDR independently. If packaging fails after HDR was saved, HTTP 201 retains the HDR and project; `masters` contains only successfully saved masters. The UI offers an add-SDR link using the returned project ID. Do not resend HDR to recover the missing SDR.
 - To add a master later, send `projectId` with the normal source/master fields. Title, slug, description, tags, category, cover and publication state are taken from the existing project and are not modified. `isDefault` defaults to false in this mode. An invalid/deleted ID fails instead of creating another project. Legacy uploads matching an existing slug also reuse its project information.
-- `GET /uploads/video-projects` requires the upload bearer token. It accepts `search` and a one-based `page`, returning up to 20 `projects` and `hasMore`. Pass `id` to load a specific project, including an unpublished one. The upload page supports searching, and `/upload?projectId=<id>` opens the add-master flow with SDR selected initially.
+- `/upload?projectId=<id>` opens the add-version flow. Use [the editor](#editing-an-existing-video) to change existing metadata and sources.
 - Automatic SDR generation occurs only when the primary is HDR10, HLG or Dolby Vision, no project existed at upload resolution, and no `sdrVideo` was supplied. Supplying an invalid SDR does not silently trigger auto generation. Existing projects do not automatically regenerate or backfill SDR.
 - Multipart file limits apply per file. HDR and SDR may have identical filenames; their temporary and saved source paths remain distinct. No upload token is stored in the URL or browser storage.
+
+## Editing an existing video
+
+Open `/upload?projectId=<id>&edit=1` or choose **Edit an existing video** on the
+upload page. These private endpoints accept the upload token or the same author
+session and CSRF header as uploads.
+
+- `GET /uploads/video-projects` supports `search`, one-based `page` (20 results and
+  `hasMore`), or a single `id`. Each project includes its cover ID, metadata and
+  versions. A version includes its ID, type, processing mode, label, playback
+  eligibility and default flag. Only Bilibili versions expose an editable `url`.
+- `PATCH /uploads/video-projects/:id` accepts partial multipart or JSON changes.
+  Use `title`, `category`, `description`, comma-separated `tags`, `published`,
+  `removeCover`, an optional multipart `cover`, `versions` and `defaultMasterId`.
+  Keep the slug unchanged. Send `versions` as an array (JSON text in multipart).
+  Each edit names an existing version ID and a new `label` and/or Bilibili `url`.
+  A nonzero default must be playable on this project. Zero restores automatic
+  selection. Omitting a field preserves it. A successful edit returns the
+  refreshed `project`.
+- For a replacement file, send `projectId`, `replaceMasterId` and a single source
+  of the same master type through the normal file upload flow. It rechecks the
+  target after processing and preserves the version ID, name, order and default.
+  Changing between an embed and a local stream uses a new version set as default.
+
+For example, this edit renames a video, changes part and selects the edited version.
+
+```json
+{
+  "title": "Camera study",
+  "versions": [{ "id": 19, "label": "Main cut", "url": "https://www.bilibili.com/video/BV1B7411m7LV/?p=2" }],
+  "defaultMasterId": 19
+}
+```
+
+The Web and API service accounts must be able to read versions by
+`video_masters.project_id`. An HLS-only rule requiring `verification_status=ready`
+would hide Bilibili rows, which have `status=ready`, `type=custom`,
+`processing_mode=bilibili`, a canonical `file_url` and null `verification_status`.
+Keep the CMS private. The API account also needs permission to create and update
+projects and versions through the `video_projects.masters` relation. The API only
+changes submitted versions belonging to the selected project.
 
 ## Upload Example
 
