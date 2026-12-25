@@ -100,6 +100,70 @@ async function windowsRollout(t) {
   return { ...f, from, head, record, state, launch, contract };
 }
 
+test("worker-only Windows pulls preserve CMS obligations and retry without touching primary services", async t => {
+  const f = await windowsRollout(t);
+  fs.writeFileSync(path.join(f.checkout, ".env"), "MANAGER_SERVER_ROLE=worker\n");
+  const target = f.publish({
+    "apps/api/src/server.cjs": "updated worker\n", "scripts/setup-directus-schema.cjs": "future schema\n",
+    "apps/cms/directus/package.json": "{}\n"
+  });
+  const launch = () => {
+    const manager = f.launch();
+    const worker = vm.runInContext("workerManager", manager.context);
+    worker.assertIdle = async () => null;
+    worker.stop = async () => { f.state.calls.push("worker:stop"); };
+    worker.start = async () => { f.state.calls.push("worker:start"); };
+    worker.status = async () => ({ running: false, healthy: false });
+    return manager;
+  };
+  const worker = launch();
+  await worker.controller.handleRepoFetch();
+  const repo = await worker.controller.repoStatus();
+  assert.equal(repo.impact.worker, true);
+  assert.equal(repo.impact.schema, false);
+  assert.equal(repo.schemaPending, false);
+  f.state.failure = "install";
+  await assert.rejects(worker.update(target), /Retry update/);
+  assert.equal(f.head(), target);
+  assert.deepEqual(f.state.calls, ["worker:stop", "install"]);
+  assert.equal(f.record().pending.role, "worker");
+  f.state.failure = "";
+  const retry = launch();
+  assert.equal((await retry.controller.repoStatus()).updateTarget, target);
+  await retry.update(target);
+  assert.deepEqual(f.state.calls, ["worker:stop", "install", "install", "worker:start"]);
+  assert.equal(f.record().pending, null);
+  assert.equal(f.record().required, true);
+  await assert.rejects(retry.controller.handleAction("api", "start"), { statusCode: 409 });
+  fs.writeFileSync(path.join(f.checkout, ".env"), "MANAGER_SERVER_ROLE=primary\n");
+  assert.equal((await f.launch().controller.repoStatus()).schemaPending, true);
+});
+
+test("combined updates check the idle worker first, stop it after the API and restart it before the API", async t => {
+  const f = await windowsRollout(t);
+  fs.writeFileSync(path.join(f.checkout, ".env"), "MANAGER_SERVER_ROLE=combined\n");
+  const target = f.publish({ "apps/api/src/server.cjs": "shared implementation\n" });
+  const manager = f.launch();
+  const worker = vm.runInContext("workerManager", manager.context);
+  worker.stop = async () => { f.state.calls.push("worker:stop"); };
+  worker.start = async () => { f.state.calls.push("worker:start"); };
+  worker.assertIdle = async () => { throw new Error("worker still busy"); };
+  await assert.rejects(manager.update(target), /worker still busy/);
+  assert.equal(f.head(), f.from);
+  assert.deepEqual(f.state.calls, []);
+  worker.assertIdle = async () => null;
+  worker.status = async () => ({ running: false, healthy: false });
+  worker.start = async () => { f.state.calls.push("worker:start"); throw new Error("worker unavailable"); };
+  await assert.rejects(manager.update(target), /worker unavailable.*API healthy.*Web healthy/);
+  assert.equal(f.head(), target);
+  assert.deepEqual(f.state.calls, ["web:stop", "api:stop", "worker:stop", "install", "build", "worker:start", "api:start", "web:start"]);
+  f.state.calls.length = 0;
+  worker.start = async () => { f.state.calls.push("worker:start"); };
+  await manager.update(target);
+  assert.deepEqual(f.state.calls, ["worker:start"]);
+  assert.equal(f.record().pending, null);
+});
+
 test("Windows rejects stale confirmations and explicitly replaces a failed migration or build", async t => {
   for (const failure of ["migrate", "build"]) await t.test(failure, async t => {
     const f = await windowsRollout(t);
@@ -437,6 +501,11 @@ test("checkout impact includes the services consuming storage config and the sha
   assert.equal(storage.impact.api, true);
   assert.equal(storage.impact.web, false);
   await repo.fastForward(storage);
+  const workers = await repo.prepare(fixture.publish({ "config/video-workers.cjs": "module.exports = {};\n" }, "Update worker validation"));
+  assert.equal(workers.impact.api, true);
+  assert.equal(workers.impact.web, false);
+  assert.equal(workers.impact.cms, false);
+  await repo.fastForward(workers);
   const lock = await repo.prepare(fixture.publish({ "package-lock.json": "{}\n" }, "Update shared dependencies"));
   assert.equal(lock.rootDependencies, true);
   assert.deepEqual(lock.impact, { manager: false, dependencies: true, schema: false, api: true, web: true,

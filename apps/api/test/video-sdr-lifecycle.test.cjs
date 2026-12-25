@@ -120,7 +120,7 @@ async function fixture(t) {
   const source = await fsp.readFile(path.join(__dirname, "../src/server.cjs"), "utf8");
   const names = [
     "httpError", "runProcess", "withLocalHlsInput", "probeMediaStreams", "probeVideo", "probeContainerColor", "prepareOutputDir", "assertInside", "safePathSegment",
-    "availableVideoSdrFilters", "quarantineStaleSdrMasters", "createDolbySdrMaster", "generateHls", "isHevcCodec",
+    "availableVideoSdrFilters", "quarantineStaleSdrMasters", "derivativeMetadata", "prepareSdrRendition", "createDolbySdrMaster", "generateHls", "isHevcCodec",
     "buildColorContract", "normalizePrimaries", "normalizeTransfer", "normalizeMatrix", "normalizeRange",
     "normalizeColorToken", "extractHdrStaticMetadata", "extractDolbyVisionMetadata", "firstDefined",
     "stringOrNull", "booleanOrFalse", "expectedVideoRange",
@@ -132,7 +132,8 @@ async function fixture(t) {
     "summarizeProbe", "saveVideoProject", "createOrUpdateDirectusRecords", "findMastersByIdentity", "clearDefaultMasters",
     "sha256File", "mediaUrlFromPath", "prettyCodec", "prettyColorSpace", "prettyTransferFunction",
     "defaultCodec", "defaultColorSpace", "defaultTransferFunction", "defaultLabel", "handleUpload", "handleUploadNow",
-    "resolveVideoUploadProject", "replacementMaster", "handleVideoUploadProjects", "identifyPairedSources", "inspectCompanionSdr", "saveCompanionSdr", "moveSourceFile",
+    "resolveVideoUploadProject", "replacementMaster", "handleVideoUploadProjects", "identifyPairedSources", "assignPairedSources", "companionMetadata", "inspectCompanionSdr", "prepareCompanion", "saveCompanionSdr",
+    "prepareVideoPrimary", "applyImfDelivery", "moveSourceFile",
     "normalizeUpload", "parseTags", "parseBoolean", "parseNullableInteger", "parseDecimal", "validateSlug"
   ];
   const declarations = names.map(name => {
@@ -156,7 +157,8 @@ async function fixture(t) {
     videoUploads: { reserveLegacy: async () => () => {} }, MAX_LEGACY_UPLOAD_BYTES: 20 * 1024 * 1024,
     resourceLimits: require("../../../config/resource-profile.cjs").resolveResourceProfile({}),
     mediaContext: new (require("node:async_hooks").AsyncLocalStorage)(),
-    mediaThreadArgs: require("../src/resource-io.cjs").mediaThreadArgs, Buffer,
+    mediaThreadArgs: require("../src/resource-io.cjs").mediaThreadArgs,
+    mediaInputArgs: require("../src/resource-io.cjs").mediaInputArgs, Buffer,
     HDR_MASTER_TYPES: new Set(["hdr10", "hlg", "dolby_vision"]),
     MASTER_TYPES: new Set(["sdr", "hdr10", "hlg", "dolby_vision", "custom"]),
     SOURCE_KINDS: new Set(["embedded", "master_package", "hls_package"]),
@@ -164,6 +166,7 @@ async function fixture(t) {
     COLOR_REQUIRED_FIELDS: ["colorPrimaries", "colorTransfer", "matrixCoefficients", "colorRange", "pixelFormat", "bitDepth", "chromaLocation"],
     directusLogin: async () => "fixture-token",
     directusUploadFile: async () => null,
+    videoWorkers: require("../src/video-workers.cjs").createVideoWorkers({ env: {}, root }),
     videoStorage: require("../src/video-storage.cjs").createVideoStorage({ mediaRoot: root }),
     findProjectBySlug: async () => { throw new Error("Derivative must reuse the existing project"); },
     directusRequest: async (url, token, options) => {
@@ -325,6 +328,35 @@ test("HLS package input produces SDR and preserves an existing default unless no
   assert.equal(second.master.is_default, true);
   assert.equal(masters.filter(master => master.is_default).length, 1);
   assert.ok(!(await fsp.readdir(sourceDir)).some(name => name.startsWith(".hls-read-")));
+});
+
+test("AES-128 HLS with a local key decodes on the primary and worker without enabling network input", async t => {
+  const { api, root } = await fixture(t);
+  const key = crypto.randomBytes(16);
+  const playlist = path.join(root, "media.m3u8");
+  for (const name of ["local.ts", "local.key"]) await fsp.writeFile(path.join(root, name), key);
+  await fsp.writeFile(path.join(root, "info"), "local.ts\nlocal.ts\n");
+  await execFile(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=96x64:r=6:d=1",
+    "-c:v", "libx264", "-f", "hls", "-hls_playlist_type", "vod", "-hls_key_info_file", "info", "media.m3u8"], { cwd: root });
+  const text = await fsp.readFile(playlist, "utf8");
+  assert.match(text, /METHOD=AES-128,URI="local.ts"/);
+  const decode = () => api.withLocalHlsInput(playlist, async input => {
+    const { stdout } = await api.runProcess(ffmpeg, ["-v", "error", "-i", path.basename(input),
+      "-frames:v", "6", "-f", "framemd5", "pipe:1"], { cwd: root });
+    return stdout.split("\n").filter(line => line.startsWith("0,"));
+  });
+  const frames = await decode();
+  assert.equal(frames.length, 6);
+  const worker = operation => api.mediaContext.run({ workerRoot: root }, operation);
+  for (const uri of ["local.ts", "local.key?v=2"]) {
+    await fsp.writeFile(playlist, text.replace("local.ts", uri));
+    assert.equal((await worker(() => api.probeVideo(playlist))).codec_name, "h264");
+    assert.deepEqual(await worker(decode), frames);
+    assert.deepEqual(await decode(), frames);
+  }
+  await fsp.writeFile(playlist, text.replace("local.ts", "https://example.invalid/external.key"));
+  await assert.rejects(worker(decode), /must use local files/);
+  assert.ok(!(await fsp.readdir(root)).some(file => file.startsWith(".hls-read-")));
 });
 
 test("copied HLS retains external audio groups, fixes variant declarations and rejects missing media", async t => {

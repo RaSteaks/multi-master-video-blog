@@ -145,6 +145,19 @@ def project(scene, point):
     return p.x, 1 - p.y
 
 
+def depths(scene, room):
+    """Axial distances in metres, not slant distances to off-axis props."""
+    camera = matrix(scene.camera).inverted()
+    key = {"gallery": "frame0", "cinema": "screen", "journal": "paper", "lab": "screen", "studio": "iris"}[room]
+    plane = next(o for o in scene.objects if o.get("anchor") == key and not o.get("retired"))
+    point = matrix(plane).translation if plane.type == 'EMPTY' else matrix(plane) @ plane.data.vertices[0].co
+    stage = round(-(camera @ point).z, 3)
+    # The journal has one flat plate. The lab chassis must move with its glass.
+    prop = {"gallery": "悬挑坐板", "cinema": "放映机总成", "studio": "椅垫"}.get(room)
+    foreground = round(-(camera @ matrix(scene.objects[prop]).translation).z, 3) if prop else stage
+    return dict(stage=stage, foreground=foreground)
+
+
 def add(name, data, location):
     obj = bpy.data.objects.new(name, data)
     bpy.context.scene.collection.objects.link(obj)
@@ -295,8 +308,12 @@ def illuminate(scene, index):
 
 def print_material(index, negative=False):
     """The source's four packed landscape studies are also used as small prints."""
+    name = ("负片" if negative else "相纸") + f" · {index}"
+    # The prepared master keeps all four prints but drops unused source mats.
+    if name in bpy.data.materials:
+        return bpy.data.materials[name]
     mat = material(f"山海习作 · {index}").copy()
-    mat.name = ("负片" if negative else "相纸") + f" · {index}"
+    mat.name = name
     inputs = shader(mat).inputs
     inputs["Emission Strength"].default_value = 0
     if negative:

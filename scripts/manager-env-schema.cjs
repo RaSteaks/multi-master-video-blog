@@ -1,5 +1,8 @@
 const path = require("node:path");
 const { resolveResourceProfile } = require("../config/resource-profile.cjs");
+const { videoWorkerOrigins } = require("../config/video-workers.cjs");
+const { validToken } = require("../apps/api/src/video-worker-protocol.cjs");
+const { isIP } = require("node:net");
 const { contentStorageConfig } = require("../config/storage.cjs");
 const { invalid } = require("./manager-env-store.cjs");
 
@@ -37,7 +40,7 @@ function convertUnits(value, factor, display = false) {
   return integer + "." + digits;
 }
 
-const catalog = { api: [], cms: [], web: [], resources: [], manager: [] };
+const catalog = { api: [], cms: [], web: [], resources: [], manager: [], worker: [] };
 const port = { max: 65535 };
 const required = { clearable: false };
 const build = { rebuild: true };
@@ -108,6 +111,31 @@ for (const [file, prefix] of [["cms", "STORAGE_OSS_"], ["api", "VIDEO_OSS_"]]) {
     [prefix + "SECRET", "secret", "", "访问密钥 / Access key secret"]
   ]);
 }
+group(["worker"], "视频处理节点 / Video Worker", [
+  ["VIDEO_WORKER_TOKEN", "secret", "", "节点专用令牌 / Worker token", required],
+  ["VIDEO_WORKER_ROOT", "path", "", "独立临时目录（绝对路径） / Private work directory", required],
+  ["FFMPEG_PATH", "path", "", "FFmpeg 可执行文件 / FFmpeg path", required],
+  ["FFPROBE_PATH", "path", "", "FFprobe 可执行文件 / FFprobe path", required],
+  ["VIDEO_WORKER_HOST", "string", "127.0.0.1", "监听地址 / Bind address"],
+  ["VIDEO_WORKER_PORT", "integer", 8061, "节点端口 / Worker port", port],
+  ["VIDEO_WORKER_TLS_CERT", "path", "", "HTTPS 证书路径 / TLS certificate"],
+  ["VIDEO_WORKER_TLS_KEY", "path", "", "HTTPS 私钥路径 / TLS key path"]
+]);
+group(["worker"], "处理限制 / Worker limits", [
+  ["VIDEO_WORKER_CONCURRENCY", "integer", 1, "并行任务数 / Concurrent jobs", { max: 32 }],
+  ["VIDEO_WORKER_MAX_BYTES", "bytes", 8 * GiB, "单任务接收上限 / Input limit"],
+  ["VIDEO_WORKER_MAX_OUTPUT_BYTES", "bytes", 24 * GiB, "单任务回传上限 / Output limit"],
+  ["VIDEO_WORKER_TIMEOUT_MS", "duration", 21600000, "任务总时限 / Job timeout", { min: 1000, max: 2147483647 }],
+  ["VIDEO_PROCESS_TIMEOUT_MS", "duration", 3600000, "单次处理时限 / FFmpeg timeout", { max: 2147483647 }],
+  ["VIDEO_SDR_PROCESS_TIMEOUT_MS", "duration", 3600000, "SDR 处理时限 / SDR timeout", { max: 2147483647 }],
+  ["FFMPEG_THREADS", "integer", 0, "编解码线程，0 自动 / Codec threads", zero]
+]);
+group(["api"], "视频处理服务器 / Video workers", [
+  ["VIDEO_WORKER_ORIGINS", "string", "", "允许的处理服务器地址，逗号分隔 / Allowed worker origins"],
+  ["VIDEO_REMOTE_CONCURRENCY", "integer", 2, "主站同时处理的远程任务 / Concurrent remote jobs", { max: 32 }],
+  ["VIDEO_WORKER_TIMEOUT_MS", "duration", 21600000, "远程处理总时限 / Worker timeout", { min: 1000, max: 2147483647 }],
+  ["VIDEO_WORKER_MAX_OUTPUT_BYTES", "bytes", 24 * GiB, "单任务回传上限 / Worker output per job"]
+]);
 group(["api"], "上传限制 / Upload limits", [
   ["VIDEO_UPLOAD_MAX_BYTES", "bytes", 8 * GiB, "单次视频续传 / Resumable video"],
   ["VIDEO_UPLOAD_QUOTA_BYTES", "bytes", 20 * GiB, "续传总配额 / Total quota"],
@@ -264,6 +292,8 @@ group(["manager"], "管理器 / Manager", [
   ["MANAGER_USER", "string", "admin", "旧版账号 / Legacy username"],
   ["MANAGER_PASSWORD", "secret", "", "旧版密码 / Legacy password", required],
   ["MANAGER_WEB_MODE", "enum", "development", "Windows 前端模式 / Web mode", { choices: ["development", "production"] }],
+  ["MANAGER_SERVER_ROLE", "enum", "primary", "服务器角色（在服务面板切换） / Server role",
+    { choices: ["primary", "worker", "combined"], readOnly: true }],
   ["WEB_MODE", "enum", "development", "旧版前端模式 / Legacy mode", { choices: ["development", "production"] }],
   ["MANAGER_POSTGRES_UNIT", "string", "postgresql@17-main.service", "数据库单元 / PostgreSQL unit"],
   ["MANAGER_SYSTEMD_UNIT", "string", "video-blog-manager.service", "管理器单元 / Manager unit"],
@@ -325,6 +355,9 @@ function validate(file, values, keys, shared = {}) {
       const url = URL.parse(value);
       if (!url || !["http:", "https:"].includes(url.protocol) || url.username || url.password) throw invalid(key + " 请填写不含账号密码的 HTTP(S) 地址。");
     }
+    if (key === "VIDEO_WORKER_ORIGINS") {
+      try { videoWorkerOrigins(value); } catch (error) { throw invalid(error.message); }
+    }
     if (key === "VIDEO_NAS_ROOT" && !path.isAbsolute(value)) throw invalid(key + " 必须为绝对路径。");
     if (key === "MANAGER_BASE_PATH" && !/^\/[a-zA-Z0-9_/-]*$/.test(value)) throw invalid(key + " 必须为站内路径。");
     if (key.endsWith("_UNIT") && !/^[a-zA-Z0-9][a-zA-Z0-9_.@-]*\.service$/.test(value)) throw invalid(key + " 必须为 service 单元名。");
@@ -335,6 +368,21 @@ function validate(file, values, keys, shared = {}) {
     }
   }
   if (file === "manager") return;
+  if (file === "worker") {
+    if (!validToken(env.VIDEO_WORKER_TOKEN)) throw invalid("请填写 32–256 位独立节点令牌，仅限字母、数字、下划线和短横线。");
+    for (const key of ["VIDEO_WORKER_ROOT", "FFMPEG_PATH", "FFPROBE_PATH", "VIDEO_WORKER_TLS_CERT", "VIDEO_WORKER_TLS_KEY"]) {
+      if (!env[key] && key.startsWith("VIDEO_WORKER_TLS_")) continue;
+      if (!env[key] || !path.isAbsolute(env[key])) throw invalid(key + " 必须使用绝对路径。");
+    }
+    const host = env.VIDEO_WORKER_HOST || "127.0.0.1";
+    if (!isIP(host) && host !== "localhost") throw invalid("请使用本机 IP 地址或 localhost。");
+    if (Boolean(env.VIDEO_WORKER_TLS_CERT) !== Boolean(env.VIDEO_WORKER_TLS_KEY)
+        || (!["127.0.0.1", "::1", "localhost"].includes(host) && !env.VIDEO_WORKER_TLS_CERT)) {
+      throw invalid("请配对填写 HTTPS 证书和私钥路径。非回环地址必须使用 HTTPS。");
+    }
+    if ([3000, 8055, 8060, 8070].includes(Number(env.VIDEO_WORKER_PORT))) throw invalid("节点端口与主站或 Manager 的默认端口冲突。");
+    return;
+  }
   // Directus itself checks for these settings before opening its connection.
   // The Manager's own database probe supplies defaults that Directus doesn't.
   if (file === "cms" && env.DB_CLIENT && keys.some(key => /^DB_(CLIENT|FILENAME|HOST|PORT|DATABASE|USER|CONNECTION_STRING)$/.test(key))) {

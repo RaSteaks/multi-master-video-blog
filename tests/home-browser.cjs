@@ -145,6 +145,9 @@ async function main() {
     assert.equal(await page.locator("#laboratory [data-stage]").evaluate(stage => stage.inert), true,
       "Offscreen rooms do not accept keyboard input.");
     assert.equal(await page.locator('#laboratory picture').count(), 0, "The lab does not preload on the home screen.");
+    assert.equal(await page.locator("[data-exhibition] [data-stage]:visible").count(), 0,
+      "The pinned exhibition stays behind the profile and contact strip before scrolling.");
+    assert.equal(await page.locator('#journal [data-paper] a[aria-current="true"]').getAttribute("href"), "/posts/fixture-post");
     assert.equal(await page.locator("#cinema button").count(), 0, "A single film has no switching controls.");
     pass("home collections follow the exhibition order and the laboratory links to all projects");
 

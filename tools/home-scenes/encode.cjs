@@ -5,7 +5,11 @@ const path = require("node:path");
 const sharp = require("sharp");
 
 const build = path.join(__dirname, "build/final");
-const home = path.resolve(__dirname, "../../apps/web/public/home");
+// Use a full sibling tree for a coordinated retake. Both the encoders and
+// the read-back checks resolve /home/... against this same copy.
+const home = process.env.HOME_SCENES_STAGE === "1"
+  ? path.join(__dirname, "build/staging/home")
+  : path.resolve(__dirname, "../../apps/web/public/home");
 const rooms = ["gallery", "cinema", "journal", "lab", "studio"];
 const widths = [1280, 1920, 2560];
 
@@ -28,7 +32,7 @@ async function prepareImage(file, kind) {
     for (let i = 0; i < light.length; i++) alpha[i] = Math.min(255, Math.round(255 * light[i] / white));
     return sharp(alpha, { raw: { width, height, channels: 1 } });
   }
-  // The cone was rendered on black. Recover straight RGB and alpha so
+  // The shaft was rendered on black. Recover straight RGB and alpha so
   // the volume can fade independently with ordinary source-over blending.
   const rgba = Buffer.alloc(width * height * 4, 255);
   const rgb = await sharp(file).removeAlpha().raw().toBuffer();
@@ -81,13 +85,21 @@ async function encode(room, stem, kind) {
   // Mitchell for this plate and reserve a little more precision to keep
   // the decoded window highlights within the sRGB headroom.
   const morning = room === "studio" && stem === "morning";
-  const avifQuality = morning ? { 1280: 60, 1920: 68, 2560: 70 } : { 1280: 56, 1920: 64, 2560: 70 };
-  const webpQuality = morning ? { 1280: 79, 1920: 84, 2560: 86 } : { 1280: 79, 1920: 83, 2560: 83 };
+  // Keep the one-pixel channel traces and brass graduations chroma-sharp in
+  // the two lit exposures. The shaft and masks need no extra colour bits.
+  const instruments = room === "cinema" && /^(beam|house)(-projector)?$/.test(stem);
+  const quality = {
+    default: { avif: [56, 64, 70], webp: [79, 83, 83] },
+    morning: { avif: [60, 68, 70], webp: [79, 84, 86] },
+    instruments: { avif: [66, 74, 80], webp: [84, 86, 88] },
+  };
+  const standard = morning ? quality.morning : quality.default;
+  const channels = instruments ? quality.instruments : standard;
   // Chroma subsampling on the narrow signal plates otherwise shifts the
   // shared dark blue seam. Test the decoded result, including WebP fallback.
   const labQuality = { night: [84, 84, 84], signal: [91, 91, 83] };
   const files = {};
-  for (const width of widths) {
+  for (const [index, width] of widths.entries()) {
     const base = path.join(home, room, stem + "-" + width);
     // The site can be serving the old set during a retake. Finish both
     // codecs outside public/ before replacing either file.
@@ -96,8 +108,8 @@ async function encode(room, stem, kind) {
     const kernel = morning ? sharp.kernel.mitchell : sharp.kernel.lanczos3;
     const resized = mask ? await whiteMask(image, width) : image.clone().resize({ width, kernel });
     await Promise.all([
-      resized.clone().avif({ quality: avifQuality[width], effort: 5, chromaSubsampling: "4:2:0" }).toFile(output + ".avif"),
-      resized.clone().webp({ quality: labQuality[stem]?.[widths.indexOf(width)] ?? webpQuality[width], alphaQuality: mask ? 70 : 90,
+      resized.clone().avif({ quality: channels.avif[index], effort: 5, chromaSubsampling: instruments ? "4:4:4" : "4:2:0" }).toFile(output + ".avif"),
+      resized.clone().webp({ quality: labQuality[stem]?.[index] ?? channels.webp[index], alphaQuality: mask ? 70 : 90,
         exact: mask, effort: 5 }).toFile(output + ".webp"),
     ]);
     for (const ext of [".avif", ".webp"]) fs.renameSync(output + ext, base + ext);
@@ -140,21 +152,21 @@ async function seam(scene) {
 
 async function run() {
   const selected = new Set(process.argv.slice(2));
-  const labOnly = selected.size === 1 && selected.has("lab");
   const target = path.join(home, "scenes.json");
   const manifest = selected.size ? JSON.parse(fs.readFileSync(target, "utf8")) : {};
-  if (selected.size && !labOnly) {
-    const known = new Set(rooms.flatMap(room => Object.keys(manifest[room].files).map(stem => room + "/" + stem)));
+  if (selected.size) {
+    const known = new Set(rooms.flatMap(room => [room, ...Object.keys(manifest[room].files).map(stem => room + "/" + stem)]));
     for (const key of selected) assert(known.has(key), "Unknown room/layer " + key);
-  } else {
+  }
+  if (!selected.size || selected.has("lab")) {
     execFileSync(process.execPath, [path.join(__dirname, "monitor.cjs")], { stdio: "inherit" });
   }
   for (const room of rooms) {
-    if (labOnly && room !== "lab") continue;
-    const partial = selected.size && !labOnly;
+    const partial = selected.size && !selected.has(room);
     if (partial && !Object.keys(manifest[room].files).some(stem => selected.has(room + "/" + stem))) continue;
     fs.mkdirSync(path.join(home, room), { recursive: true });
     const record = JSON.parse(fs.readFileSync(path.join(build, room, "scene.json"), "utf8"));
+    assert(record.depth, room + " needs current camera depths. Render the complete room.");
     const scene = partial ? manifest[room] : record;
     if (partial) {
       // Compare the published representation: Blender's -0.0 is written

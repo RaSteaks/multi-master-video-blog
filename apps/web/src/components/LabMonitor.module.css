@@ -1,10 +1,10 @@
 .laboratory { color: #f1f5f9; }
-.laboratory [data-stage] { height: 100svh; }
+.laboratory [data-stage] { height: 100dvh; }
 .laboratory [data-stage] > header { padding-bottom: 0; }
 .laboratory header h2 { line-height: 1.28; font-size: clamp(1.6rem, min(3.2vw, 5.6svh), 3.8rem); }
 .laboratory header a { text-shadow: 0 1px 4px #060c14, 0 0 12px #060c14; }
 @media (prefers-reduced-motion: no-preference) {
-  .laboratory { --rest: 28svh; --stay: 44svh; --leave: 100svh; }
+  .laboratory { --rest: 130svh; --stay: 44svh; --leave: 100svh; }
 }
 
 .bench {
@@ -35,11 +35,11 @@
     translate: none;
   }
 }
-.bench [data-state] > picture {
+.laboratory[data-zoom] .bench [data-state] > picture {
   transform-origin: 63.9% 46%;
   transform: translate(var(--pan-x, 0px), var(--pan-y, 0px)) scale(var(--wall-zoom, 1));
 }
-.bench [data-state] > picture:last-of-type {
+.laboratory[data-zoom] .bench [data-state] > picture:last-of-type {
   transform: translate(var(--pan-x, 0px), var(--pan-y, 0px)) scale(var(--zoom, 1));
 }
 .bench > canvas {
@@ -143,7 +143,6 @@
 .choices button:is(:focus-visible, :hover) span:last-child { text-decoration: underline; text-underline-offset: .24em; }
 @media (prefers-reduced-motion: no-preference) {
   .picture { animation: tune .26s ease-out; }
-  .action { transition: background .18s; }
   .action span { transition: transform .18s ease-out; }
   .action:hover span { transform: translateX(3px); }
 }

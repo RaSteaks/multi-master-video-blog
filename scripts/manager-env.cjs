@@ -74,7 +74,8 @@ async function mediaActivity(token, request = fetch) {
   } catch { return null; } // Unavailable is never equivalent to idle.
 }
 
-function createEnvManager({ files, processEnv, activity = mediaActivity, checkBuild, restart, appLaunchBlockReason }) {
+function createEnvManager({ files, processEnv, activity = mediaActivity, checkBuild, restart, appLaunchBlockReason,
+  workerIdle, checkWorkerSettings }) {
   async function read(file) {
     const current = await files.open(file);
     current.shared = {};
@@ -135,7 +136,8 @@ function createEnvManager({ files, processEnv, activity = mediaActivity, checkBu
     // Local launchers merge inherited variables last. A required sibling
     // setting (e.g. the DB host) may be injected instead of present on disk.
     const effective = source.systemd ? next.values : new Map([...next.values, ...Object.entries(processEnv)]);
-    validate(file, effective, keys, current.shared);
+    validate(file, effective, file === "worker" ? [...fields.keys()] : keys, current.shared);
+    if (file === "worker") await checkWorkerSettings?.(effective);
     const action = impact(file, keys, source.consumers);
     const apply = saving && payload.apply === true;
     let manual = "";
@@ -150,6 +152,10 @@ function createEnvManager({ files, processEnv, activity = mediaActivity, checkBu
       manual = await appLaunchBlockReason?.() || "";
     }
     if (apply && manual) throw conflict(manual);
+    // Don't rewrite the node's credentials or attempt recovery while it
+    // is processing a job. An initially stopped node must stay stopped
+    // if the first launch fails and its configuration is rolled back.
+    const restartWorker = file === "worker" && apply && await workerIdle?.();
     let jobs, api, token;
     const busy = counts => !counts || counts.active || counts.pending || counts.writes;
     if (!manual && action.services.includes("api") && (!saving || apply)) {
@@ -193,10 +199,12 @@ function createEnvManager({ files, processEnv, activity = mediaActivity, checkBu
         }
         const unhealthy = [];
         for (const service of attempted) {
+          if (service === "worker" && !restartWorker) continue;
           try { await restart(service, action.rebuild && service === "web", serviceValues(service, parsed), keys); }
           catch { unhealthy.push(service); }
         }
         if (unhealthy.length) throw new Error(failed + "，文件已还原，以下服务恢复失败：" + unhealthy.join(", ") + "。" + audit);
+        if (file === "worker" && !restartWorker) throw new Error(failed + "。已还原旧配置，请检查节点日志。" + audit);
         throw new Error(failed + "。已自动还原旧配置并重启，恢复检查通过。" + audit);
       }
       return { message: "已保存并应用，健康检查通过。" + audit };

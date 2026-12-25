@@ -10,7 +10,9 @@ from pathlib import Path
 import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from standards import HERE, ROOT, ROOMS, activate, camera_info, configure, devices, graph, illuminate, projected_anchors
+from standards import HERE, ROOT, ROOMS, activate, camera_info, configure, depths, devices, graph, illuminate, projected_anchors
+
+RETAKE_SOURCE = ROOT / "docs/blog.pre-cinema-rebuild.blend"
 
 
 def prepare(scene, room):
@@ -19,7 +21,8 @@ def prepare(scene, room):
         if ROOM not in scene.collection.children:
             build(scene)
         return
-    if "states" not in scene:
+    retake = room in ("cinema", "journal") and Path(bpy.data.filepath) == RETAKE_SOURCE
+    if "states" not in scene or retake:
         configure(scene, room)
         module = importlib.import_module("rooms." + room)
         module.build(scene)
@@ -29,6 +32,16 @@ def prepare(scene, room):
             if obj.hide_render and obj.type == 'MESH' and "anchor" not in obj:
                 obj.hide_set(True)
         illuminate(scene, -1)
+
+
+def save_retake():
+    if Path(bpy.data.filepath) != RETAKE_SOURCE:
+        raise ValueError("Use docs/blog.pre-cinema-rebuild.blend as the input for --retake")
+    for room in ("cinema", "journal"):
+        prepare(activate(room), room)
+    activate("gallery")
+    bpy.context.preferences.filepaths.save_version = 0
+    bpy.ops.wm.save_as_mainfile(filepath=str(ROOT / "docs/blog.blend"), compress=True, check_existing=False)
 
 
 def save_lab():
@@ -111,7 +124,7 @@ def render(args):
     meta = dict(size=[int(n * scene.render.resolution_percentage / 100)
                       for n in (scene.render.resolution_x, scene.render.resolution_y)],
                 states=states, camera=camera_info(scene), anchors=projected_anchors(scene),
-                layers=layers, masks=masks)
+                depth=depths(scene, room), layers=layers, masks=masks)
     if room == "lab":
         from rooms.lab import export_monitor
         export_monitor(scene, out)
@@ -192,13 +205,18 @@ def render(args):
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--prepare", action="store_true")
+parser.add_argument("--retake", action="store_true", help="Rebuild 02 and 03 from the pre-cinema backup and save the master")
 parser.add_argument("--room", choices=ROOMS)
 parser.add_argument("--quality", choices=("draft", "final"), default="draft")
 parser.add_argument("--only", nargs="+", help="Render selected stems, retaining the existing room manifest")
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
+if args.retake and (args.only or args.prepare or args.room):
+    parser.error("--retake saves both rooms. Use --room separately to render.")
 if args.only and args.prepare:
     parser.error("--only requires --room")
-if args.prepare and args.room == "lab":
+if args.retake:
+    save_retake()
+elif args.prepare and args.room == "lab":
     save_lab()
 elif args.prepare and not args.room:
     save_all()

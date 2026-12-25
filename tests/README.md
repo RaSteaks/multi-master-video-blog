@@ -36,7 +36,7 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 
 | 目录 | 保留的行为覆盖 |
 | --- | --- |
-| `apps/web/src/lib` | 文章/相簿/网站数据解析、作者任务、排序、路由、图片请求、播放器选源/切换、色彩与图形、手势及主题偏好 |
+| `apps/web/src/lib` | 首页定位转场与报纸排位、文章/相簿/网站数据解析、作者任务、排序、路由、图片请求、播放器选源/切换、色彩与图形、手势及主题偏好 |
 | `apps/api/test` | CMS 客户端与认证、资产缓存/预设、HTTP、网站与排序、相簿、胶片分析/清理、归档/对象存储、HLS/IMF/SDR 与来源格式 |
 | `tests/security*.test.cjs` | 权限撤销、上传边界、私有文件隔离、会话及服务故障恢复 |
 | `tests/resources.test.cjs`、`review-regressions.test.cjs`、`media-runtime.test.cjs` | 资源限制、恢复/维护流程、真实媒体进程参数 |
@@ -60,7 +60,7 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 | 首页、列表一致性、路由切换、排序 | `home-browser.cjs`、`list-pages-browser.cjs`、`route-wipe-browser.cjs`、`sort-browser.cjs` |
 | 相簿工作区的保存、会话恢复、草稿创建与返回导航 | `album-workspace-browser.cjs`（无头 WebKit、Firefox） |
 | 首页策展、作者权限、搜索分页、历史导航与会话过期后的草稿恢复、跨区保存、长简介、双图键盘切换、混合排序、下架、设置故障及旧选片兼容 | `home-curation-browser.cjs`（无头 Firefox、WebKit） |
-| 首页五段转场、接缝像素与反向滚动、吸附、作品切换与返回、回光与大图、监看器跨域网页与窄屏排版、0–3 项切换与键盘焦点、静帧像素差、WebGL 投影和工作室四角对位、空闲绘制、减少动态效果、模型中断与无 WebGL | `home-exhibition-browser.cjs`（无头 Firefox、WebKit，支持时验证上下文丢失与恢复。截图和报告在 `test-results/home-exhibition/`） |
+| 首页五段定位转场、双舞台吸顶、接力图对位、全帧差与近黑带、正反向滚动、导航与吸附、0–4 份报纸的叠放与扇形、键盘与触摸选读、返回恢复、回光与大图、监看器跨域网页与窄屏排版、0–3 项切换与键盘焦点、静帧像素差、WebGL 投影和工作室四角对位、空闲绘制、减少动态效果、模型中断与无 WebGL | `home-exhibition-browser.cjs`（无头 Firefox、WebKit，支持时验证上下文丢失与恢复。截图和报告在 `test-results/home-exhibition/`） |
 | 首页选片、头像切换、轮播、撤展、断网恢复、转屏与减少动态效果 | `home-portfolio-browser.cjs`（无头 Firefox、WebKit） |
 | 作者登录、任务托盘、创建菜单 | `author-session-browser.cjs`、`author-tray-browser.cjs`、`create-menu-browser.cjs` |
 | 旧浏览器详情页、列表卡片、布局说明及 3D 场景全屏 | `browser-compatibility.cjs`（无头 Firefox 和 WebKit，桌面和触屏窄视口；在系统临时目录构建并自动清理，失败日志输出到终端，无截图） |
@@ -71,6 +71,7 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 | 页面工具、沉浸播放、HDR/SDR 切换 | `phase6-browser.cjs`（需 FFmpeg） |
 | 首页生产缓存、失效重验证与非安全来源剪贴板 | `phase6-cache.cjs`（包含生产构建） |
 | Manager 登录、配置、仓库、任务与更新 | `manager-login-browser.cjs`、`manager-config-browser.cjs`、`manager-repo-browser.cjs`、`manager-tasks-browser.cjs`、`manager-update-browser.cjs` |
+| Manager 节点与双模式 | `manager-worker-browser.cjs`，默认无头 WebKit，设置 `MANAGER_BROWSER=firefox` 改用无头 Firefox。需要与下方节点测试相同的 FFmpeg、FFprobe、Vulkan 和 P8.4 样片。实际启动节点和 API，模拟 Windows 任务计划与其余主站服务。报告在 `test-results/manager-worker/` |
 | 本地 OSS 协议与内容存储 | `content-storage-integration.cjs`，也可用 `npm run test:content-storage` |
 
 `phase6-browser.cjs` 从 P8.4 样片生成真实 HLS，通过 `/media/` 解码完整播放清单和分片，并核对清单、初始化段和 Range 响应。
@@ -85,12 +86,15 @@ SHA-256 为 `41cc5f00b7318627f83a67ef8be08aca65a26e6d39d265a6079717e520d6e096`�
 
 上述流程自行创建隔离 fixture。以下检查需要额外准备：
 
+- 通过 `pwsh -NoProfile -NonInteractive -File tests/manager-startup.ps1` 检查 Windows 自启脚本。使用模拟的系统任务与身份，不注册本机任务。实际开机和服务账户对设备的访问仍需在目标主机确认。
+
 - `node tests/article-reading-modes-browser.cjs` 使用隔离 CMS 和生产构建，在无头 WebKit 与 Firefox 验证阅读语言、导航位置、折叠、打印和作者预览。截图与报告保存在 `test-results/article-reading-modes/`。
 - `article-editor-browser.cjs`：已有测试用 Web 服务时，可由 `ARTICLE_EDITOR_BASE_URL` 指定地址。加 `--fixture` 会构建生产版并启动隔离的 Web、API 和临时 CMS，验证文件夹配图、共享原图链接和代码示例的草稿回读，以及脚注定位和长文编辑的后台附件索引。图库用例覆盖游标翻页、改名原图跨页置顶、服务端撤销令牌时清除预览，以及只改文字后保留页码。
 - `motion-panels-browser.cjs`：使用测试用 Web 服务，地址可由 `MOTION_TEST_URL` 指定。
 - `npm run test:cms-security` 使用临时 SQLite 和真实 Directus，覆盖新旧 CMS 的 Bilibili 保存、首个版本被拒时的回滚、换源、默认版本、封面图库和权限。
   运行 `HOLD_FIXTURE=1 npm run test:cms-security`，等测试站点就绪后在另一终端运行 `node tests/security-browser.cjs`，
   可用无头 WebKit 检查长文件名布局、换图、图库翻页、鉴权失败后清除预览、保存后匹配封面和相簿管理。浏览器测试会在临时库写入草稿，每次使用新建的测试库。
+- `node tests/video-worker-browser.cjs` 使用单独的主站和处理服务，主站没有可用的 FFmpeg。覆盖登记和移除、离线排队、取消被拒后继续查询、特殊文件名、断线免重传、NAS、HLS、HLG、Dolby Vision P8.4 以及 RGB IMF。需要配置匹配的 `FFMPEG_PATH` 与 `FFPROBE_PATH`、可运行的 Vulkan/libplacebo 以及 `apps/api/test/fixtures/README.md` 中的 P8.4 样片。使用无头 WebKit 和 Firefox，在视频上传测试端口之外还使用 18068。另设 `VIDEO_TEST_OSS=true` 可运行本地模拟 OSS。报告与截图保存在 `test-results/video-worker/`。
 - `node tests/video-upload-browser.cjs` 使用 1 MiB 的测试封面上限，验证超限拦截、创建任务被拒后保留表单、弱网恢复、反向关联为空时的版本读取、资料编辑、Bilibili 换源、指定文件替换和默认版本切换。
 - `node scripts/test-liquid-fluid-webgl.cjs`：隔离 Firefox WebGL 检查，对照工作区与 HEAD；
   结果保存在命令输出标明的临时目录。

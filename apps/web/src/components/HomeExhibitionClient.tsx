@@ -3,10 +3,11 @@
 import Image from "next/image";
 import {
   useEffect, useEffectEvent, useLayoutEffect, useRef, useState,
-  type MouseEvent, type PointerEvent, type ReactNode, type RefObject, type WheelEvent,
+  type CSSProperties, type MouseEvent, type PointerEvent, type ReactNode, type RefObject, type WheelEvent,
 } from "react";
 import { HOME_LIMITS } from "../../../../shared/home-curation.cjs";
 import type { ContactFrame } from "@/lib/contact-sheet";
+import { paperPose } from "@/lib/match-cut";
 import { portfolioImage } from "@/lib/home-portfolio";
 import { readPortfolioFeed } from "@/lib/portfolio-playback";
 import scenes from "../../public/home/scenes.json";
@@ -19,24 +20,27 @@ type Work = { title: string; href: string; cover: string | null };
 
 // The server renders the section and its heading outside the streamed stage.
 // Listen on that section so a PageDown landing and its header links work too.
-function useWorkKeys(stage: RefObject<HTMLElement | null>, count: number, move: (step: number) => void) {
+function useWorkKeys(stage: RefObject<HTMLElement | null>, count: number, move: (step: number) => void, close?: () => void) {
+  const onClose = useEffectEvent(() => close?.());
   const onMove = useEffectEvent(move);
+  const dismissible = Boolean(close);
   useEffect(() => {
     if (count < 2) return;
     const room = stage.current?.closest("section");
     if (!room) return;
     function keyDown(event: KeyboardEvent) {
       if (stage.current?.closest("[inert]")) return;
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && !(dismissible && event.key === "Escape")) return;
       if (event.defaultPrevented || event.isComposing || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
       if (event.target instanceof HTMLElement && (event.target.isContentEditable ||
         event.target.closest("input, textarea, select, [role=slider]"))) return;
       event.preventDefault();
-      onMove(event.key === "ArrowLeft" ? -1 : 1);
+      if (event.key === "Escape") onClose();
+      else onMove(event.key === "ArrowLeft" ? -1 : 1);
     }
     room.addEventListener("keydown", keyDown);
     return () => room.removeEventListener("keydown", keyDown);
-  }, [stage, count]);
+  }, [stage, count, dismissible]);
 }
 
 export function WorkControls({ index, count, unit, move, children }: {
@@ -209,6 +213,7 @@ export function Gallery({ albums, fallback = true }: { albums: ContactFrame[]; f
   return <>
     <div ref={room} className={styles.wall} {...gestures}>
       <ExhibitionScene room="gallery" tone={tone}>
+        {!current && <span data-mount="" style={anchor(scenes.gallery.anchors.frame0)} />}
         {current && ([-1, 0, 1] as const).map(step => {
           const box = anchor(scenes.gallery.anchors[`frame${step}`]);
           const photo = photos[(selected + step + photos.length) % photos.length];
@@ -291,7 +296,7 @@ export function useWorkSelection(items: Pick<Work, "href">[]) {
     }
   }, [items]);
 
-  // The selected thumbnail, keyed leaf and site preview can all be replaced.
+  // The selected thumbnail and site preview can both be replaced.
   // Keep keyboard input in the room when the focused node disappears.
   useLayoutEffect(() => {
     if (!focusStage.current) return;
@@ -304,7 +309,7 @@ export function useWorkSelection(items: Pick<Work, "href">[]) {
   }
   function move(step: number) {
     const next = (index + step + items.length) % items.length;
-    if (document.activeElement?.closest(`[data-selected], [data-picture], .${styles.leaf}`)) select(next);
+    if (document.activeElement?.closest("[data-selected], [data-picture]")) select(next);
     else setSelected(next);
   }
   useWorkKeys(stage, items.length, move);
@@ -333,12 +338,12 @@ export function ScreeningRoom({ videos }: { videos: (Work & { formats: string })
     <div className={styles.theatre} ref={stage}>
       <ExhibitionScene room="cinema" cover={cover} tone={tone.url === video?.cover ? tone.color : ""}>
         <Reels />
-        {video && <div className={styles.screenAction} style={box}>
-          <IntentLink href={video.href} aria-label={"观看 " + video.title}>
+        <div className={styles.screenAction} style={box}>
+          {video && <IntentLink href={video.href} aria-label={"观看 " + video.title}>
             {video.cover && <Image key={video.cover} data-vt="cover" src={video.cover} fill alt={video.title} unoptimized
               onLoad={event => setTone({ url: video.cover!, color: ambient(event.currentTarget) })} />}
-          </IntentLink>
-        </div>}
+          </IntentLink>}
+        </div>
       </ExhibitionScene>
     </div>
     {video ? <div className={styles.playlist}>
@@ -363,30 +368,81 @@ export function ScreeningRoom({ videos }: { videos: (Work & { formats: string })
   </>;
 }
 
-export function ReadingDesk({ posts }: { posts: (Work & { excerpt: string; meta: string })[] }) {
-  const { stage, index, select, move } = useWorkSelection(posts);
-  const post = posts[index];
-  if (!post) return <p className={styles.empty}>暂无文章</p>;
-  return <div className={styles.book}>
-    <div className={styles.reading} ref={stage}>
-      <div className={styles.leaf} key={post.href}>
-        <IntentLink href={post.href} aria-label={"阅读 " + post.title}>
-          {post.cover && <Image src={post.cover} alt="" width={720} height={405} unoptimized data-vt="cover" />}
-          <span>{post.meta}</span>
-          <h3 data-vt="title">{post.title}</h3>
-          <p>{post.excerpt}</p>
-        </IntentLink>
+type Issue = Work & { date: string | null; minutes: number; excerpt: string; body: string };
+
+export function ReadingDesk({ posts }: { posts: Issue[] }) {
+  const desk = useRef<HTMLDivElement>(null);
+  const [choice, setChoice] = useState<string | null>(null);
+  const focusPaper = useRef(false);
+  const index = Math.max(0, posts.findIndex(post => post.href === choice));
+  const selected = posts.length === 1 || posts[index]?.href === choice ? index : null;
+  const current = posts[index];
+
+  useLayoutEffect(() => {
+    const saved = history.state?.homeExhibit;
+    if (saved?.path === location.href && saved.room === "journal" && posts.some(post => post.href === saved.href)) {
+      setChoice(saved.href);
+    }
+  }, [posts]);
+
+  function choose(next: number | null) {
+    focusPaper.current = true;
+    setChoice(next === null ? null : posts[next].href);
+  }
+  function move(step: number) {
+    choose((index + step + posts.length) % posts.length);
+  }
+  useWorkKeys(desk, posts.length, move, () => choose(null));
+  const gestures = useWorkGestures(posts.length, move);
+  useLayoutEffect(() => {
+    if (!focusPaper.current) return;
+    focusPaper.current = false;
+    desk.current?.querySelector<HTMLElement>('[data-front="true"] :is(a,button)')?.focus({ preventScroll: true });
+  }, [selected]);
+
+  return <>
+    <ExhibitionScene room="journal">
+      <div ref={desk} className={styles.desk} style={anchor(scenes.journal.anchors.paper)}
+        data-desk={selected === null ? "stack" : "fan"}
+        onDragStart={event => event.preventDefault()} {...gestures}>
+        {posts.map((post, i) => {
+          const pose = paperPose(posts.length, i, selected, false);
+          const mobile = paperPose(posts.length, i, selected, true);
+          function transform(p: typeof pose) {
+            if (!p.angle) return "none";
+            const offset = p.x * 100 + "%";
+            if (selected !== null || Math.abs(p.x) < .1) return `translate(${offset}, ${p.y * 100}%) rotate(${p.angle}deg)`;
+            // Preserve a whole touch target on short, landscape viewports.
+            const edge = Math.ceil(i / 2) * 50;
+            const x = p.x > 0 ? `max(${edge}px, ${offset})` : `min(-${edge}px, ${offset})`;
+            return `translate(${x}, ${p.y * 100}%) rotate(${p.angle}deg)`;
+          }
+          const active = selected === i;
+          return <article key={post.href} className={styles.paper} data-paper={i} data-selected={active} data-front={index === i} data-right={pose.x > 0}
+            style={{ "--pose": transform(pose), "--mobile-pose": transform(mobile), "--order": pose.order } as CSSProperties}>
+            <div className={styles.sheet}>
+              <div className={styles.print} data-illustrated={Boolean(post.cover)}>
+                <div className={styles.dateline}><time>{post.date}</time><span>约 {post.minutes} 分钟</span></div>
+                <div className={styles.masthead} aria-hidden="true">影像手记</div>
+                <h3 data-vt="title">{post.title}</h3>
+                {post.excerpt && <p>{post.excerpt}</p>}
+                {post.cover && <Image src={post.cover} alt="" width={720} height={405} unoptimized data-vt="cover" />}
+                {post.body && <div className={styles.columns} aria-hidden="true">{post.body}</div>}
+              </div>
+              {active
+                ? <IntentLink href={post.href} aria-current="true" aria-label={"阅读 " + post.title} />
+                : <button type="button" aria-label={"切换到 " + post.title} onClick={() => choose(i)} />}
+            </div>
+          </article>;
+        })}
       </div>
-      <div className={styles.readActions}>
-        <IntentLink href={post.href} aria-label={"阅读全文 " + post.title}>阅读全文 <span aria-hidden="true">→</span></IntentLink>
-        <WorkControls index={index} count={posts.length} unit="篇文章" move={move} />
-      </div>
-    </div>
-    <div className={styles.contents}>
-      <h3>本期文章</h3>
-      {posts.map((item, i) => <WorkChoice key={item.href} work={item} action="阅读" selected={index === i} onSelect={() => select(i)}>
-        <span>{item.title}</span><small>{item.meta}</small>{index === i && <b aria-hidden="true">→</b>}
-      </WorkChoice>)}
-    </div>
-  </div>;
+    </ExhibitionScene>
+    {current ? <div className={styles.readActions}>
+      {selected === null
+        ? <span>选一份报纸，摊开来读</span>
+        : <IntentLink href={current.href} aria-label={"阅读全文 " + current.title}>阅读全文 <span aria-hidden="true">→</span></IntentLink>}
+      <WorkControls index={index} count={posts.length} unit="篇文章" move={move} />
+    </div> : <p className={styles.empty}>暂无文章</p>}
+    {posts.length > 1 && <noscript>{posts.map(post => <a key={post.href} href={post.href}>{post.title}</a>)}</noscript>}
+  </>;
 }

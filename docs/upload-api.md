@@ -60,7 +60,9 @@ resumable uploads. Paths are relative to the public `/api` prefix.
   uploads and Bilibili links use this limit when a cover is selected. Local disk
   is always available. The existing OSS configuration enables `oss` as the default.
   Set `VIDEO_NAS_ROOT` in the API environment to add `nas`. The endpoint never returns
-  mount paths or storage credentials.
+  mount paths or storage credentials. When remote processing is configured it
+  also returns `workers` with `servers` (ID, name and enabled state), `defaultId`
+  and `configured`. Older clients can keep using `targets`.
 - `PUT /uploads/video-sessions/:id` and legacy `POST /uploads/videos` accept the optional
   field `storageTargetId`. New resumable sessions persist the selection. The original,
   HLS, verification report and paired or generated SDR use the selected target. Covers
@@ -74,10 +76,70 @@ filesystem. Do not place other files or symlinks in this directory. With Docker,
 bind-mount this directory into the API container only and set the container path in
 the API environment. Restart the API after configuration changes.
 
-File reception and FFmpeg still run on the API host. NAS outputs go directly to the
+The API always receives the upload. It runs FFmpeg locally unless a remote
+processing server is selected. The API places verified NAS outputs in the
 mounted directory. URLs under `/media/_nas/<slug>/...` keep the same CMS access checks
 and byte-range support. Keep the mount available for existing playback. Successful NAS
 publication releases the receive spool. A missing NAS is never redirected to OSS.
+
+## Remote video processing
+
+See [worker installation, networking and recovery](../deployment/video-worker/README.md).
+Storage and compute are independent. The API operator authorizes a comma-separated
+list of HTTPS origins or loopback tunnels in `VIDEO_WORKER_ORIGINS`. Restart the
+API after changing this allowlist. With no configured nodes the default is local.
+
+The following routes accept the same credentials and session CSRF controls as
+uploads. Browser paths have the `/api` prefix. Use JSON for registration and changes.
+
+- `GET /uploads/video-workers` lists authorized origins, paired IDs and labels.
+- `POST /uploads/video-workers` accepts `{name, origin, token, setDefault}`.
+  The API verifies the authenticated protocol and capabilities before storing
+  the pairing in its private upload directory. No endpoint returns a saved token.
+- `PUT /uploads/video-workers/loopback` lets a combined Manager pair an allowed
+  HTTP loopback worker. Testing the new credential, retaining the existing ID
+  and setting the requested default share one registry write. The authenticated
+  Manager route accepts no destination address or credentials from the browser.
+- `POST /uploads/video-workers/:id/check` checks the worker. The startup test
+  exercises Vulkan with libplacebo. It does not measure GPU throughput.
+- `PUT /uploads/video-workers/:id/token` tests and rotates a credential with
+  `{token}`, preserving the ID used by queued jobs.
+- `PUT /uploads/video-workers/default` selects the default with `{id}`. Use
+  `local` for the primary. `DELETE /uploads/video-workers/:id` removes an
+  unused non-default pairing while leaving its published files intact.
+
+Resumable manifests and legacy multipart uploads accept `processingServerId`
+alongside `storageTargetId`. Only registered IDs and `local` are accepted. The
+stored manifest pins the server for resumed uploads. Bilibili links bypass this
+pipeline. The primary keeps the original bytes and the publishing credentials.
+The worker receives a fixed processing recipe and numbered input files. Loose
+videos with nonportable names get a safe transport name. The original name
+stays in the upload journal for file matching. Package paths must be portable
+because renaming a member could break an IMF or HLS reference. The primary
+rejects unsupported paths before receiving resumable file bytes. It identifies
+IMF sources before dispatch so a failed job can still report `sourceFormat`.
+
+The initial upload checks that the selected worker is reachable. Once the
+primary has the files, a busy node or temporary outage during admission keeps
+the upload queued as `waiting_worker`. The primary retries automatically and
+sends no source bytes until it has a job ID. Queued jobs do not expire.
+Resumable jobs can report `sending`, `remote_processing` and `retrieving` while
+their state is `processing`. On transient polling failures the primary backs
+off and queries the same job within the worker's 15-minute idle window and
+the configured job deadline. Authentication failures and missing jobs end
+that attempt. A lost start response never triggers a second start command.
+
+The primary checks transfer hashes, local playlist references and color
+contracts. A failed import removes only the files created by that attempt.
+Once publication begins, files are retained even if the CMS response is lost.
+When `canRetryProcessing` is true,
+`POST /uploads/video-sessions/:id/retry-processing` requeues the same uploaded
+source on its original node without a new browser upload. It cannot replay
+a completed or ambiguous publication. Each processor has its own queue, with
+up to `VIDEO_REMOTE_CONCURRENCY` distinct remote processors (default 2) per API.
+Local jobs keep their existing resource limits. The primary and worker default
+to a six-hour remote deadline and 24 GiB maximum return size. Calculate space
+for both the original and temporary outputs on each machine.
 
 ## Resumable browser uploads
 
@@ -99,7 +161,7 @@ Paths below are relative to the public `/api` prefix:
 | `GET /uploads/video-sessions/:id/files/:index` | Read the confirmed offset and ordered SHA-256 chunk receipts for re-selection verification. |
 | `PATCH /uploads/video-sessions/:id/files/:index` | Send `application/octet-stream`, decimal `Upload-Offset`, and hex SHA-256 `Upload-Checksum`. An offset conflict returns 409; invalid length/checksum never advances the offset. |
 | `POST /uploads/video-sessions/:id/complete` | Validate that every file is complete and durably enqueue once. Return 202 with the same task on repeated calls, including while processing and after completion. |
-| `POST /uploads/video-sessions/:id/cancel` | Cancel a receiving/available queued session; a worker that already owns it returns 409. Retain staged files until their expiration. |
+| `POST /uploads/video-sessions/:id/cancel` | Cancel a receiving, available queued or retryable failed session. If the processor already owns it, read the current state after HTTP 409. Staged files remain until expiry. |
 
 `fields` contains the same string metadata as the legacy multipart form.
 `files` is an ordered array of `{field, name, size, type, fingerprint}` entries,
@@ -184,7 +246,8 @@ another machine. Reports, screenshots and the browser trace are retained under
 One configuration controls article, album and video storage. Keep the database
 for Directus editing, relations and queries; OSS receives uploaded assets,
 article Markdown and complete content snapshots with file references. Video
-reception, FFmpeg processing and verification stay on the API server.
+reception and publication stay on the API server. FFmpeg processing can run on
+a [registered worker](#remote-video-processing) without any access to OSS.
 
 For local/native development, edit the existing `apps/cms/directus/.env` using
 its `.env.example` template. Linux systemd uses the existing

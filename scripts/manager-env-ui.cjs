@@ -57,14 +57,14 @@ function envStyles() {
   `;
 }
 
-function envSection() {
+function envSection(role = "primary") {
   return `
     <details id="envCenter" class="panel">
       <summary>Configuration / 配置<span>环境变量、应用范围和历史版本</span></summary>
       <div class="env-bar">
         <select class="cred-input" id="envFile" aria-label="配置文件">
-          <option value="api">Upload API</option><option value="cms">Directus CMS</option>
-          <option value="web">Frontend Web</option><option value="resources">共享资源</option>
+          ${role === "worker" ? "" : '<option value="api">Upload API</option><option value="cms">Directus CMS</option><option value="web">Frontend Web</option><option value="resources">共享资源</option>'}
+          ${role === "primary" ? "" : '<option value="worker">Video Worker</option>'}
           <option value="manager">Manager</option>
         </select>
         <button type="button" class="button" id="envReload">重新读取</button>
@@ -216,6 +216,26 @@ function mountEnvironment(convertUnits) {
       });
       replace.disabled = blocked;
       controls.append(element("span", "cred-state", field.secret.hint), replace);
+      if (field.key === "VIDEO_WORKER_TOKEN" && !blocked) {
+        const generate = button("生成令牌", () => {
+          replace.hidden = true;
+          input.hidden = false;
+          input.value = Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, "0")).join("");
+          input.type = "password";
+          reveal.hidden = false;
+          reveal.textContent = "显示新令牌";
+          update();
+          input.focus();
+        });
+        const reveal = button("显示新令牌", () => {
+          input.type = input.type === "password" ? "text" : "password";
+          reveal.textContent = input.type === "password" ? "显示新令牌" : "隐藏令牌";
+          input.select();
+        });
+        reveal.hidden = true;
+        label.after(element("p", "field-help", "保存前请将新令牌复制到安全位置。主站添加节点时需要此令牌。"));
+        controls.append(generate, reveal);
+      }
     } else if (choices) {
       input.add(new Option("未设置 · " + field.default, ""));
       for (const value of new Set([...choices, original].filter(Boolean))) input.add(new Option(value, value));
@@ -419,6 +439,36 @@ function mountEnvironment(convertUnits) {
     }
   }
   center.ontoggle = () => { if (center.open && !data && !loading) load(); };
+  document.addEventListener("click", async event => {
+    const target = event.target.closest("[data-configure]");
+    if (!target || loading) return;
+    const file = target.dataset.configure;
+    if (changes.size && data?.source.file !== file && !await confirmAction("切换文件会丢弃未保存的编辑。", "放弃改动")) return;
+    center.open = true;
+    if (data?.source.file !== file) {
+      el("File").value = file;
+      await load();
+    }
+    if (data?.source.file !== file) return;
+    el("Search").value = file === "api" ? "VIDEO_WORKER_ORIGINS" : "";
+    filter();
+    await view("fields");
+    // Pre-fill a draft only. Keep unrelated allowed addresses and require
+    // the same preview, save and API restart as a manual setting change.
+    const worker = state?.services.find(item => item.id === "worker");
+    const input = document.getElementById("field-VIDEO_WORKER_ORIGINS");
+    if (file === "api" && worker?.healthy && worker.origin?.startsWith("http://")
+        && input?.type === "text" && !input.disabled && !changes.has("VIDEO_WORKER_ORIGINS")) {
+      const addresses = input.value.split(",").map(address => address.trim()).filter(Boolean);
+      if (!addresses.includes(worker.origin)) {
+        input.value = [...addresses, worker.origin].join(",");
+        input.dispatchEvent(new Event("input"));
+        note("已填入本机地址。请预览改动并保存应用，API 重启后可在节点卡片上配对。");
+      }
+    }
+    center.scrollIntoView({ block: "start" });
+    el("File").focus({ preventScroll: true });
+  });
   el("Search").oninput = filter;
   el("File").onchange = el("Reload").onclick = async () => {
     if (changes.size && !await confirmAction("尚有未保存的改动，确定放弃并重新读取？", "放弃改动")) {

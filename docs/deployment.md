@@ -113,7 +113,11 @@ npm run health
 
 ## Manager service controls
 
-Manager controls PostgreSQL, Directus CMS, Upload API and Frontend Web. Its page
+By default Manager controls PostgreSQL, Directus CMS, Upload API and Frontend Web.
+Use the [server role selector](manager-video-worker.md) to run only a Video
+Worker or add one to the full site. In combined mode the worker starts before
+the API. The Windows Task Scheduler controls for the site, Manager and worker
+are independent. The service sequences below describe the default role. Its page
 and CLI share the same lifecycle functions and cross-process operation lock.
 The Manager itself is separate: its **Service Manager** panel monitors the Manager
 process and can restart it (see [Git updates and Manager restarts](#git-updates-and-manager-restarts));
@@ -315,8 +319,8 @@ A failed update or preflight leaves the current Manager running. If only the
 restart preflight fails, the operation remains successful and reports
 `Applications updated. Manager restart failed: <reason>`. The app results stay
 visible and the page stays connected. Correct the reported issue and use
-**Restart Manager** to retry just that step. **Restart all** still affects only the four
-application and database services.
+**Restart Manager** to retry just that step. **Restart all** operates on the selected
+role's services and leaves the Manager running.
 
 - This repository is public: a checkout cloned over HTTPS fetches anonymously
   and needs no credentials. Credentials matter only for a private fork or an SSH

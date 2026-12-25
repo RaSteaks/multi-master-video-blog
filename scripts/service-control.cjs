@@ -40,14 +40,15 @@ async function main() {
   }
   const service = manager.serviceMap.get(id);
   if (!service) throw new Error("Unknown service: " + id);
+  manager.requireService(id);
   if (action === "status") {
-    return manager.getServiceStatus(service, await manager.getDatabaseStatus());
+    return manager.getServiceStatus(service, id === "postgres" ? await manager.getDatabaseStatus() : null);
   }
   if (action === "health") {
-    if (service.kind === "process") await manager.waitForProcessHealth(service);
+    if (service.kind === "process" && id !== "worker") await manager.waitForProcessHealth(service);
     else {
       // Windows service state alone does not prove that the configured DB works.
-      const status = await manager.getServiceStatus(service, await manager.getDatabaseStatus());
+      const status = await manager.getServiceStatus(service, id === "postgres" ? await manager.getDatabaseStatus() : null);
       if (!status.healthy) throw new Error(service.name + ": " + (status.error || "not healthy"));
     }
     return { message: service.name + " is healthy." };

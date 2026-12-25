@@ -10,6 +10,8 @@ const { createManagerAuth } = require("./manager-auth.cjs");
 const { loginHtml } = require("./manager-login.cjs");
 const { createEnvManager } = require("./manager-env.cjs");
 const { createEnvFiles, environmentFiles } = require("./manager-env-files.cjs");
+const { createWorkerManager } = require("./manager-worker.cjs");
+const { windowsStartup } = require("./manager-startup.cjs");
 const { conflict, setEnvValues } = require("./manager-env-store.cjs");
 const { envSection, envStyles, envScript } = require("./manager-env-ui.cjs");
 const { createOperationJournal } = require("./service-operations.cjs");
@@ -70,7 +72,7 @@ let currentWebMode = coerceWebMode(
   managerEnv(WEB_MODE_ENV_KEY, managerEnv("WEB_MODE", "development"))
 );
 
-const services = [
+const primaryServices = [
   {
     id: "postgres",
     name: "PostgreSQL",
@@ -116,7 +118,7 @@ const services = [
 
 // Ubuntu's postgresql.service is an aggregate oneshot. Control the actual cluster.
 if (systemd) {
-  for (const service of services) {
+  for (const service of primaryServices) {
     service.kind = "systemd";
     service.serviceName = service.id === "postgres"
       ? managerEnv("MANAGER_POSTGRES_UNIT", "postgresql@17-main.service")
@@ -130,13 +132,77 @@ if (systemd) {
   }
 }
 
-const serviceMap = new Map(services.map((service) => [service.id, service]));
+const envFiles = createEnvFiles({
+  root: ROOT, config: configTransfer, platform: process.platform, processEnv: process.env,
+  systemd: systemd && fs.existsSync("/run/systemd/system"),
+  managerUnit: MANAGER_UNIT, readUnit: (...args) => readUnit(...args)
+});
+const workerManager = createWorkerManager({ root: ROOT, files: envFiles, processEnv: process.env, platform: process.platform,
+  waitMs: WAIT_MS, readUnit: (...args) => readUnit(...args) });
+const serviceMap = new Map([...primaryServices, workerManager.service].map(service => [service.id, service]));
+const roles = {
+  primary: ["postgres", "cms", "api", "web"],
+  worker: ["worker"],
+  // Let the node become ready before the API replays its upload journal.
+  combined: ["postgres", "cms", "worker", "api", "web"]
+};
+const roleKey = "MANAGER_SERVER_ROLE";
+let serverRole = managerEnv(roleKey, "primary");
+if (!Object.hasOwn(roles, serverRole)) throw new Error("Invalid MANAGER_SERVER_ROLE. Expected primary, worker or combined.");
+let services = roles[serverRole].map(id => serviceMap.get(id));
+
+function requireService(id) {
+  if (!roles[serverRole].includes(id)) throw conflict("当前服务器角色不管理此服务，请刷新页面或切换角色。");
+}
+
+function requireConfigRole(file) {
+  if (["worker", "cms", "api", "web"].includes(file)) requireService(file);
+  if (file === "resources" && serverRole === "worker") throw conflict("纯节点模式不管理主站资源。");
+}
+
+async function changeRole(payload) {
+  if (typeof payload?.role !== "string" || !Object.hasOwn(roles, payload.role)) {
+    throw Object.assign(new Error("无效的服务器角色。"), { statusCode: 400 });
+  }
+  if (payload.previous !== serverRole) throw conflict("角色已变化，请刷新后重新选择。");
+  if (Object.hasOwn(process.env, roleKey)) throw conflict("运行环境已指定服务器角色，请先移除环境覆盖。");
+  if ((await readSchemaUpdate(false)).pending) throw conflict("请先完成待恢复的代码更新，再切换服务器角色。");
+  if (payload.role === "primary" && serverRole !== "primary") {
+    if (await workerManager.assertIdle()) throw conflict("请先停止 Video Worker 再切换到主服务器。");
+    if ((await workerManager.startupStatus(true)).enabled) throw conflict("请先关闭节点开机自启。");
+  }
+  setRootEnvValue(roleKey, payload.role);
+  serverRole = payload.role;
+  services = roles[serverRole].map(id => serviceMap.get(id));
+  repoStatusCache = null;
+  return { message: "服务器角色已保存。已运行的服务保持原状。" };
+}
+
 const envManager = createEnvManager({
-  files: createEnvFiles({
-    root: ROOT, config: configTransfer, platform: process.platform, processEnv: process.env,
-    systemd: systemd && fs.existsSync("/run/systemd/system"),
-    managerUnit: MANAGER_UNIT, readUnit: (...args) => readUnit(...args)
-  }),
+  files: envFiles,
+  workerIdle: () => workerManager.assertIdle(),
+  async checkWorkerSettings(values) {
+    const port = Number(values.get("VIDEO_WORKER_PORT") || 8061);
+    if (port === PORT) throw conflict("节点端口不能与 Manager 共用。");
+    // Use the same source as the editor, including the systemd helper on hosts
+    // where Manager cannot read /etc/video-blog/api.env directly.
+    const api = serverRole === "combined" ? await envFiles.open("api") : null;
+    const settings = Object.fromEntries(api?.parsed?.values || []);
+    const env = api && !api.source.systemd ? { ...settings, ...process.env } : settings;
+    const tokens = publishingTokens(env);
+    if ([MANAGER_AUTH_PASSWORD, tokens.upload, tokens.article].includes(values.get("VIDEO_WORKER_TOKEN"))) {
+      throw conflict("必须使用独立的节点令牌，不能复用登录密码或发布令牌。");
+    }
+    const directory = path.resolve(values.get("VIDEO_WORKER_ROOT"));
+    if (directory === ROOT || directory === path.parse(directory).root) throw conflict("请为节点选择独立的工作目录。");
+    const media = path.resolve(ROOT, "apps/api", env.MEDIA_ROOT || "../../media");
+    for (const target of [media, env.VIDEO_NAS_ROOT, env.VIDEO_UPLOAD_ROOT].filter(Boolean)) {
+      const relative = path.relative(target, directory);
+      if (!relative || (!path.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + path.sep))) {
+        throw conflict("节点工作目录必须位于主站媒体和上传目录之外。");
+      }
+    }
+  },
   processEnv: process.env, checkBuild: checkEnvBuild, restart: restartForEnv, appLaunchBlockReason
 });
 const operationJournal = createOperationJournal(ROOT);
@@ -825,7 +891,9 @@ async function installAppDependencies() {
   // Limit installation to API/Web; npm ci would remove the shared node_modules
   // tree while CMS and Manager are still running (and may hold files on Windows).
   // Include build tools even when the controller inherits NODE_ENV=production.
-  const args = ["install", "--workspace=@multi-master-video-blog/api", "--workspace=@multi-master-video-blog/web",
+  const workerOnly = serverRole === "worker";
+  const args = ["install", "--workspace=@multi-master-video-blog/api",
+    ...(workerOnly ? ["--ignore-scripts", "--no-save"] : ["--workspace=@multi-master-video-blog/web"]),
     "--include-workspace-root=false", "--include=dev", "--no-audit", "--no-fund"];
   const exitCode = await runPowerShell([
     "$process = Start-Process", "-FilePath 'npm.cmd'",
@@ -835,10 +903,11 @@ async function installAppDependencies() {
     "-WindowStyle Hidden", "-Wait", "-PassThru;", "Write-Output $process.ExitCode"
   ].join(" "));
   if (exitCode !== "0") {
+    if (workerOnly) throw new Error("Video Worker dependency installation failed. See logs/app.dependencies.err.log and retry.");
     const retry = activeOperation === "pull-update" ? "Retry update" : "Update API + Web";
     throw new Error(`API + Web dependency installation failed with exit code ${exitCode}. API and Web remain stopped. Check logs/app.dependencies.err.log, fix the installation, then choose ${retry}.`);
   }
-  return { message: "API + Web dependencies installed. See logs/app.dependencies.out.log." };
+  return { message: (workerOnly ? "Video Worker" : "API + Web") + " dependencies installed. See logs/app.dependencies.out.log." };
 }
 
 async function getWindowsServiceState(serviceName) {
@@ -1138,6 +1207,7 @@ async function switchSystemdWeb(web, nextMode) {
 }
 
 async function getServiceStatus(service, databaseStatus) {
+  if (service.id === "worker") return workerManager.status();
   if (systemd) return getSystemdStatus(service, databaseStatus);
   if (service.kind === "windows-service") {
     return getWindowsServiceStatus(service, databaseStatus);
@@ -1147,6 +1217,7 @@ async function getServiceStatus(service, databaseStatus) {
 }
 
 async function getDatabaseStatus() {
+  if (serverRole === "worker") return null;
   let db = null;
 
   try {
@@ -1204,6 +1275,8 @@ function managerStatus() {
     uptime: Math.round(process.uptime()),
     node: process.version,
     platform: process.platform,
+    role: serverRole,
+    roleLocked: Object.hasOwn(process.env, roleKey),
     activeOperation,
     restart: managerRestart
   };
@@ -1388,7 +1461,7 @@ async function launchManagerRestart() {
 }
 
 async function allStatus() {
-  const database = await getDatabaseStatus();
+  const database = serverRole === "worker" ? null : await getDatabaseStatus();
   const [serviceStatuses, runtime] = await Promise.all([
     Promise.all(services.map((service) => getServiceStatus(service, database))),
     managerRuntime()
@@ -1399,7 +1472,7 @@ async function allStatus() {
     manager: { ...managerStatus(), ...runtime },
     services: serviceStatuses,
     database,
-    uploadTokens: uploadTokenStatus(serviceStatuses.find(service => service.id === "api")?.tokenFileMatches),
+    uploadTokens: serverRole === "worker" ? null : uploadTokenStatus(serviceStatuses.find(service => service.id === "api")?.tokenFileMatches),
     operation: await operationJournal.read()
   };
 }
@@ -1414,7 +1487,7 @@ function migrationBlockReason(schema) {
 }
 
 async function appLaunchBlockReason() {
-  if (process.platform !== "win32") return "";
+  if (process.platform !== "win32" || serverRole === "worker") return "";
   return migrationBlockReason(await readSchemaUpdate("confirmed"));
 }
 
@@ -1431,6 +1504,15 @@ async function handleAction(serviceId, action, cmsEnv, recover = false) {
     throw error;
   }
 
+  requireService(serviceId);
+  if (serviceId === "worker" && ["start", "stop", "restart"].includes(action)) {
+    if (action === "restart") await workerManager.assertIdle({ restarting: true });
+    if (action !== "start") {
+      const result = await serviceStep(service, "stop", workerManager.stop);
+      if (action === "stop") return result;
+    }
+    return serviceStep(service, "start", workerManager.start);
+  }
   if (systemd && ["start", "stop", "restart"].includes(action)) {
     return serviceStep(service, action, () => controlSystemd(service, action, cmsEnv));
   }
@@ -1478,6 +1560,7 @@ async function handleAction(serviceId, action, cmsEnv, recover = false) {
 }
 
 async function handleWebModeChange(modeValue) {
+  requireService("web");
   const nextMode = parseWebMode(modeValue);
   if (!nextMode) {
     const error = new Error(`Unsupported web mode: ${modeValue}`);
@@ -1530,6 +1613,7 @@ async function handleWebModeChange(modeValue) {
 }
 
 async function handleUploadTokenChange(payload) {
+  requireService("api");
   const updates = {};
   const uploadToken = validateManagedToken(
     payload.uploadToken,
@@ -1617,6 +1701,21 @@ function localUpdateBlockReason(impact) {
   return "";
 }
 
+// Workers run the same media implementation as the API. Keep the original
+// schema obligation for a later switch to primary without touching a CMS here.
+function roleImpact(impact) {
+  if (serverRole === "primary") return impact;
+  const worker = Boolean(impact.worker || impact.api || impact.dependencies);
+  if (serverRole === "combined") return { ...impact, worker };
+  return { ...impact, worker, deferredSchema: Boolean(impact.schema || impact.deferredSchema),
+    api: false, web: false, cms: false, schema: false, cmsRuntime: false, rootOrCmsDependencies: false };
+}
+
+function appNames() {
+  if (serverRole === "worker") return "Video Worker";
+  return serverRole === "combined" ? "API + Web + Worker" : "API + Web";
+}
+
 async function preflightLocalSchema() {
   const cms = serviceMap.get("cms");
   const status = await getProcessServiceStatus(cms);
@@ -1665,6 +1764,7 @@ async function preflightLocalSchema() {
 // Both HTTP admission and CLI execution run under the service lock. A stale
 // dialog must fail before a queued operation can inherit another plan's consent.
 async function authorizeLocalUpdate(options, pullOnly = false) {
+  if (serverRole === "worker" && options.applySchema) throw conflict("纯节点模式不执行 CMS 升级。");
   if (process.platform !== "win32") {
     if (options.supersedeTarget || options.applySchema) throw conflict(LOCAL_UPDATE_UNAVAILABLE);
     return;
@@ -1718,7 +1818,8 @@ function outstandingImpact(schema, incoming) {
     }
   }
   if (schema.required) impact.schema = true;
-  return impact;
+  if (schema.deferredSchema) impact.deferredSchema = true;
+  return roleImpact(impact);
 }
 
 async function prepareLocalUpdate(options, authorized, pullOnly = false) {
@@ -1739,7 +1840,7 @@ async function prepareLocalUpdate(options, authorized, pullOnly = false) {
   }
   if (!pending && plan.upToDate && !pullOnly) {
     if (schema.required) throw conflict("Choose Apply schema or use stack pull-update " + plan.from + " before starting API and Web.");
-    throw conflict(plan.message + " Nothing to pull; use Update API + Web instead.");
+    throw conflict(plan.message + " Nothing to pull; use Update " + appNames() + " instead.");
   }
   if (schema.signatureError && plan.upToDate) throw conflict(schema.signatureError);
   if (pending && !options.supersedeTarget) plan.impact = pending.impact;
@@ -1755,6 +1856,9 @@ async function prepareLocalUpdate(options, authorized, pullOnly = false) {
 
 async function updateLocalApps(pull, options, authorized) {
   const results = [];
+  const primary = serverRole !== "worker";
+  const worker = serverRole !== "primary";
+  const statusOf = id => id === "worker" ? workerManager.status() : getProcessServiceStatus(serviceMap.get(id));
   let pending, applied;
   async function step(id, action, task) {
     const key = id + ":" + action;
@@ -1762,14 +1866,14 @@ async function updateLocalApps(pull, options, authorized) {
       // A previously healthy service can have exited while the update was
       // paused. Recheck it before trusting its start checkpoint.
       if (action === "start") {
-        if ((await getProcessServiceStatus(serviceMap.get(id))).healthy) return;
+        if ((await statusOf(id)).healthy) return;
       } else if (action === "stop") {
         // A reboot or a manual start can invalidate a stop checkpoint. Do
         // not take a healthy API back down when only Web startup remains.
         const workLeft = !pending.completed.includes("app-dependencies:install")
           || (pending.impact.schema && !pending.completed.includes("schema:migrate"))
-          || (currentWebMode === "production" && !pending.completed.includes("web:build"));
-        if (!workLeft || !(await getProcessServiceStatus(serviceMap.get(id))).running) return;
+          || (primary && currentWebMode === "production" && !pending.completed.includes("web:build"));
+        if (!workLeft || !(await statusOf(id)).running) return;
       } else return;
     }
     try {
@@ -1788,6 +1892,7 @@ async function updateLocalApps(pull, options, authorized) {
   }
   try {
     let plan, schemaEnv;
+    if (worker) await workerManager.assertIdle({ restarting: true });
     if (pull) {
       const admission = authorized || await authorizeLocalUpdate(options);
       const schema = admission.schema;
@@ -1803,7 +1908,7 @@ async function updateLocalApps(pull, options, authorized) {
       // before either process is stopped. Never persist credentials or consent.
       applied = schema.applied;
       const record = retry || {
-        branch: plan.branch, from: plan.from, target: plan.to, count: plan.count, impact: plan.impact, completed
+        branch: plan.branch, from: plan.from, target: plan.to, count: plan.count, impact: roleImpact(plan.impact), completed, role: serverRole
       };
       await saveSchemaUpdate(applied, record);
       pending = record;
@@ -1814,9 +1919,13 @@ async function updateLocalApps(pull, options, authorized) {
       if (reason) throw conflict(reason);
     }
 
-    // Release Windows file handles before Git and npm touch either workspace.
-    await step("web", "stop", () => handleAction("web", "stop"));
-    await step("api", "stop", () => handleAction("api", "stop"));
+    // Stop dispatch before shutting down the node, then release all Windows
+    // file handles before Git and npm touch either workspace.
+    if (primary) {
+      await step("web", "stop", () => handleAction("web", "stop"));
+      await step("api", "stop", () => handleAction("api", "stop"));
+    }
+    if (worker) await step("worker", "stop", () => handleAction("worker", "stop"));
     if (pull && !plan.upToDate) await step("repo", "pull", () => serviceStep(REPO_STEP, "pull", () => repoUpdater.fastForward(plan)));
     await step("app-dependencies", "install", () => serviceStep({ id: "app-dependencies" }, "install", installAppDependencies));
     if (schemaEnv) {
@@ -1829,19 +1938,32 @@ async function updateLocalApps(pull, options, authorized) {
         return result;
       }));
     }
-    if (currentWebMode === "production") await step("web", "build", () => serviceStep(serviceMap.get("web"), "build", buildWeb));
-    await step("api", "start", () => handleAction("api", "start", undefined, pull));
-    await step("web", "start", () => handleAction("web", "start", undefined, pull));
-    if (!pull) return { ok: true, message: "API + Web updated. PostgreSQL and CMS were not restarted.", results };
-    await saveSchemaUpdate(applied, null);
+    if (primary && currentWebMode === "production") await step("web", "build", () => serviceStep(serviceMap.get("web"), "build", buildWeb));
+    // A worker failure must remain retryable, but it must not leave a healthy
+    // site offline. The API keeps its own upload journal across node outages.
+    let workerError;
+    if (worker) {
+      try { await step("worker", "start", () => handleAction("worker", "start")); }
+      catch (error) {
+        if (!primary) throw error;
+        workerError = error;
+      }
+    }
+    if (primary) {
+      await step("api", "start", () => handleAction("api", "start", undefined, pull));
+      await step("web", "start", () => handleAction("web", "start", undefined, pull));
+    }
+    if (workerError) throw workerError;
+    if (!pull) return { ok: true, message: appNames() + " updated." + (primary ? " PostgreSQL and CMS were not restarted." : ""), results };
+    await saveSchemaUpdate(applied, null, plan.impact.deferredSchema || undefined);
     const message = (plan.count ? "Pulled " + plan.count + " commit" + (plan.count === 1 ? "" : "s") + " to " + plan.to.slice(0, 7) + " and updated" : "Updated")
-      + " API + Web." + (plan.impact.schema ? " Applied required CMS schema upgrades." : "");
+      + " " + appNames() + "." + (plan.impact.schema ? " Applied required CMS schema upgrades." : "");
     return { ok: true, results, ...repoUpdateResult(message, plan, options.restartManager, true) };
   } catch (error) {
     if (!pending) throw error;
-    const states = await Promise.all(["api", "web"].map(async id => {
-      const status = await getProcessServiceStatus(serviceMap.get(id));
-      const label = id === "api" ? "API" : "Web";
+    const states = await Promise.all(roles[serverRole].filter(id => ["api", "web", "worker"].includes(id)).map(async id => {
+      const status = await statusOf(id);
+      const label = { api: "API", worker: "Video Worker", web: "Web" }[id];
       if (!status.running) return label + " stopped";
       return label + (status.healthy ? " healthy" : " running but unhealthy");
     }));
@@ -1852,28 +1974,35 @@ async function updateLocalApps(pull, options, authorized) {
 }
 
 async function handleStackAction(action, options = {}, authorized) {
+  if (action === "start-primary") {
+    requireService("api");
+    return runStackActions(roles.primary, "start");
+  }
   if (action === "refresh-app" || action === "pull-update") {
     if (systemd) throw new Error("Use the systemd unit and deployment workflow to change the Web build or mode.");
     if (action === "pull-update" && process.platform !== "win32") throw conflict(LOCAL_UPDATE_UNAVAILABLE);
     return updateLocalApps(action === "pull-update", options, authorized);
   }
-  if (action === "start-all") {
-    return runStackActions(["postgres", "cms", "api", "web"], "start");
-  }
+  const order = roles[serverRole];
+  const reverse = [...order].reverse();
+  if (action === "start-all") return runStackActions(order, "start");
+  if (order.includes("worker")) await workerManager.assertIdle({ restarting: action === "restart-all" });
+  // The Windows stop-services wrapper historically leaves PostgreSQL up.
+  if (action === "stop-processes") return runStackActions(reverse.filter(id => id !== "postgres"), "stop");
 
   if (action === "stop-all") {
-    return runStackActions(["web", "api", "cms", "postgres"], "stop");
+    return runStackActions(reverse, "stop");
   }
 
   if (action === "restart-all") {
     // Check the entire restart before taking even the first service offline.
     await requireAppLaunch();
     let stopError;
-    try { await runStackActions(["web", "api", "cms", "postgres"], "stop"); }
+    try { await runStackActions(reverse, "stop"); }
     catch (error) { stopError = error; }
     await delay(1000);
     let started;
-    try { started = await runStackActions(["postgres", "cms", "api", "web"], "start"); }
+    try { started = await runStackActions(order, "start"); }
     catch (error) {
       if (stopError) {
         error.message = "Stop phase: " + stopError.message + "; startup recovery: " + error.message;
@@ -1895,6 +2024,7 @@ async function handleStackAction(action, options = {}, authorized) {
 }
 
 async function runStackActions(serviceIds, action) {
+  serviceIds.forEach(requireService);
   if (action === "start" && serviceIds.some(id => id === "api" || id === "web")) await requireAppLaunch();
   const results = [];
 
@@ -1909,7 +2039,7 @@ async function runStackActions(serviceIds, action) {
         ok: false,
         message: cleanPowerShellError(error)
       });
-      if (action === "start") break;
+      if (action === "start" && serviceId !== "worker") break;
     }
   }
 
@@ -1963,10 +2093,11 @@ function repoStatus() {
 // a packaged release. Resolve symlinks and only act on units rooted in this tree.
 async function checkoutUnits(ids) {
   const root = await fsp.realpath(ROOT);
-  const workspace = { cms: "apps/cms/directus", api: "apps/api", web: "apps/web" };
+  const workspace = { cms: "apps/cms/directus", api: "apps/api", web: "apps/web", worker: "" };
   const entries = await Promise.all(ids.map(async id => {
     const unit = await readUnit(serviceMap.get(id).serviceName, "LoadState,ActiveState,WorkingDirectory,ExecStart,User");
     if (unit.LoadState !== "loaded" || !unit.WorkingDirectory) return null;
+    if (id === "worker" && !unit.ExecStart?.includes("--video-worker --managed")) return null;
     const cwd = await fsp.realpath(unit.WorkingDirectory);
     return cwd === root || cwd === path.join(root, workspace[id]) ? [id, unit] : null;
   }));
@@ -1974,13 +2105,14 @@ async function checkoutUnits(ids) {
 }
 
 async function readRepoStatus() {
-  const repo = { ...await repoUpdater.status(), mode: systemd ? "systemd" : "windows" };
+  const repo = { ...await repoUpdater.status(), mode: systemd ? "systemd" : "windows", role: serverRole };
+  if (repo.available) repo.impact = roleImpact(repo.impact);
   if (process.platform === "win32") {
     const schema = await readSchemaUpdate();
     repo.appLaunchBlockReason = migrationBlockReason(schema);
     if (repo.available) {
       repo.signatureError = schema.signatureError;
-      repo.schemaUnconfirmed = !schema.applied && !schema.required && !schema.signatureError;
+      repo.schemaUnconfirmed = serverRole !== "worker" && !schema.applied && !schema.required && !schema.signatureError;
       // Retry always describes the reviewed target, even if upstream now
       // contains a different combination of CMS and schema changes.
       repo.updateImpact = schema.pending?.impact;
@@ -1998,8 +2130,8 @@ async function readRepoStatus() {
   } else if (!systemd) repo.mode = "darwin";
   if (!systemd && repo.available) repo.updateBlockReason = localUpdateBlockReason(repo.updateImpact || repo.impact);
   if (systemd && repo.available) {
-    repo.checkoutServices = Object.keys(await checkoutUnits(["cms", "api", "web"]));
-    repo.canMigrate = repo.checkoutServices.length === 3;
+    repo.checkoutServices = Object.keys(await checkoutUnits(roles[serverRole].filter(id => id !== "postgres")));
+    repo.canMigrate = ["cms", "api", "web"].every(id => repo.checkoutServices.includes(id));
     if (repo.checkoutServices.length) {
       const schema = await readSchemaUpdate(repo.canMigrate);
       repo.signatureError = schema.signatureError;
@@ -2009,7 +2141,7 @@ async function readRepoStatus() {
     }
     const release = await fsp.realpath(RELEASE_LINK).catch(() => null);
     repo.release = release && { path: release, revision: path.basename(release).match(/-([0-9a-f]{12})$/)?.[1] || null };
-    if (repo.checkoutServices.length < 3) repo.deployCommand = deployCommand(repo.head.hash);
+    if (serverRole !== "worker" && !repo.canMigrate) repo.deployCommand = deployCommand(repo.head.hash);
   }
   return repo;
 }
@@ -2029,7 +2161,9 @@ function repoUpdateResult(message, plan, requested, updatedApps = false) {
   const restartManager = Boolean(requested && (!plan.upToDate || (updatedApps && plan.count)) && impact.manager);
   const steps = [];
   // systemd reports checkout and release units in its own update summary.
-  if (!systemd) {
+  if (!systemd && serverRole === "worker") {
+    if (!updatedApps && impact.worker) steps.push("Update Video Worker to install dependencies and restart the node.");
+  } else if (!systemd) {
     if (impact.rootOrCmsDependencies) steps.push(LOCAL_DEPENDENCY_STEP);
     if (impact.cms) steps.push("Restart Directus CMS.");
     if (impact.schema && !updatedApps) {
@@ -2039,7 +2173,7 @@ function repoUpdateResult(message, plan, requested, updatedApps = false) {
     if (!updatedApps && process.platform !== "win32" && (impact.api || impact.web || impact.dependencies || impact.schema)) {
       steps.push("Install API and Web dependencies, rebuild Production Web if needed and restart API, then Web.");
     } else if (!updatedApps && !impact.schema && (impact.api || impact.web || impact.dependencies)) {
-      steps.push("Run Update API + Web to load the API and Web changes.");
+      steps.push("Run Update " + appNames() + " to load the API and Web changes.");
     }
   }
   if (impact.manager && !restartManager) steps.push("Restart Manager to load its updated controller.");
@@ -2069,11 +2203,12 @@ async function handleRepoPull(target, restartManager = false, supersedeTarget, a
       return { message: plan.message };
     }
     // Keep the old pending record until HEAD proves this Pull only succeeded.
-    if (schema && plan.impact.schema) {
+    const deferSchema = schema && (plan.impact.schema || plan.impact.deferredSchema);
+    if (deferSchema) {
       await saveSchemaUpdate(schema.applied, schema.pending, schema.required, { from: plan.from, target: plan.to, schema: true });
     }
     const result = await serviceStep(REPO_STEP, "pull", () => repoUpdater.fastForward(plan));
-    if (schema && plan.impact.schema) await saveSchemaUpdate(schema.applied, null, true);
+    if (deferSchema) await saveSchemaUpdate(schema.applied, null, true);
     return repoUpdateResult(result.message, plan, restartManager);
   } finally {
     repoStatusCache = null;
@@ -2126,7 +2261,7 @@ async function readSchemaUpdate(checkSchema = true) {
   const pending = saved?.pending;
   const intent = saved?.intent;
   const validPending = !pending || (pending.impact && typeof pending.impact === "object" && (systemd
-    ? Array.isArray(pending.running) && pending.running.every(id => ["cms", "api", "web"].includes(id))
+    ? Array.isArray(pending.running) && pending.running.every(id => ["cms", "api", "web", "worker"].includes(id))
     : COMMIT_ID.test(pending.target) && COMMIT_ID.test(pending.from) && typeof pending.branch === "string"
       && Number.isSafeInteger(pending.count) && Array.isArray(pending.completed) && pending.completed.every(step => typeof step === "string")));
   if (!saved || typeof saved !== "object" || Array.isArray(saved)
@@ -2154,6 +2289,10 @@ async function readSchemaUpdate(checkSchema = true) {
     } else if (head !== intent.from) throw conflict("Unexpected HEAD after Pull only. Inspect the checkout before retrying.");
     if (checkSchema === "admission") await saveSchemaUpdate(saved.signature, saved.pending, saved.required);
   }
+  if (pending && (pending.role || "primary") !== serverRole) {
+    throw conflict("请恢复未完成更新时的服务器角色，再继续该更新。");
+  }
+  if (serverRole === "worker") return { pending, applied: saved.signature, needed: false, deferredSchema: saved.required };
   let signature, signatureError;
   if (checkSchema && (checkSchema !== "confirmed" || saved.signature !== undefined)) {
     try { signature = await schemaSignature(); }
@@ -2203,17 +2342,23 @@ async function upgradeCmsSchema(env, plan = {}) {
 }
 
 async function pullSystemdCheckout(plan, restartManager) {
-  const units = await checkoutUnits(["cms", "api", "web"]);
-  const canMigrate = Object.keys(units).length === 3;
+  const managed = roles[serverRole].filter(id => id !== "postgres");
+  const units = await checkoutUnits(managed);
+  const canMigrate = Boolean(units.cms && units.api && units.web);
+  plan.impact = roleImpact(plan.impact);
   const schema = await readSchemaUpdate(canMigrate);
   const migrate = canMigrate && (schema.needed || plan.impact.schema);
-  const impact = Object.fromEntries(["cms", "api", "web", "dependencies"].map(id => [id,
+  const impact = Object.fromEntries([...managed, "dependencies"].map(id => [id,
     Boolean(plan.impact[id] || schema?.pending?.impact[id] || (migrate && ["api", "web"].includes(id)))]));
   if (plan.upToDate && !migrate && !schema?.pending) return { message: plan.message };
   if (plan.impact.schema && !canMigrate && (units.api || units.web)) {
     throw new Error("Automatic schema upgrades require CMS, API and Web to use this checkout. Use the release deployment workflow for mixed installations.");
   }
-  const affected = ["cms", "api", "web"].filter(id => impact[id]);
+  const affected = managed.filter(id => impact[id]);
+  if (affected.includes("worker")) {
+    if (!units.worker) throw conflict("请先安装使用当前仓库的 Video Worker systemd 单元。");
+    if (units.worker.ActiveState === "active") await workerManager.assertIdle({ restarting: true });
+  }
   const local = affected.filter(id => units[id]);
   // Persist the original running set for every update, including a failed health
   // check/build with no schema change. An up-to-date Git checkout can then retry.
@@ -2241,14 +2386,16 @@ async function pullSystemdCheckout(plan, restartManager) {
     : await serviceStep(REPO_STEP, "pull", () => repoUpdater.fastForward(plan));
   let applied = schema?.applied;
   const rootDependencies = Boolean(plan.rootDependencies || schema?.pending?.rootDependencies);
-  const pending = migrate || local.length ? { impact, running, rootDependencies } : null;
-  if (pending) await saveSchemaUpdate(applied, pending);
+  const pending = migrate || local.length ? { impact, running, rootDependencies, role: serverRole } : null;
+  const deferred = schema.deferredSchema || plan.impact.deferredSchema || undefined;
+  if (pending || deferred) await saveSchemaUpdate(applied, pending, deferred);
   try {
     // Build with the matching Web unit's identity and production environment.
     // Quiesce affected services before replacing dependencies or the .next tree.
     for (const id of [...running].reverse()) await handleAction(id, "stop");
     if (install) await serviceStep({ id: "app-dependencies" }, "install", () => execFileAsync("npm",
-      ["install", ...local.map(id => "--workspace=@multi-master-video-blog/" + id),
+      ["install", ...new Set(local.map(id => "--workspace=@multi-master-video-blog/" + (id === "worker" ? "api" : id))),
+        ...(serverRole === "worker" ? ["--ignore-scripts"] : []),
         "--include-workspace-root=" + rootDependencies, "--include=dev", "--no-save", "--no-audit", "--no-fund"],
       { cwd: ROOT, timeout: 15 * 60_000 }));
     // handleAction(start) awaits the real HTTP health check before resolving.
@@ -2263,11 +2410,18 @@ async function pullSystemdCheckout(plan, restartManager) {
       await saveSchemaUpdate(applied, pending);
     }
     // Start API and build Web only after the new schema is available.
+    let workerError;
     for (const id of local.filter(id => id !== "cms")) {
       if (id === "web" && rebuild) await serviceStep(serviceMap.get("web"), "build", buildSystemdWeb);
-      if (running.includes(id)) await handleAction(id, "start");
+      if (!running.includes(id)) continue;
+      try { await handleAction(id, "start"); }
+      catch (error) {
+        if (id !== "worker") throw error;
+        workerError = error;
+      }
     }
-    if (pending) await saveSchemaUpdate(applied, null);
+    if (workerError) throw workerError;
+    if (pending) await saveSchemaUpdate(applied, null, deferred);
   } catch (error) {
     throw new Error(pulled.message + " Service update failed: " + error.message
       + (pending ? ". Correct the failed step and retry Pull to finish this update, even if Git is already up to date."
@@ -2302,7 +2456,7 @@ async function readServiceLogs(serviceId) {
   const stderrPath = path.join(logDir, `${service.logName}.err.log`);
   if (systemd && serviceId === "web-build") return readUnitJournal(service, WEB_BUILD_UNIT);
   // Units send stdout/stderr to journald unless a custom unit redirects them into logs/.
-  if (systemd && ["manager", "cms", "api", "web"].includes(serviceId) && !fs.existsSync(stdoutPath) && !fs.existsSync(stderrPath)) {
+  if (systemd && ["manager", "cms", "api", "web", "worker"].includes(serviceId) && !fs.existsSync(stdoutPath) && !fs.existsSync(stderrPath)) {
     return readUnitJournal(service, serviceId === "manager" ? MANAGER_UNIT : service.serviceName);
   }
 
@@ -2406,7 +2560,13 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
     }
 
     // Login has its own public nonce; all authenticated POSTs use this guard.
-    if (req.method === "POST") requireManagerMutation(req);
+    if (req.method === "POST") {
+      requireManagerMutation(req);
+      const expectedRole = req.headers["x-manager-role"];
+      if (expectedRole && expectedRole !== serverRole && pathname !== "/api/logout") {
+        throw conflict("服务器角色已切换。请刷新后重新确认操作。");
+      }
+    }
 
     if (req.method === "POST" && pathname === "/api/logout") {
       managerAuth.signOut(req, res);
@@ -2421,6 +2581,61 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
 
     if (req.method === "GET" && pathname === "/api/status") {
       sendJson(res, 200, await allStatus());
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/manager/role") {
+      const body = await readJsonBody(req);
+      const result = await withOperation("manager:role", () => changeRole(body));
+      sendJson(res, 200, { ok: true, ...result, role: serverRole });
+      return;
+    }
+
+    if (process.platform === "win32" && pathname === "/api/startup" && req.method === "GET") {
+      const targets = serverRole === "worker" ? ["manager"] : ["manager", "primary"];
+      const tasks = await Promise.all(targets.map(async id => ({ id, ...await windowsStartup(ROOT, id, "status") })));
+      sendJson(res, 200, { ok: true, tasks });
+      return;
+    }
+
+    if (process.platform === "win32" && pathname === "/api/startup" && req.method === "POST") {
+      const body = await readJsonBody(req);
+      if (!["manager", "primary"].includes(body?.target) || typeof body.enabled !== "boolean") {
+        sendJson(res, 400, { ok: false, error: "无效的开机任务。" });
+        return;
+      }
+      const action = body.enabled ? "enable" : "disable";
+      const result = await withOperation("startup:" + body.target, async () => {
+        if (body.target === "primary") requireService("api");
+        const task = await windowsStartup(ROOT, body.target, action);
+        if (task.enabled !== body.enabled) throw conflict("系统未确认该开机任务，请重新读取。");
+        return { message: body.enabled ? "已启用开机任务。" : "已关闭开机任务。" };
+      });
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+
+    if (req.method === "POST" && pathname === "/api/worker/pair") {
+      const operation = await beginManagedOperation("worker:pair", () => serviceStep(workerManager.service, "pair",
+        () => workerManager.pair(serviceMap.get("api").healthUrl, fetch)), () => {
+        requireService("worker");
+        requireService("api");
+      });
+      sendJson(res, 202, { ok: true, operation });
+      return;
+    }
+
+    if (req.method === "POST" && ["/api/worker/probe", "/api/worker/startup"].includes(pathname)) {
+      const body = await readJsonBody(req);
+      const probe = pathname.endsWith("/probe");
+      if (!probe && typeof body?.enabled !== "boolean") {
+        sendJson(res, 400, { ok: false, error: "请选择开启或关闭开机自启。" });
+        return;
+      }
+      const phase = probe ? "probe" : "startup";
+      const operation = await beginManagedOperation("worker:" + phase, () => serviceStep(workerManager.service, phase,
+        () => probe ? workerManager.probe() : workerManager.setStartup(body.enabled)), () => requireService("worker"));
+      sendJson(res, 202, { ok: true, operation });
       return;
     }
 
@@ -2492,6 +2707,7 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
 
     if (req.method === "GET" && ["/api/env", "/api/env/history"].includes(pathname)) {
       const file = url.searchParams.get("file");
+      requireConfigRole(file);
       const data = pathname.endsWith("/history") ? { versions: await envManager.history(file) } : await envManager.view(file);
       sendJson(res, 200, { ok: true, ...data });
       return;
@@ -2499,7 +2715,11 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
 
     if (req.method === "POST" && ["/api/env/preview", "/api/env/save"].includes(pathname)) {
       const payload = await readJsonBody(req, 256 * 1024);
-      const prepare = () => envManager.prepare(payload, true);
+      requireConfigRole(payload?.file);
+      const prepare = () => {
+        requireConfigRole(payload.file);
+        return envManager.prepare(payload, true);
+      };
       if (pathname.endsWith("/preview")) {
         sendJson(res, 200, { ok: true, preview: (await envManager.prepare(payload)).preview });
       } else if (payload.apply === true) {
@@ -2535,6 +2755,7 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
 
     const webModeMatch = pathname.match(/^\/api\/services\/web\/mode\/([^/]+)$/);
     if (req.method === "POST" && webModeMatch) {
+      requireService("web");
       if (!parseWebMode(webModeMatch[1])) { sendJson(res, 400, { ok: false, error: "Unsupported web mode." }); return; }
       const operation = await beginManagedOperation("web-mode:" + webModeMatch[1], () => handleWebModeChange(webModeMatch[1]));
       sendJson(res, 202, { ok: true, operation });
@@ -2544,6 +2765,7 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
     const serviceMatch = pathname.match(/^\/api\/services\/([^/]+)\/([^/]+)$/);
     if (req.method === "POST" && serviceMatch) {
       if (!serviceMap.has(serviceMatch[1])) { sendJson(res, 404, { ok: false, error: "Unknown service." }); return; }
+      requireService(serviceMatch[1]);
       if (!["start", "stop", "restart"].includes(serviceMatch[2]) && !(serviceMatch[1] === "web" && serviceMatch[2] === "rebuild-restart")) {
         sendJson(res, 400, { ok: false, error: "Unsupported service action." }); return;
       }
@@ -2590,7 +2812,7 @@ if (require.main === module) server.listen(PORT, HOST, () => {
 });
 
 module.exports = {
-  server, html, withOperation, handleAction, handleStackAction,
+  server, html, withOperation, handleAction, handleStackAction, requireService,
   handleWebModeChange, getServiceStatus, getDatabaseStatus, runStackActions,
   waitForProcessHealth, serviceMap, cleanPowerShellError, managerStatus, allStatus, beginManagedOperation,
   repoStatus, handleRepoFetch, handleRepoPull, parseRepoTarget
@@ -2837,6 +3059,29 @@ function managerStyles() {
     .tally-chip em { font-style: normal; color: var(--muted); font-size: 12px; }
     .stack-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; padding-top: 14px; border-top: 1px solid var(--tone-line); align-items: center; }
     .stack-actions .label { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; margin-right: 4px; }
+    .server-role { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; justify-content: space-between; padding: 14px 18px; }
+    .server-role h2 { font-size: 15px; }
+    .server-role .mode-switch { margin: 0; }
+    .server-role p { color: var(--muted); font-size: 13px; }
+    .server-role .button { padding-inline: 12px; }
+    [data-card="worker"] { grid-column: 1 / -1; }
+    [data-card="worker"] .facts { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    @media (max-width: 680px) {
+      [data-card="worker"] .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    .worker-tools { display: flex; flex-wrap: wrap; gap: 8px; }
+    .worker-tools .button { white-space: normal; }
+    .worker-jobs { margin: 0; padding-left: 20px; color: var(--muted); overflow-wrap: anywhere; }
+    #bootTasks .worker-tools { margin: 10px 0; }
+    #bootTasks .button { flex: 1 0 auto; }
+    .server-role .mode-switch .button[aria-pressed=true] { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+    .app [hidden] { display: none; }
+    @media (max-width: 600px) {
+      .server-role { padding: 14px; }
+      .server-role .mode-switch { width: 100%; }
+      .server-role .mode-switch .button { flex: 1 1 auto; padding-inline: 6px; min-height: 44px; font-size: 13px; }
+      .worker-tools .button { flex: 1 1 45%; }
+    }
 
     /* Current task: the live phase, the latest command feedback and the steps of
        the latest operation share one surface instead of three stacked blocks. */
@@ -2929,6 +3174,7 @@ function managerStyles() {
     }
     .svc {
       --tone: var(--idle);
+      color: var(--text);
       display: grid;
       gap: 14px;
       align-content: start;
@@ -3237,6 +3483,14 @@ function managerStyles() {
 }
 
 function html(csrfToken = "") {
+  const nodeOnly = serverRole === "worker";
+  const hasNode = serverRole !== "primary";
+  const roleNames = { primary: "主服务器", worker: "视频处理节点", combined: "主站 + 节点" };
+  const help = {
+    primary: "运行博客、数据库和上传 API，可分发任务到其他机器。",
+    worker: "仅处理视频任务，不启动网站和数据库。",
+    combined: "本机运行完整博客，同时接收视频处理任务。"
+  };
   return String.raw`<!doctype html>
 <html lang="en">
 <head>
@@ -3261,6 +3515,14 @@ function html(csrfToken = "") {
       <button class="button" type="button" id="logoutButton" lang="zh-CN">退出登录</button>
     </header>
 
+    <section class="panel server-role" aria-labelledby="roleTitle" lang="zh-CN">
+      <div><h2 id="roleTitle">服务器角色</h2><p id="roleNote">${help[serverRole]}</p></div>
+      <div class="mode-switch" role="group" aria-label="服务器角色">
+        ${Object.entries(roleNames).map(([id, label]) => '<button class="button" type="button" disabled data-role="' + id
+          + '" aria-pressed="' + (serverRole === id) + '">' + label + '</button>').join("")}
+      </div>
+    </section>
+
     <div class="console">
       <section class="overview" id="overview" data-tone="pending" aria-labelledby="overviewTitle">
         <div class="overview-main">
@@ -3281,10 +3543,12 @@ function html(csrfToken = "") {
           <button class="button primary" type="button" data-stack="start-all">Start all</button>
           <button class="button warn" type="button" data-stack="restart-all">Restart all</button>
           <button class="button danger" type="button" data-stack="stop-all">Stop all</button>
-          ${systemd ? "" : '<button class="button" type="button" data-stack="refresh-app">Update API + Web</button>'}
+          ${systemd ? "" : '<button class="button" type="button" data-stack="refresh-app">Update ' + appNames() + '</button>'}
         </div>
         <p class="dlg-warning" data-launch-block hidden></p>
-        <p class="service-help">Start: PostgreSQL → CMS → API → Web. Stop: reverse order. ${systemd ? "Units are managed by systemd." : "Restart reuses the current Web build. Update API + Web stops both services, installs their dependencies, then builds Web in Production and starts both services."}</p>
+        <p class="service-help">${nodeOnly ? "Node mode manages Video Worker only. Finish active jobs before updating." :
+          "Start order · " + (hasNode ? "PostgreSQL → CMS → Worker → API → Web" : "PostgreSQL → CMS → API → Web") +
+          ". Stop in reverse order. " + (systemd ? "Units are managed by systemd." : "Restart reuses the current Web build. Update installs dependencies and rebuilds Production Web.")}</p>
       </section>
 
       <section class="panel activity current-tasks" id="activity" aria-labelledby="currentTasksTitle">
@@ -3300,7 +3564,7 @@ function html(csrfToken = "") {
             <ol class="operation-steps" id="operationSteps"></ol>
             <div class="operation-logs">
               <button class="button" type="button" data-log="app-dependencies">View dependency install log</button>
-              <button class="button" type="button" data-log="web-build">View Web build log</button>
+              ${nodeOnly ? "" : '<button class="button" type="button" data-log="web-build">View Web build log</button>'}
               <button class="button" type="button" data-log="repo">View Git log</button>
             </div>
           </details>
@@ -3320,12 +3584,13 @@ function html(csrfToken = "") {
           <h3>Live output</h3>
           <span class="live-state" id="liveLogState"><span class="live-state-dot" aria-hidden="true"></span><span id="liveLogStateText">Idle</span></span>
           <div class="chan-tabs" role="group" aria-label="Live output source">
-            <button class="chan-tab" type="button" data-log="web" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>Web</button>
+            ${hasNode ? '<button class="chan-tab" type="button" data-log="worker" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>Worker</button>' : ""}
+            <button class="chan-tab" ${nodeOnly ? "hidden" : ""} type="button" data-log="web" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>Web</button>
             <button class="chan-tab" type="button" data-log="app-dependencies" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>Dependencies</button>
-            <button class="chan-tab" type="button" data-log="web-build" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>Build</button>
-            <button class="chan-tab" type="button" data-log="api" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>API</button>
-            <button class="chan-tab" type="button" data-log="cms" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>CMS</button>
-            <button class="chan-tab" type="button" data-log="schema" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>Schema</button>
+            <button class="chan-tab" ${nodeOnly ? "hidden" : ""} type="button" data-log="web-build" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>Build</button>
+            <button class="chan-tab" ${nodeOnly ? "hidden" : ""} type="button" data-log="api" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>API</button>
+            <button class="chan-tab" ${nodeOnly ? "hidden" : ""} type="button" data-log="cms" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>CMS</button>
+            <button class="chan-tab" ${nodeOnly ? "hidden" : ""} type="button" data-log="schema" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>Schema</button>
             <button class="chan-tab" type="button" data-log="repo" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>Git</button>
             <button class="chan-tab" type="button" data-log="manager" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>Manager</button>
           </div>
@@ -3338,7 +3603,7 @@ function html(csrfToken = "") {
           </div>
         </header>
         <div class="log" id="log" role="region" aria-label="Live service output" aria-live="off" tabindex="0">
-          <div class="log-empty"><p>Loading Web output</p><p class="log-empty-sub">Connecting to the live output buffer...</p></div>
+          <div class="log-empty"><p>Loading ${nodeOnly ? "Worker" : "Web"} output</p><p class="log-empty-sub">Connecting to the live output buffer...</p></div>
         </div>
         <footer class="log-foot">
           <span class="follow-pill on" id="followPill" title="Auto-scrolling to newest output">Follow</span>
@@ -3365,10 +3630,11 @@ function html(csrfToken = "") {
               <details class="command-reference">
                 <summary>Checkout and commands</summary>
                 <dl class="ledger" id="repoLocation"></dl>
-                <p class="service-help">${systemd
-                  ? "Pull updates the reviewed commit and restarts affected running checkout units. Automatic schema upgrades require CMS, API and Web in this checkout. Production Web rebuilds before starting. Separate releases require deployment."
+                <p class="service-help">${nodeOnly
+                  ? "Pull updates the checked-out code. A worker update installs the API workspace and restarts the video node without running a CMS upgrade or a Web build."
+                  : systemd ? "Pull updates the reviewed commit and restarts affected running checkout units. Automatic schema upgrades require CMS, API and Web in this checkout. Production Web rebuilds before starting. Separate releases require deployment."
                   : process.platform === "win32"
-                    ? "Pull fast-forwards to the reviewed commit and keeps unrelated edits. Pull and update API + Web installs dependencies and applies required CMS schema changes before building and starting the apps. Pull only leaves service updates to you. Retry update can resume the saved commit or replace it with a reviewed fast-forward."
+                    ? "Pull fast-forwards to the reviewed commit and keeps unrelated edits. Pull and update installs dependencies and applies required CMS schema changes before building and starting the selected services. Pull only leaves service updates to you. Retry update can resume the saved commit or replace it with a reviewed fast-forward."
                     : LOCAL_UPDATE_UNAVAILABLE}</p>
                 <code>node scripts/service-control.cjs repo status</code><code>node scripts/service-control.cjs repo fetch</code><code>node scripts/service-control.cjs repo pull [COMMIT]</code>${systemd ? '<code id="repoDeployCommand"></code>' : ""}${process.platform === "win32" ? "<code>node scripts/service-control.cjs stack pull-update [COMMIT]</code><code>node scripts/service-control.cjs stack pull-update NEW --supersede PENDING</code><code>node scripts/service-control.cjs repo pull NEW --supersede PENDING</code>" : ""}
               </details>
@@ -3389,9 +3655,12 @@ function html(csrfToken = "") {
               <button class="button warn" type="button" data-manager="restart" aria-describedby="managerIssue" disabled>Restart Manager</button>
               <button class="button" type="button" data-log="manager" aria-label="Watch Service Manager output">Logs</button>
             </div>
+            ${process.platform === "win32" ? '<details class="command-reference" id="bootTasks" lang="zh-CN"><summary>Windows 开机自启</summary>'
+              + '<p class="service-help">修改本仓库的开机任务，当前进程保持原状。视频节点自启在节点卡片中单独设置。</p>'
+              + '<div class="worker-tools" id="bootControls"></div><p class="service-help" role="status" id="bootStatus"></p></details>' : ""}
             <details class="command-reference">
               <summary>How restart works and commands</summary>
-              <p class="service-help">Restart reloads the Manager's code and settings; PostgreSQL, CMS, API and Web keep running. ${systemd
+              <p class="service-help">Restart reloads the Manager's code and settings. Managed services keep running. ${systemd
                 ? "It asks systemd to restart " + MANAGER_UNIT + " through the sudoers entry."
                 : "It uses deployment/windows/manager-service.ps1, like npm run manager:restart."} Sessions live in memory, so sign in again afterwards.</p>
               ${systemd
@@ -3403,13 +3672,13 @@ function html(csrfToken = "") {
       </div>
     </div>
 
-    ${envSection()}
+    ${envSection(serverRole)}
     <section class="settings" aria-labelledby="settingsTitle">
       <div class="section-head">
         <h2 id="settingsTitle">Settings</h2>
       </div>
       <div class="settings-grid">
-        <section class="panel" aria-label="Publishing credentials">
+        <section class="panel" aria-label="Publishing credentials" ${nodeOnly ? "hidden" : ""}>
           <header class="panel-head">
             <h3>Publishing credentials</h3>
             <span class="path-chip" id="tokenPath">Checking...</span>
@@ -3481,7 +3750,7 @@ function html(csrfToken = "") {
           </div>
         </section>
 
-        <aside class="panel" aria-label="Database">
+        <aside class="panel" aria-label="Database" ${nodeOnly ? "hidden" : ""}>
           <header class="panel-head">
             <h3>Database</h3>
             <span class="path-chip">PostgreSQL</span>
@@ -3513,8 +3782,11 @@ function html(csrfToken = "") {
   <script>
     const API_BASE = ${JSON.stringify(MANAGER_BASE_PATH)};
     const PAGE_INSTANCE = ${JSON.stringify(MANAGER_INSTANCE)};
+    const SERVER_ROLE = ${JSON.stringify(serverRole)};
+    const APP_NAMES = ${JSON.stringify(appNames())};
     const MUTATION_HEADERS = {
       "Content-Type": "application/json",
+      "X-Manager-Role": SERVER_ROLE,
       "X-Manager-CSRF": ${JSON.stringify(csrfToken)}
     };
     const backupPassword = document.getElementById("backupPassword");
@@ -3557,9 +3829,10 @@ function html(csrfToken = "") {
     }
     const AUTO_REFRESH_INTERVAL_MS = 2000;
     const LOG_SOURCE_LABELS = Object.freeze({
+      worker: "Video Worker",
       web: "Web",
       "web-build": "Web build",
-      "app-dependencies": "API + Web dependencies",
+      "app-dependencies": "${nodeOnly ? "Video Worker" : "API + Web"} dependencies",
       schema: "CMS schema",
       api: "Upload API",
       cms: "Directus CMS",
@@ -3567,7 +3840,7 @@ function html(csrfToken = "") {
       manager: "Service Manager"
     });
     const IMPACT_LABELS = Object.freeze({
-      api: "API", web: "Web", dependencies: "Dependencies", cms: "CMS", schema: "CMS schema", manager: "Manager", deployment: "Deployment files"
+      api: "API", web: "Web", worker: "Video Worker", dependencies: "Dependencies", cms: "CMS", schema: "CMS schema", manager: "Manager", deployment: "Deployment files"
     });
     const AFTER_LABELS = Object.freeze({
       rootOrCmsDependencies: ${JSON.stringify(LOCAL_DEPENDENCY_STEP)}, cms: "Restart Directus CMS",
@@ -3654,7 +3927,7 @@ function html(csrfToken = "") {
     let refreshPromise = null;
     let statusRefreshing = false;
     let statusGeneration = 0;
-    let activeLogService = "web";
+    let activeLogService = SERVER_ROLE === "worker" ? "worker" : "web";
     let logPollingEnabled = true;
     let logPollIntervalMs = 3000;
     let logPollTimer = null;
@@ -3692,13 +3965,19 @@ function html(csrfToken = "") {
     }
 
     function syncActionControls() {
+      document.querySelectorAll("#bootControls button").forEach(button => { button.disabled = busy || !statusAvailable; });
       const launchBlock = repo?.appLaunchBlockReason || "";
       document.querySelectorAll("[data-launch-block]").forEach(note => {
         note.textContent = launchBlock;
         note.hidden = !launchBlock;
       });
-      document.querySelectorAll("[data-action], [data-stack], [data-web-mode], [data-repo], [data-manager], #tokenForm button, #tokenForm input").forEach(control => {
+      const worker = state?.services?.find(item => item.id === "worker");
+      document.querySelectorAll("[data-action], [data-stack], [data-web-mode], [data-repo], [data-manager], [data-role], [data-worker], #tokenForm button, #tokenForm input").forEach(control => {
         let reason = busy ? "A service operation is running." : !statusAvailable ? "Refresh service status before running a command." : "";
+        if (control.dataset.role && state?.manager?.roleLocked) reason ||= "服务器角色由进程环境指定。";
+        if (control.dataset.worker === "startup" && worker?.startup?.enabled == null) reason ||= worker?.startup?.error || "无法读取开机自启状态";
+        if (worker?.active && ((control.dataset.id === "worker" && control.dataset.action !== "start")
+            || ["stop-all", "restart-all", "refresh-app"].includes(control.dataset.stack))) reason ||= "请等待节点完成处理和回传。";
         if (control.form === tokenForm) reason ||= state?.uploadTokens?.blocked;
         if (control.dataset.stack === "refresh-app" && repo?.updateTarget) reason ||= ${JSON.stringify(RETRY_LOCAL_UPDATE)};
         if ((["api", "web"].includes(control.dataset.id) && control.dataset.action !== "stop")
@@ -3723,21 +4002,22 @@ function html(csrfToken = "") {
           if (state?.manager) renderManagerStatus(state.manager, control, reason);
         }
         control.disabled = Boolean(reason);
-        if (control.matches("[data-action], [data-stack], [data-web-mode], [data-repo], [data-manager], #tokenForm [type=submit]")) control.title = reason;
+        if (control.matches("[data-action], [data-stack], [data-web-mode], [data-repo], [data-manager], [data-worker], [data-role], #tokenForm [type=submit]")) control.title = reason;
       });
     }
 
     function renderCurrentTasks(operation) {
-      // Use accepted journal records for all four services, including CLI commands
+      // Use accepted journal records for all managed services, including CLI commands
       // and reloads. Completed/interrupted records stay in the detail panel only.
-      const names = { postgres: "PostgreSQL", cms: "CMS", api: "API", web: "web", "app-dependencies": "API 与 Web 依赖", schema: "CMS 数据结构", repo: "Git 仓库", manager: "Manager" };
+      const names = { postgres: "PostgreSQL", cms: "CMS", api: "API", web: "web", worker: "Video Worker", "app-dependencies": "${nodeOnly ? "节点依赖" : "API 与 Web 依赖"}", schema: "CMS 数据结构", repo: "Git 仓库", manager: "Manager" };
       const actions = { start: "启动", stop: "停止", restart: "重启", "rebuild-restart": "构建并重启" };
-      const labels = { "start-all": "启动全部服务", "stop-all": "停止全部服务", "restart-all": "重启全部服务", "refresh-app": "更新 API 和 web", "upload-tokens": "保存令牌并重启 API",
-        "env:save": "保存配置", "env:apply": "保存并应用配置",
-        "repo:fetch": "检查仓库更新", "repo:pull": "拉取仓库更新", "pull-update": "拉取仓库并更新 API 和 Web" };
+      const labels = { "start-all": "启动全部服务", "stop-all": "停止全部服务", "restart-all": "重启全部服务", "refresh-app": "更新 ${hasNode ? appNames() : "API 和 web"}", "upload-tokens": "保存令牌并重启 API",
+        "env:save": "保存配置", "env:apply": "保存并应用配置", "worker:probe": "检测 GPU", "worker:startup": "设置节点开机自启",
+        "manager:role": "切换服务器角色", "worker:pair": "配对本机节点",
+        "repo:fetch": "检查仓库更新", "repo:pull": "拉取仓库更新", "pull-update": "拉取仓库并更新 ${hasNode ? appNames() : "API 和 Web"}" };
       const phases = { install: "安装依赖", start: "启动并检查健康状态", stop: "停止并等待退出", build: "构建生产版本", "recovery-stop": "停止服务以恢复", "recovery-build": "重新构建原模式", "recovery-start": "恢复原模式",
         migrate: "升级数据结构", "check-schema": "检查 CMS 健康状态和管理员权限", resume: "核对待完成的提交",
-        fetch: "获取并检查远程提交", pull: "快进到目标提交", preflight: "重启前检查" };
+        fetch: "获取并检查远程提交", pull: "快进到目标提交", preflight: "重启前检查", probe: "验证 GPU 滤镜", startup: "更新系统启动配置" };
       let markup = '<p>当前没有正在执行的任务</p>';
       if (operation?.state === "running") {
         const [service, action] = operation.label.split(":");
@@ -3770,14 +4050,14 @@ function html(csrfToken = "") {
         finishedOperations.add(operation.id);
         if (finishedOperations.size > 24) finishedOperations.delete(finishedOperations.values().next().value);
       }
-      const names = { postgres: "PostgreSQL", cms: "Directus CMS", api: "Upload API", web: "Frontend Web", "app-dependencies": "API + Web dependencies", schema: "CMS schema", repo: "Git repository", manager: "Manager" };
+      const names = { postgres: "PostgreSQL", cms: "Directus CMS", api: "Upload API", web: "Frontend Web", worker: "Video Worker", "app-dependencies": "${nodeOnly ? "Video Worker" : "API + Web"} dependencies", schema: "CMS schema", repo: "Git repository", manager: "Manager" };
       const phases = { install: "Install dependencies", start: "Start and verify", stop: "Stop and wait", build: "Build production Web", "recovery-stop": "Stop for recovery", "recovery-build": "Rebuild previous mode", "recovery-start": "Restore previous mode",
         migrate: "Upgrade schema", "check-schema": "Check CMS health and admin access", resume: "Verify saved target",
-        fetch: "Fetch and check", pull: "Fast-forward", preflight: "Check restart" };
-      const labels = { "start-all": "Start all services", "stop-all": "Stop all services", "restart-all": "Restart all services", "refresh-app": "Update API + Web", "upload-tokens": "Save tokens and restart API",
+        fetch: "Fetch and check", pull: "Fast-forward", preflight: "Check restart", probe: "Test GPU", startup: "Configure startup" };
+      const labels = { "start-all": "Start all services", "stop-all": "Stop all services", "restart-all": "Restart all services", "refresh-app": "Update ${appNames()}", "upload-tokens": "Save tokens and restart API",
         "env:save": "Save configuration", "env:apply": "Save and apply configuration",
         "web:rebuild-restart": "Build and restart Web",
-        "repo:fetch": "Check for updates", "repo:pull": "Pull repository updates", "pull-update": "Pull and update API + Web" };
+        "repo:fetch": "Check for updates", "repo:pull": "Pull repository updates", "pull-update": "Pull and update ${appNames()}" };
       const parts = operation.label.split(":");
       const label = labels[operation.label] || (parts[0] === "web-mode" ? "Switch Web to " + parts[1] : (names[parts[0]] || parts[0]) + (parts[1] ? " · " + parts[1] : ""));
       const panel = document.getElementById("operationPanel");
@@ -3993,6 +4273,7 @@ function html(csrfToken = "") {
 
     function issueText(item) {
       if (item.healthy) return "";
+      if (item.id === "worker") return item.error || "节点未运行。首次使用请先配置工作目录、令牌和媒体工具。";
       if (item.kind === "systemd") return item.error || (item.running
         ? "Health check failed" + (item.status ? " (HTTP " + item.status + ")" : "") + "."
         : item.serviceName + ": " + item.unitState);
@@ -4046,12 +4327,40 @@ function html(csrfToken = "") {
       return '<div class="fact"><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>';
     }
 
+    function workerTools(item) {
+      const status = item.startup?.enabled;
+      const action = status == null ? "开机自启不可用" : status ? "关闭开机自启" : "开启开机自启";
+      const phases = { receiving: "接收素材", processing: "正在处理", ready: "等待取回", failed: "处理失败" };
+      const jobs = (item.tasks || []).map(job => '<li>' + esc(job.id.slice(0, 8)) + ' · ' + esc(phases[job.state] || job.state)
+        + ' · ' + esc(new Date(job.created).toLocaleString()) + '</li>').join("");
+      const canPair = SERVER_ROLE === "combined" && item.healthy && item.origin?.startsWith("http://");
+      const local = SERVER_ROLE === "combined" ? '<button class="button" type="button" data-configure="api">主站连接设置</button>' : "";
+      const pair = canPair ? '<button class="button" type="button" data-worker="pair">配对并设为本站默认</button>' : "";
+      const hint = canPair ? "先在主站连接设置中保存并应用本机地址，再配对。现有任务仍使用原节点。" :
+        "在主站上传页配对。回环地址只供本机、反向代理或 SSH 隧道使用。";
+      return '<div class="worker-tools" lang="zh-CN">'
+        + '<button class="button" type="button" data-configure="worker">节点配置</button>' + local + pair
+        + '<button class="button" type="button" data-worker="probe">检测 GPU</button>'
+        + '<button class="button" type="button" data-worker="startup">' + action + '</button></div>'
+        + (item.startup?.error ? '<p class="service-help">' + esc(item.startup.error) + '</p>' : "")
+        + (jobs ? '<ul class="worker-jobs">' + jobs + '</ul>' : "")
+        + '<p class="service-help">' + hint + '</p>';
+    }
+
     function serviceCard(item) {
       const status = serviceState(item);
-      const target = item.kind !== "process" ? item.serviceName : item.healthUrl;
+      const target = item.id === "worker" && item.origin ? item.origin : item.kind !== "process" ? item.serviceName : item.healthUrl;
       const pids = item.pids && item.pids.length ? item.pids.join(", ") : "N/A";
       let facts;
-      if (item.kind === "systemd") {
+      if (item.id === "worker") {
+        const caps = item.capabilities;
+        const result = ok => caps ? (ok ? "可用" : "未通过") : "待检测";
+        const device = !caps ? "待检测" : caps.software ? "软件 Vulkan" : caps.device || "未识别设备";
+        facts = [fact("PID", pids), fact("任务 / 并发", item.running ? item.active + " / " + item.capacity : "—"),
+          fact("开机自启", item.startup?.enabled == null ? "未知" : item.startup.enabled ? "已开启" : "已关闭"),
+          fact("GPU", device), fact("Vulkan + libplacebo", result(caps?.vulkan)), fact("zscale", result(caps?.zscale)),
+          fact("FFmpeg", result(caps?.ffmpeg)), fact("FFprobe", result(caps?.ffprobe))];
+      } else if (item.kind === "systemd") {
         facts = [fact("Unit", item.unitState), fact("State", item.subState || "N/A"),
           fact("Main PID", pids), fact(item.id === "postgres" ? "DB check" : "HTTP",
             item.id === "postgres" ? (item.healthy ? "OK" : "N/A") : item.status || "N/A")];
@@ -4100,19 +4409,21 @@ function html(csrfToken = "") {
         + (issue ? '<div class="svc-error"><p class="svc-issue">' + esc(issue) + '</p>'
           + '<button class="button copy-error" type="button" data-copy-error="' + esc(item.id) + '" aria-label="Copy ' + esc(item.name) + ' error">Copy error</button></div>' : "")
         + '<dl class="facts">' + facts.join("") + '</dl>'
-        + '<p class="service-help">' + (item.kind === "systemd" && item.id === "web"
+        + (item.id === "worker" ? workerTools(item) : '<p class="service-help">' + (item.kind === "systemd" && item.id === "web"
           ? (item.modeSwitchAvailable ? "Switching to Production stops Web, builds it, then starts it. Restart reuses the selected mode." : "To enable mode switching, follow the Linux Web setup in docs/linux-deployment.md.")
           : item.kind === "systemd" ? "Start, stop and restart control the systemd unit." : item.id === "web"
           ? (item.mode === "production" ? 'Start and Restart reuse the current production build. Source changes require Build + Restart; a failed build leaves Web stopped. Check the Build log before retrying.' : 'Development runs hot reload. Restart reloads the process; switch to Production to build for deployment.')
           : item.id === "postgres" ? 'Controls the Windows database service. Start all checks dependencies in order.'
           : item.id === "api" ? 'Restart reloads API code and configuration. Wait for uploads and conversions to finish first.'
-          : 'Restart reloads CMS configuration. PostgreSQL should be healthy first.') + '</p>'
+          : 'Restart reloads CMS configuration. PostgreSQL should be healthy first.') + '</p>')
         + '<details class="command-reference"><summary>Equivalent commands</summary>'
-        + (item.kind === "systemd" ? ['start', 'restart', 'stop', 'status'].map(action => '<code>systemctl ' + action + ' ' + esc(item.serviceName) + '</code>').join('') : ['start', 'restart', 'stop', 'status', 'health'].map(action => '<code>npm run ' + esc(item.id) + ':' + action + '</code>').join(''))
+        + (item.id === "worker" ? ['start', 'restart', 'stop', 'status', 'health'].map(action => '<code>node scripts/service-control.cjs worker ' + action + '</code>').join('')
+          : item.kind === "systemd" ? ['start', 'restart', 'stop', 'status'].map(action => '<code>systemctl ' + action + ' ' + esc(item.serviceName) + '</code>').join('') : ['start', 'restart', 'stop', 'status', 'health'].map(action => '<code>npm run ' + esc(item.id) + ':' + action + '</code>').join(''))
         + (item.id === 'web' && item.mode === 'production' ? '<code>node scripts/service-control.cjs web rebuild-restart</code>' : '') + '</details>'
         + (["api", "web"].includes(item.id) ? '<p class="dlg-warning" data-launch-block hidden></p>' : "")
         + '<div class="svc-ops">'
         + webMode
+        + (item.id === "api" && SERVER_ROLE === "primary" ? '<button class="button" type="button" data-configure="api">处理服务器地址</button>' : "")
         + '<button class="button' + (item.running ? "" : " primary") + '" type="button" data-action="start" data-id="' + esc(item.id) + '" aria-label="Start ' + esc(item.name) + '">Start</button>'
         + '<button class="button warn" type="button" data-action="restart" data-id="' + esc(item.id) + '" aria-label="Restart ' + esc(item.name) + '">Restart</button>'
         + rebuild
@@ -4416,7 +4727,7 @@ function html(csrfToken = "") {
       if (document.querySelector('#actionDialog [name="restartManager"]:checked')) body.restartManager = true;
       if (choice === "pull-update" || choice === "supersede") {
         if (label === "Apply schema") body.applySchema = true;
-        await submitOperation("/api/stack/pull-update", label === "Pull" || replace ? "Pull and update API + Web" : label, body);
+        await submitOperation("/api/stack/pull-update", label === "Pull" || replace ? "Pull and update " + APP_NAMES : label, body);
       } else {
         await submitOperation("/api/repo/pull", replace ? "Pull only" : label, body);
       }
@@ -4478,9 +4789,9 @@ function html(csrfToken = "") {
             + "Stop Web and API, install dependencies, apply the schema at " + target.short
             + (production ? ", rebuild Production Web" : "") + " and start both services. " + schemaWarning;
         }
-      } else if (schemaChange || repo.impact.api || repo.impact.web || repo.impact.dependencies) {
+      } else if (schemaChange || repo.impact.api || repo.impact.web || repo.impact.worker || repo.impact.dependencies) {
         const update = {
-          value: "pull-update", label: "Pull and update API + Web", confirmLabel: "Pull and update", style: "warn",
+          value: "pull-update", label: "Pull and update " + APP_NAMES, confirmLabel: "Pull and update", style: "warn",
           disabled: Boolean(repo.updateBlockReason),
           description: repo.updateBlockReason ? "" : "Checks the update while the site keeps serving, then stops Web and API, pulls, installs dependencies"
             + (schemaChange ? ", upgrades the CMS schema" : "") + (production ? ", rebuilds Production Web" : "")
@@ -4494,9 +4805,25 @@ function html(csrfToken = "") {
         choices.push(update, pull);
         selected = update.disabled ? pull : update;
       } else {
-        summary += " Only the checkout changes. API and Web keep running.";
+        summary += " Only the checkout changes. Running services stay online.";
       }
 
+      if (repo.mode === "windows" && SERVER_ROLE !== "primary") {
+        const workerOnly = SERVER_ROLE === "worker";
+        if (workerOnly && repo.updatePending) summary = "Resume the reviewed worker update to " + target.short + ".";
+        for (const choice of choices) {
+          if (choice.value === "pull") {
+            if (workerOnly) choice.description = "Keep the running node on its loaded code. Restart after checking the new dependencies.";
+            else choice.description += " The running worker stays online.";
+          } else if (!choice.disabled && choice.value !== "supersede-pull") {
+            if (workerOnly) {
+              choice.description = "Stop the idle node, update its API dependencies and start Video Worker. No CMS migration or Web build.";
+              choice.warning = "The node refuses to stop while it is processing or returning a job.";
+            } else choice.description += " The worker stops after the API and starts before it.";
+          }
+        }
+        if (!workerOnly && (repo.updatePending || label === "Apply schema")) summary += " The local worker is included.";
+      }
       // Status describes the current HEAD. Pin the post-pull command to the reviewed
       // revision and keep the whole plan stable if status refreshes during review.
       const deploy = repo.deployCommand?.replace(" " + repo.head.hash, " " + target.hash);
@@ -4510,7 +4837,7 @@ function html(csrfToken = "") {
             ? { text: "Upgrade the CMS schema before API and Web load the new code", command: ${JSON.stringify(SCHEMA_UPGRADE_COMMAND)} }
             : { text: "Choose Apply schema to upgrade the CMS schema and update API + Web" });
           if (darwin) steps.push({ text: "Install API and Web dependencies, rebuild Production Web if needed and restart API, then Web" });
-          else if (!schemaChange && value !== "supersede-pull") steps.push({ text: "Run Update API + Web (Services panel)" });
+          else if (!schemaChange && value !== "supersede-pull") steps.push({ text: "Run Update " + APP_NAMES + " (Services panel)" });
         }
         if (followUp.release) steps.push({ text: "Deploy release units with", command: deploy });
         if (followUp.manager && !restartManager) steps.push({ text: "Restart Manager" });
@@ -4576,7 +4903,7 @@ function html(csrfToken = "") {
 
     async function restartManager() {
       if (busy || !statusAvailable || managerBlockReason()) return;
-      if (!await confirmAction("Restart Service Manager? PostgreSQL, CMS, API and Web keep running. Manager first checks that its code on disk loads. This page reconnects when the new Manager is ready; sign in again because sessions are kept in memory.", "Restart Manager")) return;
+      if (!await confirmAction("Restart Service Manager? Managed services keep running. Manager first checks that its code on disk loads. This page reconnects when the new Manager is ready; sign in again because sessions are kept in memory.", "Restart Manager")) return;
       if (busy || !statusAvailable || managerBlockReason()) return;
       managerRestartFeedback = { cls: "warn", label: "Checking", tone: "warn", issue: "Checking the launcher, login settings and Manager code…" };
       setBusy(true);
@@ -4657,6 +4984,12 @@ function html(csrfToken = "") {
     }
 
     function render(data) {
+      if (data.manager.role && data.manager.role !== SERVER_ROLE) {
+        statusAvailable = false;
+        syncActionControls();
+        setActionReadout("服务器角色已在另一页面切换，请重新载入本页。", "error");
+        return;
+      }
       state = data;
       statusAvailable = true;
       renderSummary(data);
@@ -4691,7 +5024,7 @@ function html(csrfToken = "") {
       updateLogControls();
       renderUploadTokens(data.uploadTokens);
       renderManagerFacts(data.manager);
-      databaseMeta.innerHTML = [
+      if (data.database) databaseMeta.innerHTML = [
         ledgerRow("Status", data.database.healthy ? "Healthy" : "Unavailable", data.database.healthy ? "good" : "bad"),
         ledgerRow("Path", data.database.path),
         ledgerRow("Tables", data.database.tables),
@@ -4741,6 +5074,81 @@ function html(csrfToken = "") {
       return refreshPromise;
     }
 
+    async function selectRole(button) {
+      const role = button.dataset.role;
+      if (role === SERVER_ROLE || busy || !statusAvailable) return;
+      if (tokenFormDirty || document.querySelector('#envFields [data-changed="true"]')) {
+        setActionReadout("请先保存或撤销尚未提交的配置。", "error");
+        return;
+      }
+      const scope = role === "worker" ? "纯节点模式不再管理主站服务。需要关闭它们时请先在本页停止。"
+        : role === "combined" ? "可同时运行博客和独立的视频处理节点。" : "请先停止本机节点并关闭其开机自启。";
+      if (!await confirmAction("切换到“" + button.textContent + "”？" + scope + " 只更改管理范围，现有进程保持原状。", "切换角色")) return;
+      setBusy(true);
+      try {
+        const response = await managerFetch(apiPath("/api/manager/role"), { method: "POST", headers: MUTATION_HEADERS,
+          body: JSON.stringify({ previous: SERVER_ROLE, role }), signal: AbortSignal.timeout(25000) });
+        const data = await response.json();
+        if (!response.ok || data.role !== role) throw new Error(data.error || "未确认角色切换，请刷新。");
+        location.reload();
+      } catch (error) { setActionReadout(error.message, "error"); setBusy(false); }
+    }
+
+    async function workerAction(action) {
+      const worker = state?.services.find(item => item.id === "worker");
+      if (!worker || busy || !statusAvailable) return;
+      if (action === "probe") return submitOperation("/api/worker/probe", "检测 GPU");
+      if (action === "pair") {
+        if (!await confirmAction("将 " + worker.origin + " 配对到本站并设为新上传的默认处理节点？已配对时会同步当前令牌，原任务的节点编号保持不变。", "配对并设为默认")) return;
+        return submitOperation("/api/worker/pair", "配对本机节点");
+      }
+      if (action !== "startup" || worker.startup?.enabled == null) return;
+      const enabled = !worker.startup.enabled;
+      const label = enabled ? "开启开机自启" : "关闭开机自启";
+      if (!await confirmAction(label + "？仅修改本机 Video Worker 的 " + worker.startup.kind + " 设置，不改变当前运行状态。", label)) return;
+      await submitOperation("/api/worker/startup", label, { enabled });
+    }
+
+    const bootTasks = document.getElementById("bootTasks");
+    if (bootTasks) {
+      const controls = document.getElementById("bootControls");
+      const status = document.getElementById("bootStatus");
+      async function loadBootTasks() {
+        controls.replaceChildren();
+        status.textContent = "正在读取任务计划程序…";
+        try {
+          const response = await managerFetch(apiPath("/api/startup"), { cache: "no-store", signal: AbortSignal.timeout(25000) });
+          const data = await response.json();
+          if (!response.ok) throw new Error(data.error);
+          for (const task of data.tasks) {
+            const label = (task.enabled ? "关闭" : "开启") + (task.id === "manager" ? " Manager " : "主站") + "自启";
+            const button = document.createElement("button");
+            button.type = "button";
+            button.className = "button";
+            button.textContent = label;
+            button.onclick = async () => {
+              if (busy || !statusAvailable) return;
+              const scope = task.id === "manager" ? "仅涉及 Manager。" : "主站包含 PostgreSQL、CMS、API 和 Web。";
+              if (!await confirmAction(label + "？" + scope + " 使用当前 Windows 账户的计划任务。", label)) return;
+              setBusy(true);
+              try {
+                const res = await managerFetch(apiPath("/api/startup"), { method: "POST", headers: MUTATION_HEADERS,
+                  body: JSON.stringify({ target: task.id, enabled: !task.enabled }), signal: AbortSignal.timeout(25000) });
+                const result = await res.json();
+                if (!res.ok) throw new Error(result.error);
+                await loadBootTasks();
+              } catch (error) { status.textContent = error.message; }
+              finally { setBusy(false); }
+            };
+            controls.append(button);
+          }
+          syncActionControls();
+          status.textContent = data.tasks.map(item => (item.id === "manager" ? "Manager" : "主站") + (item.enabled ? " 已开启" : " 已关闭")).join(" · ");
+        } catch (error) { status.textContent = error.message; }
+      }
+      bootTasks.ontoggle = () => { if (bootTasks.open) void loadBootTasks(); };
+    }
+
     async function runServiceAction(id, action) {
       if (busy || !statusAvailable) return;
       const service = state?.services?.find(item => item.id === id);
@@ -4749,6 +5157,7 @@ function html(csrfToken = "") {
       if (["stop", "restart", "rebuild-restart"].includes(action)) {
         const impact = action === "rebuild-restart" ? " Web will be offline during the build. If it fails, Web stays stopped. Check the Build log before retrying."
           : id === "api" ? " Active uploads and conversions will be interrupted."
+          : id === "worker" ? " 仅操作本机节点。处理和回传期间无法停机。"
           : id === "postgres" ? " CMS and dependent requests will lose database access."
           : id === "cms" ? " Content and management requests may fail until CMS is healthy." : " Website requests will be interrupted.";
         if (!await confirmAction(label + " " + service.name + "?" + impact, label)) return;
@@ -4758,11 +5167,16 @@ function html(csrfToken = "") {
 
     async function runStackAction(action) {
       if (busy || !statusAvailable) return;
-      const labels = { "start-all": "Start all", "stop-all": "Stop all", "restart-all": "Restart all", "refresh-app": "Update API + Web" };
+      const labels = { "start-all": "Start all", "stop-all": "Stop all", "restart-all": "Restart all", "refresh-app": "Update " + APP_NAMES };
       const label = labels[action];
       if (!label) return;
       if (action !== "start-all") {
-        const message = action === "refresh-app"
+        const message = SERVER_ROLE === "worker"
+          ? (action === "refresh-app" ? "只更新视频节点的 API 依赖并重启节点，不操作主站或数据库。" : "只操作本机视频处理节点。")
+          : SERVER_ROLE === "combined" && action === "refresh-app"
+          ? "停止节点、Web 和 API，安装依赖并按需构建 Web，再依次启动节点、API、Web。更新期间网站和上传会中断。"
+          : SERVER_ROLE === "combined" ? label + " five services? Stop order · Web → API → Worker → CMS → PostgreSQL. Active uploads and website requests will be interrupted."
+          : action === "refresh-app"
           ? "Stop API and Web, install their dependencies, then start both services? Production Web will be rebuilt before startup. PostgreSQL and CMS stay running. Active uploads and website requests will be interrupted. Installation or build failure leaves API and Web stopped; fix the error and retry."
           : label + " four services? This interrupts website, CMS and upload requests, including active conversions. The stop order is Web → API → CMS → PostgreSQL.";
         if (!await confirmAction(message, label)) return;
@@ -5117,6 +5531,10 @@ function html(csrfToken = "") {
     }
 
     document.addEventListener("click", (event) => {
+      const roleButton = event.target.closest("[data-role]");
+      if (roleButton) { void selectRole(roleButton); return; }
+      const workerButton = event.target.closest("[data-worker]");
+      if (workerButton) { void workerAction(workerButton.dataset.worker); return; }
       const copyError = event.target.closest("[data-copy-error]");
       if (copyError) { if (!copyError.disabled) void copyServiceError(copyError); return; }
       const actionButton = event.target.closest("[data-action]");

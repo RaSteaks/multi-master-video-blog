@@ -6,7 +6,7 @@ const { atomicWrite, conflict, digest, invalid, localHistory, parseEnvFile } = r
 
 const slots = new Map([
   ["api", "apps/api/.env"], ["cms", "apps/cms/directus/.env"], ["web", "apps/web/.env.local"],
-  ["manager", ".env"], ["resources", null]
+  ["manager", ".env"], ["resources", null], ["worker", "deployment/video-worker/worker.env"]
 ]);
 const writer = "/usr/local/libexec/video-blog-env-writer";
 const changed = "环境文件已更改，请刷新后重新预览。";
@@ -50,7 +50,7 @@ function createEnvFiles({ root, platform, config, readUnit, managerUnit, process
     const source = {
       file, path: native ? "/etc/video-blog/" + file + ".env" : local,
       loader: file === "web" ? "Next.js · .env.local" : "本地文件 · .env",
-      unused: [], consumers: [], systemd: native, canApply: file !== "manager" && (native || platform === "win32")
+      unused: [], consumers: [], systemd: native, canApply: file !== "manager" && (native || platform === "win32" || file === "worker")
     };
     const docker = processEnv.container === "docker" || container
       || ["deployment/docker/.release.env", "deployment/docker/runtime.env", "deployment/docker/.env"].some(name => fs.existsSync(config.target(name)));

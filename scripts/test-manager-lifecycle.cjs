@@ -12,7 +12,7 @@ function harness(root = path.resolve(__dirname, ".."), env = {}, platform = "win
   // execFile alone, or a { execFile, spawn } stand-in for the whole module.
   const childProcess = typeof execFile === "function" ? { execFile } : execFile;
   const context = vm.createContext({ require: id => id === "node:child_process" && childProcess ? childProcess : modules[id] ?? requireModule(id), module: { exports: {} }, __dirname: path.join(root, "scripts"),
-    process: { env: { ...process.env, ...env }, pid: process.pid, execPath: process.execPath, platform }, console, Buffer, URL, AbortSignal, fetch, setTimeout, clearTimeout });
+    process: { env: { ...process.env, ...env }, pid: process.pid, execPath: process.execPath, platform, uptime: process.uptime }, console, Buffer, URL, AbortSignal, fetch, setTimeout, clearTimeout });
   vm.runInContext(source, context);
   // A VM require wrapper has no cache for snapshotLoadedCode to enumerate.
   const contract = "scripts/manager-repo.cjs";
@@ -25,6 +25,54 @@ function harness(root = path.resolve(__dirname, ".."), env = {}, platform = "win
 
 test("module import does not start an HTTP listener", () => {
   assert.equal(require("./manager-dashboard.cjs").server.listening, false);
+});
+
+test("the saved role scopes boot, stack control and logs without running services on selection", async t => {
+  const { bootCommand } = require("./windows-boot.cjs");
+  const root = temporaryRoot(t);
+  const manager = harness(root);
+  manager.run('var calls=[]; handleAction=async (id,action)=>{calls.push(id+":"+action); return {message:"ok"}};');
+  await manager.run('changeRole({previous:"primary",role:"combined"})');
+  assert.equal(manager.run("calls.length"), 0);
+  assert.equal(harness(root).run('managerStatus().role'), "combined");
+  await assert.rejects(manager.run('changeRole({previous:"primary",role:"worker"})'), { statusCode: 409 });
+  await manager.run('handleStackAction("start-all")');
+  assert.equal(manager.run('calls.join()'), "postgres:start,cms:start,worker:start,api:start,web:start");
+  await manager.run('calls=[];handleStackAction("start-primary")');
+  assert.equal(manager.run('calls.join()'), "postgres:start,cms:start,api:start,web:start");
+  await manager.run('calls=[];handleStackAction("stop-processes")');
+  assert.equal(manager.run('calls.join()'), "web:stop,api:stop,worker:stop,cms:stop");
+  await manager.run('changeRole({previous:"combined",role:"worker"})');
+  await manager.run('calls=[]; handleStackAction("start-all")');
+  assert.equal(manager.run('calls.join()'), "worker:start");
+  await assert.rejects(manager.run('handleStackAction("start-primary")'), { statusCode: 409 });
+  assert.equal(await manager.run('getDatabaseStatus()'), null);
+  assert.equal((await manager.run('readServiceLogs("worker")')).files.stdout, path.join("logs", "worker.out.log"));
+  assert.equal(bootCommand("primary", "worker"), null);
+  assert.equal(bootCommand("worker", "primary"), null);
+  assert.deepEqual(bootCommand("worker", "combined"), ["apps/api/src/server.cjs", "--video-worker", "--managed", "--worker-config"]);
+  assert.throws(() => bootCommand("user-command", "combined"));
+  manager.run('workerManager.startupStatus=async()=>({enabled:true})');
+  await assert.rejects(manager.run('changeRole({previous:"worker",role:"primary"})'), /自启/);
+  assert.equal(harness(root).run("serverRole"), "worker");
+});
+
+test("a systemd worker-only checkout restarts a failed worker update without a CMS connection", async t => {
+  const root = temporaryRoot(t);
+  const { run, context } = harness(root, { MANAGER_SERVER_ROLE: "worker" }, "linux");
+  context.unit = { LoadState: "loaded", WorkingDirectory: root, User: "node", ActiveState: "active",
+    ExecStart: "/usr/bin/node apps/api/src/server.cjs --video-worker --managed" };
+  run('var calls=[],broken=true;workerManager.assertIdle=async()=>null;readUnit=async name=>{if(name!=="video-blog-worker.service")throw Error("primary probed");return unit};' +
+    'handleAction=async (id,action)=>{calls.push(id+":"+action);if (broken && action==="start") throw Error("worker health failed")};' +
+    'repoUpdater.fastForward=async()=>({message:"changed"});' +
+    'var update=()=>pullSystemdCheckout({to:"a".repeat(40),upToDate:!broken,impact:broken?{api:true,web:true,cms:true,schema:true}:{}},false);');
+  await assert.rejects(run("update()"), /worker health failed/);
+  const pending = await run("readSchemaUpdate()");
+  assert.deepEqual(Array.from(pending.pending.running), ["worker"]);
+  assert.equal(pending.deferredSchema, true);
+  await run("broken=false;update()");
+  assert.equal(run("calls.join()"), "worker:stop,worker:start,worker:stop,worker:start");
+  assert.equal((await run("readSchemaUpdate()")).pending, null);
 });
 
 test("publishing settings follow the API unit's final environment file, independently of the checkout", async t => {

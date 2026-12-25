@@ -47,16 +47,6 @@ function Room({ id, scene, title, children }: {
   </section>;
 }
 
-// Intersect the projected paper rectangle with the visible part of the
-// cover. On phones most of the desk is outside the viewport.
-const [px, py, pw, ph] = scenes.journal.anchors.paper;
-const paperBounds = {
-  left: `max(${px * 100}%, (100% - 100cqw) / 2)`,
-  top: `max(${py * 100}%, (100% - 100cqh) / 2)`,
-  right: `max(${(1 - px - pw) * 100}%, (100% - 100cqw) / 2)`,
-  bottom: `max(${(1 - py - ph) * 100}%, (100% - 100cqh) / 2)`,
-};
-
 export function HomeExhibition({ frames }: FrameProps) {
   // Leave the stage stream independent of the optional rooms. The small CMS
   // connection pool services counts, then the strip, then the three exhibit lists.
@@ -77,16 +67,8 @@ export function HomeExhibition({ frames }: FrameProps) {
         </Suspense>
       </Room>
       <Room id="journal" scene="journal" title="journal">
-        <ExhibitionScene room="journal">
-          <div className={styles.paperBounds} style={paperBounds}>
-            <div className={styles.paperStack}>
-              <div className={styles.paper}>
-                <RoomHeader id="journal-title" label="03 文章" title="影像手记" link={{ href: "/posts", text: "全部文章" }} />
-                <Suspense fallback={null}><Posts curation={curation} /></Suspense>
-              </div>
-            </div>
-          </div>
-        </ExhibitionScene>
+        <RoomHeader id="journal-title" label="03 文章" title="影像手记" link={{ href: "/posts", text: "全部文章" }} />
+        <Suspense fallback={<ExhibitionScene room="journal" />}><Posts curation={curation} /></Suspense>
       </Room>
       <Room id="laboratory" scene="lab" title="lab">
         <RoomHeader id="lab-title" label="04 实验室" title="精选站点" link={{ href: "/project", text: "全部项目" }} />
@@ -171,12 +153,17 @@ async function Posts({ curation }: SelectionProps) {
   const posts = await highlights("posts", config);
   return <ReadingDesk posts={posts.map(post => {
     const text = readableText(post.content ?? "").replace(/^#{1,6}\s+.*$/gm, "").replace(/\s+/g, " ").trim();
-    const excerpt = Array.from(text.slice(0, 210)).slice(0, 104).join("");
+    // Keep the server payload bounded and never repeat the lead as body copy.
+    const copy = Array.from(text.slice(0, 1200)).slice(0, 600);
+    const sentence = copy.findIndex(char => /[。！？]/.test(char));
+    const lead = sentence >= 0 && sentence < 104 ? sentence + 1 : 104;
+    const excerpt = copy.slice(0, lead).join("");
     const custom = config && config.posts.mode !== "auto" && config.summaries[post.id];
     return {
       href: `/posts/${post.slug}`, title: post.title, cover: assetUrl(post.cover_image, "post-card"),
-      meta: [post.category, calendarDate(post.created_at), `约 ${readingMinutes(post.content)} 分钟`].filter(Boolean).join("　"),
-      excerpt: custom || (excerpt.length < text.length ? excerpt + "…" : excerpt),
+      date: calendarDate(post.created_at), minutes: readingMinutes(post.content),
+      body: copy.slice(custom ? 0 : lead).join("").trim(),
+      excerpt: custom || (lead === 104 && excerpt.length < text.length ? excerpt + "…" : excerpt),
     };
   })} />;
 }

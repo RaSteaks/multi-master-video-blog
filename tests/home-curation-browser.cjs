@@ -186,12 +186,18 @@ async function main() {
           assert.equal(await page.locator('#cinema a[aria-current="true"]').getAttribute("href"), "/videos/clip-" + id);
           await button("下一部视频").click();
         }
+        await page.locator("#journal").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
+        await page.locator('#journal [data-stage]:not([inert]) [data-paper] a[aria-current="true"]').waitFor();
         assert.equal(await page.locator("#journal [data-selected]").count(), 1);
+        assert.equal(await page.locator("#journal [data-paper] a").getAttribute("href"), "/posts/entry-5");
+        assert.equal(await page.locator('#journal [data-paper] [aria-hidden="true"]').last().innerText(), "文章的原始段落。");
         assert.equal(await page.locator("#journal button").count(), 0, "A single article needs no previous/next buttons.");
         assert.equal(await page.locator("#journal p").innerText(), "手动选择的首页摘录");
         assert.equal(await page.locator('#laboratory a[href*="?project="]').first().getAttribute("href"), "/project?project=4");
         assert.equal(await page.locator("#profile a").nth(1).getAttribute("href"), "https://example.org/work");
         assert.ok(!(await page.locator(".profile-hub").innerText()).includes("用光记录"));
+        await page.locator("#profile").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
+        await page.locator("#profile [data-stage]:not([inert])").waitFor();
         assert.ok((await page.locator("#profile").innerText()).includes("用光记录"));
         assert.deepEqual(data.video_projects.map(row => row.sort_order), [1, 2, 3, 4, 5, 6, 7]);
 
@@ -201,7 +207,10 @@ async function main() {
         assert.equal(await page.locator('#cinema a[href="/videos/clip-6"]').count(), 0);
         assert.equal(await page.locator("#cinema [data-selected]", { hasText: "短片6" }).count(), 0);
         assert.equal(await page.locator("#cinema [data-selected]").count(), 5);
+        await page.locator("#journal").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
+        await page.locator("#journal [data-stage]:not([inert])").waitFor();
         assert.ok(!(await page.locator("#journal").innerText()).includes("手动选择的首页摘录"));
+        assert.equal(await page.locator("#journal p").innerText(), "暂无文章");
         assert.equal(await page.locator("#photography [data-frame]").count(), 0);
         assert.equal((await feed("?gallery=1")).length, 0);
         const stale = await save(saved);

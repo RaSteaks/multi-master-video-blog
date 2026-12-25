@@ -60,13 +60,18 @@ async function checkVideoVersions(page, fixture, pass) {
     embeds.push(route.request().url());
     return route.fulfill({ contentType: "text/html", body: "<p>Official player fixture</p>" });
   });
+  // In this fixture no cover has been published. Wait for the authenticated
+  // gallery response before navigating away: WebKit reports a delayed fetch
+  // started during document teardown as an access-control page error.
+  const galleryReady = page.getByText("暂无可预览的远程图片", { exact: true });
+  const targets = page.getByLabel("视频存储目标");
   const openForm = async () => {
     await page.goto(fixture.url);
     await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
+    await galleryReady.waitFor();
+    await targets.locator("option[value=nas]").waitFor({ state: "attached" });
   };
   await openForm();
-  const targets = page.getByLabel("视频存储目标");
-  await targets.locator("option[value=nas]").waitFor({ state: "attached" });
   assert.equal(await targets.inputValue(), fixture.cloud ? "oss" : "local");
   await targets.selectOption("nas");
   await page.locator('input[type="file"]').first().setInputFiles(fixture.video);
@@ -184,8 +189,12 @@ async function checkVideoVersions(page, fixture, pass) {
   const read = page.getByRole("button", { name: "读取此项目" });
   await read.waitFor();
   assert.equal(await read.isEnabled(), false);
-  await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
-  await read.click();
+  const readProject = async () => {
+    await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
+    await read.click();
+    await galleryReady.waitFor();
+  };
+  await readProject();
   const title = page.getByLabel("标题", { exact: true });
   await title.waitFor();
   const currentLink = fixture.collections.video_masters.at(-1);
@@ -220,8 +229,7 @@ async function checkVideoVersions(page, fixture, pass) {
   await page.setViewportSize({ width: 1280, height: 900 });
   await page.goto(new URL("/videos/mixed-versions", fixture.url).href);
   await edit.click();
-  await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
-  await read.click();
+  await readProject();
   await page.getByRole("radio", { name: "默认播放 · SDR", exact: true }).check();
   await save.click();
   await page.getByText("已保存视频更改。", { exact: true }).waitFor();
@@ -234,8 +242,7 @@ async function checkVideoVersions(page, fixture, pass) {
   pass("Switching the default from a Bilibili link to a verified local version changes normal playback");
 
   await edit.click();
-  await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
-  await read.click();
+  await readProject();
   const oldUrl = master.hls_url, otherUrl = other.hls_url;
   // Select the second file explicitly. Both are SDR, and list order differs from insertion order.
   await page.getByRole("button", { name: "更换文件", exact: true }).nth(1).click();
@@ -258,8 +265,7 @@ async function checkVideoVersions(page, fixture, pass) {
   assert.doesNotMatch(await rejectedPage.text(), /outside\.invalid/);
   assert.equal(await page.locator("iframe.video-embed,video").count(), 0);
   await edit.click();
-  await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
-  await read.click();
+  await readProject();
   await input.waitFor();
   assert.equal(await input.inputValue(), "");
   await input.fill("https://www.bilibili.com/video/BV1B7411m7LV/?cid=42");

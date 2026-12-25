@@ -72,11 +72,18 @@ export function ExhibitionScene({ room, children, cover, tone }: {
     });
   }
 
-  return <div className={styles.scene} ref={plane} data-scene={room}>
-    {room === "lab" && foreground && <noscript>
-      <Plate files={scene.files[scene.layers.back.signal]} />
-      <Plate files={scene.files[foreground.signal]} />
-    </noscript>}
+  const lit = scene.states.at(-1)!;
+  const camera = scenes[room].camera;
+  const horizon = "horizon" in camera ? camera.horizon : .5;
+  // WebKit expands inline transform-origin into three longhands when
+  // the style attribute changes before a streamed room hydrates.
+  return <div className={styles.scene} ref={plane} data-scene={room}
+    style={{ "--horizon": horizon * 100 + "%" } as CSSProperties}>
+    <noscript>
+      <Plate files={scene.files[scene.layers.back[lit]]} />
+      {cover}
+      {foreground && <Plate files={scene.files[foreground[lit]]} />}
+    </noscript>
     {mode && scene.states.map((state, i) => {
       if (mode === "still" && i < scene.states.length - 1) return null;
       return <div key={state} data-state={state} aria-hidden="true" className={styles.exposure}
@@ -87,7 +94,7 @@ export function ExhibitionScene({ room, children, cover, tone }: {
         style={{ "--light": i && mode === "near" ? `var(--${state}, 1)` : 1 } as CSSProperties}>
         <Plate files={scene.files[scene.layers.back[state]]} />
         {cover}
-        {scene.layers.beam && i > 0 && <Plate files={scene.files[scene.layers.beam]} />}
+        {scene.layers.beam && i > 0 && <Plate className={styles.shaft} files={scene.files[scene.layers.beam]} />}
         {foreground && <Plate className={styles.foreground} files={scene.files[foreground[state]]} />}
       </div>;
     })}

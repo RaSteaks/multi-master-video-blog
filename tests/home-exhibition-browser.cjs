@@ -268,7 +268,7 @@ async function layoutMatrix(page, fixture, screenshot, visit) {
         description: item.description.repeat(5),
       })));
       await page.goto(fixture.url, { waitUntil: "networkidle" });
-      await page.locator(`[data-bench][data-count="${count}"]`).waitFor();
+      await page.locator(`[data-bench][data-count="${count}"]`).waitFor({ state: "attached" });
       for (const [width, height] of viewports) {
         await page.setViewportSize({ width, height });
         await visit("laboratory");
@@ -292,7 +292,7 @@ async function layoutMatrix(page, fixture, screenshot, visit) {
   }
 }
 
-// Measure the rendered seam, including subpixel offsets on Safari. A solid
+// Reduced motion keeps the physical seam, including subpixel offsets on Safari. A solid
 // horizontal cut changes most columns together, unlike an object or its shadow.
 async function checkBoundary(page, id, screenshot, inset = page.viewportSize().height / 2) {
   const room = page.locator("#" + id);
@@ -303,13 +303,7 @@ async function checkBoundary(page, id, screenshot, inset = page.viewportSize().h
   const { width, height } = page.viewportSize();
   const y = Math.round((await room.boundingBox()).y);
   assert.ok(Math.abs(y - (height - inset)) < 3, "Can pause between rooms at " + id);
-  // Keep the complete frame. Exclude the travelling print and embedded
-  // website only when measuring the background across a virtual seam.
-  const frame = await screenshot();
-  const overlays = ["[data-cut]"];
-  if (id === "profile") overlays.push("#laboratory [data-picture]");
-  const background = id === "laboratory" || id === "profile" || await page.locator("[data-cut]:visible").count()
-    ? await page.screenshot({ style: overlays.join(",") + " { opacity: 0 !important; }" }) : frame;
+  const background = await screenshot();
   const pixels = await sharp(background).extract({
     left: Math.floor(width / 4), top: y - 5, width: Math.floor(width / 2), height: 10,
   }).removeAlpha().raw().toBuffer();
@@ -324,84 +318,249 @@ async function checkBoundary(page, id, screenshot, inset = page.viewportSize().h
   return peak;
 }
 
-// A dark matte can be entirely between the sampled rows of a room seam.
-// Look for two opposite vertical steps in the rendered scene. Compare over
-// 3 px for subpixel edges and require flat fields on either side, so a roll
-// of light, wood grain or a narrow highlight does not count as a panel.
-function darkRectangle(pixels, width, height, top) {
-  const edges = [];
-  const minHeight = Math.ceil(height * .1);
-  for (let x = 8; x < width - 11; x++) {
-    let run = 0, tone = 0, step = 0;
-    for (let y = top; y < height; y++) {
-      const i = y * width + x;
-      const left = pixels[i], right = pixels[i + 3];
-      const delta = right - left;
-      if (Math.max(left, right) > 38 || Math.abs(delta) < 4 ||
-          Math.abs(pixels[i - 8] - left) > 1 || Math.abs(pixels[i + 11] - right) > 1) {
-        run = 0;
-        continue;
-      }
-      if (!run || Math.abs(left - tone) > 1 || Math.abs(delta - step) > 1) {
-        tone = left;
-        step = delta;
-        run = 0;
-      }
-      run++;
-      if (run === minHeight) edges.push({ x, start: y - run + 1, end: y, left, right, step });
-      if (run > minHeight) edges.at(-1).end = y;
+// The two rooms overlap. Sample the actual image, including the art,
+// instead of looking for a horizontal boundary that no longer exists.
+function exposure(pixels, previous, width, height) {
+  let delta = 0, band = 0, run = 0;
+  for (let y = 0; y < height; y++) {
+    let lit = 0;
+    for (let i = y * width * 3, end = i + width * 3; i < end; i += 3) {
+      if (previous) delta += Math.abs(previous[i] - pixels[i]) + Math.abs(previous[i+1] - pixels[i+1]) +
+        Math.abs(previous[i+2] - pixels[i+2]);
+      if (Math.max(pixels[i], pixels[i+1], pixels[i+2]) > 16) lit++;
     }
+    // Ignore a narrow scrollbar or the room index at the right.
+    run = lit < width * .04 ? run + 1 : 0;
+    band = Math.max(band, run);
   }
-  for (const a of edges) {
-    const b = edges.find(edge => edge.x - a.x >= width * .12 && edge.step * a.step < 0 &&
-      Math.abs(a.right - edge.left) <= 2 && Math.min(a.end, edge.end) - Math.max(a.start, edge.start) + 1 >= minHeight);
-    if (b) return { left: a.x, right: b.x, top: Math.max(a.start, b.start), bottom: Math.min(a.end, b.end), step: a.step };
-  }
-  return null;
+  return { difference: delta / pixels.length, band: band / height };
 }
 
-async function checkDarkScene(page, id, p, checkPaper = id === "journal" && p >= .5) {
-  const { width, height } = page.viewportSize();
-  const top = Math.max(0, Math.ceil((await page.locator("[data-exhibition]").boundingBox()).y));
-  const label = width + " / " + id + " / " + p;
-  // Remove the moving artwork and navigation only. Keep the plates and all
-  // mounts, screen backgrounds and stages exactly as composited in the page.
-  const scene = await page.screenshot({ style: `
-    [data-cut], [data-exhibition] > nav,
-    [data-glass] { opacity: 0 !important; }
-  ` });
-  const pixels = await sharp(scene).removeAlpha().greyscale().raw().toBuffer();
-  const panel = darkRectangle(pixels, width, height, top);
-  assert.equal(panel, null, "Hard-edged dark rectangle at " + label + ": " + JSON.stringify(panel));
-  if (id === "cinema") {
-    // Both fixture images are 16:9. Their containing frames are wider or
-    // taller, so the clear corners must not paint an extra travelling matte.
-    const alpha = await page.locator('[data-cut="cinema"]:visible canvas').evaluate(canvas =>
-      canvas.getContext("2d").getImageData(1, 1, 1, 1).data[3]);
-    assert.equal(alpha, 0, "Opaque travelling matte at " + label);
+async function checkMoonlight(page, screenshot) {
+  const heading = await page.locator('#journal [data-front="true"] h3').boundingBox();
+  const frame = await screenshot("moonlight-" + page.viewportSize().width);
+  const ink = await sharp(frame).extract({ left: Math.ceil(heading.x), top: Math.ceil(heading.y),
+    width: Math.floor(heading.width), height: Math.floor(heading.height) }).removeAlpha().raw().toBuffer();
+  const red = ink.filter((_, i) => i % 3 === 0).sort();
+  const blue = ink.filter((_, i) => i % 3 === 2).sort();
+  const paper = red[Math.floor(red.length * .9)];
+  const contrast = paper - red[Math.floor(red.length * .05)];
+  const cool = blue[Math.floor(blue.length * .9)] - paper;
+  assert.ok(paper >= 65 && cool >= 12 && contrast >= 35,
+    "Moonlit paper, colour and ink: " + JSON.stringify({ paper, cool, contrast }));
+  return { paper, cool, contrast };
+}
+
+async function intervals(page) {
+  return page.locator("[data-exhibition] > section").evaluateAll(rooms => rooms.map((room, i) => {
+    const top = room.getBoundingClientRect().top + scrollY;
+    return { name: room.id, start: i ? top : top - innerHeight, end: top - parseFloat(getComputedStyle(room).scrollMarginTop) };
+  }));
+}
+
+async function registration(page, id, p) {
+  const sample = await page.evaluate(({ id, p }) => {
+    const stage = document.querySelector("#" + id + " [data-stage]");
+    const visible = [...document.querySelectorAll("[data-stage]")].filter(s => getComputedStyle(s).visibility === "visible");
+    const active = visible.map(s => s.closest("section").id);
+    const overlay = document.querySelector("[data-cut]:not([hidden])");
+    const anchors = [
+      document.querySelector('#photography [data-frame="0"]'),
+      document.querySelector("#cinema [data-scene] a"),
+      document.querySelector('#journal [data-front="true"] img') ?? document.querySelector('#journal [data-front="true"]'),
+      document.querySelector("#laboratory [data-glass]"),
+    ];
+    const index = [...document.querySelectorAll("[data-exhibition] > section")].indexOf(stage.parentElement);
+    const check = index === 0 ? p >= .8 : index < 4 && (p <= .39 || p >= .61);
+    let error;
+    if (check && p > 0 && p < 1 && overlay) {
+      const a = anchors[p < .4 ? index - 1 : index].getBoundingClientRect();
+      const b = overlay.getBoundingClientRect();
+      error = Math.max(...["top", "left", "right", "bottom"].map(key => Math.abs(a[key] - b[key])));
+    }
+    return { active, pinned: visible.every(s => Math.abs(s.getBoundingClientRect().top) <= 1),
+      blocked: visible.every(s => s.inert), error, check, overlay: overlay?.dataset.cut,
+      layers: overlay && [...overlay.children].map(canvas => Number(getComputedStyle(canvas).opacity)) };
+  }, { id, p });
+  const label = JSON.stringify({ id, p, width: page.viewportSize().width, sample });
+  assert.ok(sample.pinned && sample.blocked, label);
+  assert.equal(sample.active.length, id === "photography" ? 1 : 2, label);
+  assert.equal(sample.active.at(-1), id, label);
+  if (id !== "profile") {
+    assert.equal(sample.overlay, id, label);
+    if (sample.check) assert.ok(sample.error < 1, label);
+    if (p === .5 && id !== "laboratory") {
+      assert.ok(sample.layers.every(a => a > .2) && sample.layers[1] < .8, "both works contribute " + label);
+    }
   }
-  if (checkPaper) {
-    // Follow an actual printed heading as the sheet scrolls off the top.
-    const box = await page.locator("#journal h2, #journal h3, #journal [data-selected] span").evaluateAll(nodes => {
-      const text = document.createRange();
-      for (const node of nodes) {
-        text.selectNodeContents(node);
-        const rect = text.getBoundingClientRect();
-        if (rect.width && rect.top >= 0 && rect.bottom <= innerHeight) return rect.toJSON();
+  return sample.error ?? 0;
+}
+
+// Hit test rotated paper, not the centre of an axis-aligned bounding box.
+// A complete 44 px square must be exposed by every sheet in the pile.
+async function paperTarget(page, index, size = 44) {
+  const point = await page.locator(`[data-paper="${index}"]`).evaluate((paper, size) => {
+    const box = paper.getBoundingClientRect();
+    const radius = (size - 1) / 2;
+    const hit = (x, y) => document.elementFromPoint(x, y)?.closest("[data-paper]") === paper;
+    for (let y = Math.max(0, box.top) + radius + 1; y < Math.min(innerHeight, box.bottom) - radius; y += 4) {
+      for (let x = Math.max(0, box.left) + radius + 1; x < Math.min(innerWidth, box.right) - radius; x += 4) {
+        if (hit(x, y) && [-radius, radius].every(dx => [-radius, radius].every(dy => hit(x + dx, y + dy)))) return { x, y };
       }
+    }
+  }, size);
+  assert.ok(point, `Paper ${index} exposes ${size}px at ${page.viewportSize().width}`);
+  return point;
+}
+
+async function checkPapers(page, fixture, screenshot, reduced = false) {
+  const desk = page.locator("[data-desk]");
+  const lead = desk.locator('[data-front="true"]');
+  const link = desk.locator('a[aria-current="true"]');
+  const settle = async () => {
+    await page.mouse.move(4, 5);
+    await desk.evaluate(async el => {
+      await new Promise(requestAnimationFrame);
+      await Promise.all(el.getAnimations({ subtree: true }).map(a => a.finished));
     });
-    assert.ok(box, "Moonlit sheet has a visible heading at " + label);
-    const ink = await sharp(scene).extract({ left: Math.ceil(box.x), top: Math.ceil(box.y),
-      width: Math.floor(box.width), height: Math.floor(box.height) }).removeAlpha().raw().toBuffer();
-    const red = ink.filter((_, i) => i % 3 === 0).sort();
-    const blue = ink.filter((_, i) => i % 3 === 2).sort();
-    const paper = red[Math.floor(red.length * .9)];
-    const contrast = paper - red[Math.floor(red.length * .05)];
-    const cool = blue[Math.floor(blue.length * .9)] - paper;
-    assert.ok(paper >= 65 && cool >= 12 && contrast >= 35,
-      "Moonlit paper, colour and ink at " + label + ": " + JSON.stringify({ paper, cool, contrast }));
-    return { paper, cool, contrast };
+  };
+  const geometry = () => desk.locator("[data-paper]").evaluateAll(nodes => nodes.map(node => {
+    const box = node.getBoundingClientRect();
+    return { x: box.left + box.width / 2 - innerWidth / 2, y: box.top + box.height / 2 - innerHeight / 2,
+      width: box.width, transform: getComputedStyle(node).transform };
+  }));
+  const checkCentre = async i => {
+    await settle();
+    const papers = await geometry();
+    assert.ok(Math.abs(papers[i].x) < 1 && Math.abs(papers[i].y) < 1, JSON.stringify(papers));
+    assert.equal(papers[i].transform, "none");
+    assert.equal(await lead.getAttribute("data-paper"), String(i));
+    assert.equal(await link.count(), 1);
+    assert.ok(await link.evaluate(el => document.activeElement === el), "the new central link owns keyboard input");
+    if (page.viewportSize().width < 800) assert.ok(papers[i].width <= page.viewportSize().width * .78);
+    return papers;
+  };
+  await settle();
+  assert.equal(await desk.getAttribute("data-desk"), "stack");
+  assert.equal(await desk.locator("button").count(), 4);
+  assert.equal(await link.count(), 0);
+  const pile = await geometry();
+  const points = [];
+  for (let i = 0; i < 4; i++) points.push(await paperTarget(page, i));
+  await screenshot(reduced ? "mobile-pile" : "pile");
+  const url = page.url();
+  await page.mouse.move(points[1].x, points[1].y);
+  await page.waitForTimeout(280);
+  assert.equal(await link.count(), 0, "hover leaves the pile closed");
+  await page.locator("#journal header a").press("Shift+ArrowRight");
+  assert.equal(await link.count(), 0);
+  // Firefox may scroll its text selection to the top on Shift+Arrow.
+  await page.locator("#journal").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
+  await page.locator("#journal [data-stage]:not([inert])").waitFor();
+  await lead.locator("button").click();
+  assert.equal(page.url(), url, "the first press only unfolds the top sheet");
+  const fan = await checkCentre(0);
+  assert.ok(fan.slice(1).every(paper => Math.abs(paper.x) > 30), "other sheets fan out");
+  assert.ok(Math.max(...fan.map(p => p.x)) - Math.min(...fan.map(p => p.x)) >
+    Math.max(...pile.map(p => p.x)) - Math.min(...pile.map(p => p.x)) + 20, "the fan spans a larger arc");
+  assert.ok(fan.at(-1).x < 0 && fan[1].x > 0);
+  if (reduced) assert.equal(await desk.evaluate(el => el.getAnimations({ subtree: true }).length), 0);
+  await screenshot(reduced ? "mobile-fan" : "fan");
+  await page.keyboard.press("Escape");
+  await settle();
+  assert.deepEqual(await geometry(), pile);
+  assert.ok(await lead.locator("button").evaluate(el => el === document.activeElement));
+  await page.locator("#journal header a").press("ArrowLeft");
+  await checkCentre(3);
+  for (const key of ["ArrowRight", "ArrowLeft", "ArrowRight"]) await page.keyboard.press(key);
+  await checkCentre(0);
+  await page.getByRole("button", { name: "上一篇文章" }).click();
+  await checkCentre(3);
+  await page.getByRole("button", { name: "下一篇文章" }).click();
+  await checkCentre(0);
+  const { width, height } = page.viewportSize();
+  await page.mouse.move(width / 2, height / 2);
+  await page.mouse.down();
+  await page.mouse.move(width / 2 - 72, height / 2 + 2, { steps: 4 });
+  await page.mouse.up();
+  await checkCentre(1);
+  assert.equal(page.url(), url);
+  await page.keyboard.press("Escape");
+  await settle();
+  const target = await paperTarget(page, 1);
+  if (reduced) await page.touchscreen.tap(target.x, target.y);
+  else await page.mouse.click(target.x, target.y);
+  await checkCentre(1);
+  assert.equal(page.url(), url);
+  assert.equal(await link.getAttribute("href"), "/posts/lenses");
+  assert.equal(await lead.locator("img").count(), 0);
+  assert.equal(await lead.locator("p").textContent(), "关于玻璃表面的反射。");
+  const read = page.getByRole("link", { name: "阅读全文 镜片上的镀膜" });
+  assert.equal(await read.getAttribute("href"), "/posts/lenses");
+  await screenshot(reduced ? "mobile-selection" : "selection");
+  const y = await page.evaluate(() => scrollY);
+  if (reduced) await read.tap();
+  else await link.click();
+  await page.waitForURL(fixture.url + "/posts/lenses");
+  await page.locator('h1[data-vt="title"]').first().waitFor();
+  await page.goBack({ waitUntil: "networkidle" });
+  await page.waitForFunction(y => document.readyState === "complete" && Math.abs(scrollY - y) < 2 &&
+    document.activeElement.matches("[data-paper] a[aria-current]"), y);
+  await page.locator('[data-desk="fan"] a[aria-current=true][href="/posts/lenses"]').waitFor();
+  await settle();
+  assert.equal(await lead.getAttribute("data-paper"), "1");
+  if (!reduced) {
+    for (const cut of (await intervals(page)).slice(2, 4)) {
+      const t = cut.name === "journal" ? .75 : .25;
+      await jump(page, cut.start + t * (cut.end - cut.start));
+      const scale = await lead.evaluate(el => el.getBoundingClientRect().height / el.offsetHeight);
+      assert.ok(scale > 1.05, "a coverless issue still drives the camera");
+      await screenshot("coverless-" + cut.name);
+    }
   }
+}
+
+async function paperMatrix(page, fixture, screenshot, visit) {
+  const rows = fixture.collections.posts;
+  const original = rows.slice();
+  try {
+    for (const count of [0, 1, 2, 3, 4]) {
+      rows.splice(0, rows.length, ...original.slice(0, count).map(post => ({
+        ...post, title: post.title + "长标题与MixedTypography".repeat(6),
+        content: "这是导语。" + "摄影棚里用一支小灯，照亮桌面上的样张。".repeat(60),
+      })));
+      // A fresh history entry keeps the last article's Back state out of
+      // these independent collection sizes, including in WebKit.
+      await page.goto(fixture.url + "/?papers=" + count, { waitUntil: "networkidle" });
+      for (const [width, height] of [[1440, 836], [390, 844], [320, 568]]) {
+        await page.setViewportSize({ width, height });
+        await visit("journal");
+        const room = page.locator("#journal");
+        const papers = room.locator("[data-paper]");
+        assert.equal(await papers.count(), count);
+        assert.equal(await room.locator("button").count(), count > 1 ? count + 2 : 0);
+        if (!count) assert.ok(await room.getByText("暂无文章").isVisible());
+        if (count) {
+          assert.equal(await papers.first().locator("p").innerText(), "这是导语。");
+          const copy = await papers.first().locator('[aria-hidden="true"]').last().textContent();
+          assert.ok(copy.length <= 600 && copy.startsWith("摄影棚里"));
+          assert.equal(await room.locator("[data-paper] a").count(), count === 1 ? 1 : 0);
+          if (count === 1) assert.equal(await room.locator("[data-paper] a").getAttribute("href"), "/posts/fixture-post");
+          for (let i = 0; i < count; i++) await paperTarget(page, i);
+        }
+        await screenshot("papers-" + count + "-" + width);
+        if (count > 1) {
+          await room.press("ArrowRight");
+          await page.waitForTimeout(760);
+          assert.equal(await room.locator('[data-front="true"] a').getAttribute("href"), "/posts/lenses");
+          if (count === 2) assert.ok((await papers.first().boundingBox()).x > (await papers.last().boundingBox()).x);
+          await screenshot("fan-" + count + "-" + width);
+          await page.keyboard.press("Escape");
+          await page.waitForTimeout(760);
+        }
+      }
+    }
+  } finally { rows.splice(0, rows.length, ...original); }
 }
 
 // Use the actual sticky travel and negative scroll margins so that tests
@@ -409,17 +568,12 @@ async function checkDarkScene(page, id, p, checkPaper = id === "journal" && p >=
 async function checkTransitions(page, screenshot) {
   const { width, height } = page.viewportSize();
   const peaks = {}, alignment = [], darkScenes = [];
-  const cuts = await page.locator("[data-exhibition] > section").evaluateAll(rooms => rooms.map((room, i) => {
-    const top = room.getBoundingClientRect().top + scrollY;
-    const previous = rooms[i - 1];
-    const start = previous
-      ? previous.getBoundingClientRect().top + scrollY + parseFloat(getComputedStyle(previous.lastElementChild).height)
-      : top - innerHeight;
-    return { name: room.id, start, end: top - parseFloat(getComputedStyle(room).scrollMarginTop) };
-  }));
+  const cuts = await intervals(page);
   const frame = () => page.evaluate(() => ({
     exposures: [...document.querySelectorAll("[data-state]")].map(layer => getComputedStyle(layer).opacity),
     position: document.querySelector("[data-cut]:not([hidden])")?.style.transform,
+    cameras: [...document.querySelectorAll("[data-scene]")].map(node => node.style.transform),
+    blends: [...document.querySelectorAll("[data-cut] canvas")].map(node => node.style.opacity),
     portal: getComputedStyle(document.querySelector("#profile [data-stage] > div")).clipPath,
     monitor: document.querySelector("#laboratory").style.getPropertyValue("--zoom"),
   }));
@@ -457,43 +611,61 @@ async function checkTransitions(page, screenshot) {
         return node.style.backgroundColor && style.mixBlendMode === "screen" && (style.maskImage || style.webkitMaskImage).includes("bounce");
       }), "reflected light has a decoded alpha mask in " + id);
     }
-    let middle;
-    for (const p of [0, .25, .5, .75, 1]) {
+    let middle, previous, beforeBlend, peak = 0, band = 0, error = 0;
+    // Measure every hundredth at the reference deployment size in each engine.
+    // Other sizes retain the pixel, alignment, reverse and GPU checks.
+    const steps = width === 1440 ? 100 : 20;
+    for (let i = 0; i <= steps; i++) {
+      const p = i / steps;
       await at(p);
       if (p > 0 && p < 1) {
-        assert.ok(await room.locator("[data-stage]").evaluate(node => node.inert));
-        assert.ok(await page.locator("[data-exhibition] > section, [data-stage], [data-scene]").evaluateAll(nodes =>
-          nodes.every(node => [null, "::before", "::after"].every(pseudo => {
-            const style = getComputedStyle(node, pseudo);
-            return !/gradient/.test([style.backgroundImage, style.maskImage, style.webkitMaskImage].join(""));
-          }))), "no gradient or fog band at " + id + " " + p);
+        error = Math.max(error, await registration(page, id, p));
+        if (p === .5) {
+          middle = await frame();
+          assert.ok(await page.locator("[data-exhibition] > section, [data-stage], [data-scene]").evaluateAll(nodes =>
+            nodes.every(node => [null, "::before", "::after"].every(pseudo => {
+              const style = getComputedStyle(node, pseudo);
+              return !/gradient/.test([style.backgroundImage, style.maskImage, style.webkitMaskImage].join(""));
+            }))), "no gradient or fog band at " + id);
+        }
       }
-      if (p === .5) middle = await frame();
-      if (p === 1) assert.ok(await room.locator("[data-stage]").evaluate(stage => !stage.inert));
-      if (width === 1440 || width === 390) await screenshot(width + "-" + id + "-" + p * 100);
-      if (p > 0 && p < 1) {
-        const paper = await checkDarkScene(page, id, p);
-        darkScenes.push({ id, progress: p, paper });
+      if (p === 1) {
+        assert.ok(await room.locator("[data-stage]").evaluate(stage => !stage.inert));
+        assert.ok(await room.locator("[data-scene]").evaluate(el =>
+          getComputedStyle(el).transform === "none" && getComputedStyle(el).willChange === "auto"));
+        assert.equal(await page.locator("[data-cut]:visible").count(), 0);
+      }
+      const png = i % (steps / 10) === 0 ? await screenshot(width + "-" + id + "-" + Math.round(p * 100)) :
+        await page.screenshot({ style: "nextjs-portal{display:none!important}" });
+      const pixels = await sharp(png).removeAlpha().raw().toBuffer();
+      const sample = exposure(pixels, previous, width, height);
+      previous = pixels;
+      if (steps === 100) {
+        if (p === .4) beforeBlend = pixels;
+        if (p === .6 && (id === "cinema" || id === "journal")) {
+          assert.ok(exposure(pixels, beforeBlend, width, height).difference > 24, "a hard switch would fail in " + id);
+        }
+        peak = Math.max(peak, sample.difference);
+        // At full resolution the moving type and blinds peak near 20.
+        // Skipping the actual dissolve in this fixture measures 78–85.
+        assert.ok(sample.difference < 24, "Hard cut " + JSON.stringify({ id, width, p, ...sample }));
+      }
+      if (p >= .05 && p <= .95) {
+        band = Math.max(band, sample.band);
+        assert.ok(sample.band <= .35, "Black band " + JSON.stringify({ id, width, p, ...sample }));
       }
     }
-    // Loading the next room can refresh geometry at a different scroll
-    // offset. Re-enter the cut after that measurement and compare exactly.
+    // Trigger measurement in the middle of a projected frame, then approach
+    // the same position from the opposite side. Neither path may compound zoom.
+    await at(.62);
     await page.evaluate(() => window.dispatchEvent(new Event("resize")));
     await at(.5);
     assert.deepEqual(await frame(), middle, "reverse motion restores the same state at " + id);
     await screenshot("reverse-" + width + "-" + id);
+    peaks[id] = { steps, peak: steps === 100 ? peak : undefined, band, error };
     if (id === "laboratory") {
-      // Follow the moonlit ink until the next room covers the heading.
-      for (const fraction of [.90, .48]) {
-        const y = await room.evaluate((el, ratio) => el.getBoundingClientRect().top + scrollY - ratio * innerHeight, fraction);
-        const p = (y - cut.start) / (cut.end - cut.start);
-        await jump(page, y);
-        darkScenes.push({ id, progress: p, paper: await checkDarkScene(page, id, p, true) });
-      }
-      for (const p of [.32, .62, .7, .8, .9, .95, 1]) {
-        await at(p);
-        await screenshot("d-" + width + "-" + p);
-      }
+      await at(.25);
+      darkScenes.push(await checkMoonlight(page, screenshot));
     }
     if (id === "profile") {
       await at(.17);
@@ -513,14 +685,7 @@ async function checkTransitions(page, screenshot) {
         await screenshot("e-" + width + "-" + p);
       }
     }
-    // In addition to the scripted progress above, put the physical seam
-    // under the sample window at each quarter of a viewport.
-    peaks[id] = [];
-    for (const p of [.25, .5, .75]) {
-      const peak = await checkBoundary(page, id, () => screenshot("seam-" + width + "-" + id + "-" + p * 100), height * p);
-      peaks[id].push(peak);
-    }
-    console.log("PASS", width, id);
+    console.log("PASS", width, id, JSON.stringify(peaks[id]));
   }
   return { width, height, cuts, peaks, alignment, darkScenes };
 }
@@ -532,7 +697,8 @@ async function checkSnap(page) {
       Math.abs(room.getBoundingClientRect().top - parseFloat(getComputedStyle(room).scrollMarginTop)) < 2;
   }, null, { timeout: 3000 });
   const middle = async () => {
-    await page.locator("#cinema").evaluate(node => scrollBy({ top: node.getBoundingClientRect().top - innerHeight * .3, behavior: "instant" }));
+    const cut = (await intervals(page))[1];
+    await page.evaluate(y => scrollTo({ top: y, behavior: "instant" }), cut.start + .62 * (cut.end - cut.start));
     return page.evaluate(() => scrollY);
   };
   const paused = async label => {
@@ -603,7 +769,7 @@ async function main() {
     await new Promise((resolve, reject) => preview.once("error", reject).listen(0, "127.0.0.1", resolve));
     const previewUrl = "http://127.0.0.1:" + preview.address().port;
     for (const [i, name] of ["studio", "cinema", "gallery"].entries()) {
-      const bytes = await fs.readFile(path.join("apps/web/public/home", name + ".webp"));
+      const bytes = await fs.readFile(path.join("apps/web/public/home", name, ["morning", "house", "lit"][i] + "-1280.webp"));
       const upload = new FormData();
       upload.append("file", new Blob([bytes], { type: "image/webp" }), name + ".webp");
       const file = (await (await fetch(fixture.cmsUrl + "/files", { method: "POST", body: upload })).json()).data;
@@ -622,6 +788,7 @@ async function main() {
     data.posts.push({ id: 2, title: "镜片上的镀膜", slug: "lenses", published: true, content: "关于玻璃表面的反射。", category: "光学" });
     data.posts.push({ id: 3, title: "银幕上的夜色", slug: "cinema", published: true, content: "一次放映记录。" },
       { id: 4, title: "镜头与画幅", slug: "frame", published: true, content: "相同的景物，试一试不同的构图。", cover_image: data.album_photos[1].sdr_image });
+    data.posts.forEach((post, i) => { post.sort_order = i + 1; });
     for (const [i, title] of ["穿过街巷", "夜幕降临"].entries()) {
       data.video_projects.push({ id: i + 4, title, slug: "film-" + i, published: true, cover_image: data.album_photos[i + 1].sdr_image });
       data.video_masters.push({ id: i + 20, project_id: i + 4, type: "sdr", hls_url: "/media/mock/playlist.m3u8",
@@ -678,12 +845,32 @@ async function main() {
         assert.ok(await page.locator("[data-exhibition] > section").evaluateAll(rooms =>
           rooms.every(room => parseFloat(getComputedStyle(room).scrollMarginTop) < 0)), "Each room has an entrance");
         await page.getByRole("link", { name: "往下看作品" }).click();
+        await page.locator('[data-cut="photography"]:visible').waitFor();
+        assert.equal(new URL(page.url()).hash, "#photography");
         await landed("photography");
         await page.keyboard.press("PageDown");
         await landed("cinema");
         assert.equal(await page.evaluate(() => document.activeElement.id), "cinema");
         assert.ok((await page.locator("#cinema").innerText()).includes("1080p / SDR"));
         assert.ok(!requests.some(url => url.includes("/media/mock/")), "a preview never starts the HLS player");
+        // A long hop covers the instantaneous move. It must never scroll
+        // quickly through the intervening room stops.
+        const positions = await page.evaluateHandle(() => {
+          const ys = [scrollY];
+          const record = () => ys.push(scrollY);
+          addEventListener("scroll", record);
+          return () => { removeEventListener("scroll", record); return ys; };
+        });
+        await navigation.getByRole("link", { name: "简介" }).click();
+        await page.waitForFunction(() => Number(document.querySelector("[data-shutter]").style.opacity) > .3);
+        await landed("profile");
+        await page.waitForFunction(() => Number(document.querySelector("[data-shutter]").style.opacity) === 0);
+        const ys = await positions.evaluate(stop => stop());
+        await positions.dispose();
+        assert.equal(new Set(ys).size, 2, "long jumps skip the intermediate rooms");
+        assert.equal(new URL(page.url()).hash, "#profile");
+        await navigation.getByRole("link", { name: "视频" }).click();
+        await landed("cinema");
         await navigation.getByRole("link", { name: "文章" }).click();
         await landed("journal");
         await page.keyboard.press("PageUp");
@@ -721,17 +908,9 @@ async function main() {
         await page.locator("dialog[open] img").waitFor();
         await page.keyboard.press("Escape");
         await page.locator("dialog[open]").waitFor({ state: "hidden" });
-        for (const id of boundaries) await checkBoundary(page, id, () => screenshot("transition-" + id));
-        for (const inset of [6, 18, 42]) {
-          await checkBoundary(page, "laboratory", () => screenshot("early-" + inset), inset);
-        }
-        const at = async (id, fraction) => {
-          await page.locator("#" + id).evaluate(async (el, ratio) => {
-            scrollBy({ top: el.getBoundingClientRect().top - innerHeight * ratio, behavior: "instant" });
-            // As in jump(), wait for the scroll and React's index update even
-            // when software WebGL takes longer than a fixed time between frames.
-            for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame);
-          }, fraction);
+        const at = async (id, remaining) => {
+          const cut = (await intervals(page)).find(item => item.name === id);
+          await jump(page, cut.end - (cut.end - cut.start) * remaining);
         };
         for (const [fraction, label] of [[.74, "摄影"], [.58, "摄影"], [.42, "视频"], [.58, "摄影"]]) {
           await at("cinema", fraction);
@@ -828,18 +1007,7 @@ async function main() {
         await page.waitForFunction(y => document.getElementById("cinema") && Math.abs(scrollY - y) < 3, before);
         await page.waitForFunction(path => document.querySelector('#cinema [data-selected="true"] a')?.pathname === path, href);
         await visit("journal");
-        const entry = await checkSelection("journal", "镜片上的镀膜", "/posts/lenses", "篇文章");
-        await page.getByText("关于玻璃表面的反射。").waitFor();
-        assert.equal(await page.getByRole("link", { name: "阅读全文 镜片上的镀膜" }).getAttribute("href"), "/posts/lenses");
-        await entry.click();
-        await page.waitForURL(fixture.url + "/posts/lenses");
-        await page.locator('h1[data-vt="title"]').first().waitFor();
-        await page.goBack({ waitUntil: "networkidle" });
-        await visit("journal");
-        await page.locator('#journal [aria-current="true"][href="/posts/lenses"]').waitFor();
-        await page.getByRole("button", { name: "切换到 当日光穿过百叶窗" }).click();
-        await page.waitForTimeout(650);
-        await screenshot("journal");
+        await checkPapers(page, fixture, screenshot);
         await visit("laboratory");
         await page.locator("#laboratory").getByText(/探索不同色域的边界/).first().waitFor();
         const idle = await checkBench(page, fixture, screenshot, requests);
@@ -862,7 +1030,7 @@ async function main() {
         await screenshot("profile");
         await page.getByRole("link", { name: "回到顶部", exact: true }).click();
         await page.waitForFunction(() => scrollY < 2);
-        for (const viewport of [{ width: 1920, height: 1080 }, { width: 1366, height: 768 }, { width: 1024, height: 640 },
+        for (const viewport of [{ width: 1920, height: 1080 }, { width: 1280, height: 720 }, { width: 1366, height: 768 }, { width: 1024, height: 640 },
           { width: 1050, height: 490 }, { width: 740, height: 375 }, { width: 640, height: 360 }]) {
           await page.setViewportSize(viewport);
           await page.mouse.move(10, 10);
@@ -879,9 +1047,15 @@ async function main() {
           await screenshot("first-" + viewport.width);
           await visit("cinema");
           await fits(page.locator('#cinema [data-selected] :is(a, button):visible').last(), "last film fits at " + viewport.width);
+          if (viewport.width >= 1280 && viewport.height >= 720) {
+            const playlist = await page.locator("#cinema [data-selected]").first().evaluate(el =>
+              el.parentElement.parentElement.getBoundingClientRect().top / innerHeight);
+            assert.ok(playlist >= .68, "the grading desk is unobstructed at " + viewport.width);
+          }
           await screenshot("cinema-" + viewport.width);
           await visit("journal");
-          await fits(page.locator('#journal [data-selected] :is(a, button):visible').last(), "all article titles fit at " + viewport.width);
+          await fits(page.locator('#journal [data-front="true"]'), "central article fits at " + viewport.width);
+          await fits(page.getByRole("button", { name: "下一篇文章" }), "article controls fit at " + viewport.width);
         }
         for (const [width, height] of [[640, 480], [700, 500]]) {
           await page.setViewportSize({ width, height });
@@ -903,9 +1077,10 @@ async function main() {
           assert.ok(contrast >= 4.5, "Readable photo caption and controls at " + width + "×" + height);
           await screenshot("contrast-" + width);
         }
+        await paperMatrix(page, fixture, screenshot, visit);
         await layoutMatrix(page, fixture, screenshot, visit);
         await page.goto(fixture.url, { waitUntil: "networkidle" });
-        for (const [width, height] of [[1440, 900], [1920, 1080], [768, 1024], [390, 844]]) {
+        for (const [width, height] of [[1440, 836], [1920, 1080], [768, 1024], [390, 844]]) {
           await page.setViewportSize({ width, height });
           await page.waitForTimeout(350);
           transitions.push({ engine: engine.name(), ...await checkTransitions(page, screenshot) });
@@ -921,8 +1096,13 @@ async function main() {
         assert.equal(await page.evaluate(() => document.activeElement.id), "laboratory");
         // The section's keyboard outline crosses the pixels sampled by checkBoundary.
         await page.locator("#laboratory").blur();
-        await at("journal", .5);
-        const paused = await page.evaluate(() => scrollY);
+        const paused = await page.locator("#journal").evaluate(async el => {
+          const y = Math.round(el.getBoundingClientRect().top + scrollY - innerHeight / 2);
+          scrollTo({ top: y, behavior: "instant" });
+          // As in jump(), sample only after WebKit commits the scroll.
+          for (let i = 0; i < 4; i++) await new Promise(requestAnimationFrame);
+          return scrollY;
+        });
         await page.waitForTimeout(1200);
         assert.equal(await page.evaluate(() => scrollY), paused, "No snapping with reduced motion");
         assert.equal(await page.locator("[data-bench][data-moving], [data-cut]:visible").count(), 0);
@@ -960,20 +1140,13 @@ async function main() {
         await page.waitForURL(fixture.url + "/videos/studio");
         await page.locator('h1[data-vt="title"]').first().waitFor();
         await page.goBack({ waitUntil: "networkidle" });
+        // A fragment can pass through the correct position before WebKit
+        // finishes restoring the document. Verify the final, settled stop.
+        await page.waitForFunction(() => document.readyState === "complete" && history.state?.homeExhibit?.offset === null);
         await landed("cinema");
         await page.waitForFunction(() => document.querySelector('#cinema [data-selected="true"] a')?.pathname === "/videos/studio");
         await visit("journal");
-        const row = page.locator("#journal [data-selected] button:visible").last();
-        assert.equal(await page.locator("#journal [data-selected] button:visible").count(), 3);
-        await fits(row, "three articles plus the lead are visible");
-        await page.getByRole("button", { name: "切换到 镜片上的镀膜" }).click();
-        assert.equal(await page.locator("#journal [data-selected] a:visible").count(), 0);
-        await page.getByRole("link", { name: "阅读全文 镜片上的镀膜" }).click();
-        await page.waitForURL(fixture.url + "/posts/lenses");
-        await page.locator('h1[data-vt="title"]').first().waitFor();
-        await page.goBack({ waitUntil: "networkidle" });
-        await landed("journal");
-        await page.waitForFunction(() => document.querySelector('#journal [data-selected="true"] a')?.pathname === "/posts/lenses");
+        await checkPapers(page, fixture, screenshot, true);
         await page.locator("#laboratory").waitFor();
         assert.equal(await page.locator('#laboratory [data-live="true"]').count(), 0);
         assert.equal(await page.locator("[data-cut]:visible").count(), 0);

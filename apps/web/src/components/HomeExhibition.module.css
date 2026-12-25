@@ -33,17 +33,18 @@
   position: relative;
   z-index: 1;
   color: #f2f1ea;
+  pointer-events: none;
 }
 .exhibition > section {
   position: relative;
-  background: var(--seam-bottom);
+  display: flow-root;
   scroll-margin-top: calc(-1 * var(--rest));
   outline: none;
 }
 .stage {
   position: sticky;
   top: 0;
-  min-height: 100svh;
+  min-height: 100dvh;
   overflow: clip;
   isolation: isolate;
   display: flex;
@@ -60,16 +61,25 @@
   pointer-events: none;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .photography { --rest: 32svh; --stay: 34svh; --leave: 32svh; }
-  .cinema { --rest: 26svh; --stay: 34svh; --leave: 24svh; }
-  .journal { --rest: 26svh; --stay: 34svh; --leave: 32svh; }
-  /* Keep both stages pinned while the monitor opens onto the studio. */
-  .exhibition > .profile { --rest: 100svh; margin-top: -200svh; background: transparent; pointer-events: none; }
-  .profile .stage { background: transparent; }
-  .profile:not([data-open]) .window { clip-path: var(--portal, inset(50%)); opacity: var(--feed, 0); }
-  .profile .stage:not([inert]) .window { pointer-events: auto; }
+  .photography { --rest: 32svh; --stay: 34svh; --leave: 130svh; }
+  .cinema, .journal { --rest: 130svh; --stay: 36svh; --leave: 130svh; }
+  .profile { --rest: 100svh; }
+  /* Offset the two sticky stages by exactly the same distance as the
+     outgoing travel. The live viewport includes a collapsed mobile toolbar. */
+  .exhibition > section + section { margin-top: calc(-100dvh - var(--rest)); }
+  .photography .stage { margin-top: -100dvh; }
+  .photography .travel { padding-bottom: calc(100dvh + var(--leave)); }
+  .exhibition [data-off] { visibility: hidden; }
+  .exhibition[data-motion] .profile .stage { background: transparent; }
+  .exhibition[data-motion] .profile:not([data-open]) .window { clip-path: var(--portal, inset(50%)); opacity: var(--feed, 0); }
+  /* Before hydration or without scripting the incoming room slides over
+     its predecessor. Keep the same document offsets for native fragments. */
+  .exhibition:not([data-motion]) .stage { margin-top: 100dvh; }
+  .exhibition:not([data-motion]) .photography .stage { margin-top: 0; }
+  .exhibition:not([data-motion]) .travel { margin-top: -100dvh; }
 }
-.stage > header, .caption, .stage > .empty, .playlist, .readActions, .paper header a {
+.stage:not([inert]), .index { pointer-events: auto; }
+.stage > header, .caption, .stage > .empty, .playlist, .readActions {
   opacity: var(--controls, 1);
 }
 .exhibition header, .caption, .now, .readActions, .bio > div {
@@ -153,29 +163,23 @@
 :global(html[data-portfolio]) .exhibition { visibility: hidden; }
 :global(html):has(.lightbox[open]) { overflow: hidden; }
 
-/* The travelling print has a fixed drawing buffer. Only its transform
-   changes with scroll, and it never steals interaction from a room. */
-.transfer {
+/* The two buffers are painted once per source, then projected and
+   cropped together. Transparent margins leave the actual mounts visible. */
+.transfer, .shutter {
   position: fixed;
+  inset: 0;
   z-index: 5;
-  left: 0;
-  top: 0;
-  width: 100vw;
-  height: 100svh;
-  transform-origin: 0 0;
   pointer-events: none;
 }
-.transfer canvas { display: block; width: 100%; height: 100%; }
-.exhibition:has(.transfer[data-cut="photography"]:not([hidden])) [data-frame="0"],
-.exhibition:has(.transfer[data-cut="cinema"]:not([hidden])) :is([data-frame="0"], .screen > *),
-.exhibition:has(.transfer[data-cut="journal"]:not([hidden])) :is(.screen > *, .leaf img) { visibility: hidden; }
-
+.shutter { background: #050607; z-index: 9; opacity: 0; }
+.transfer { overflow: hidden; transform-origin: 0 0; }
+.transfer canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
 .wall, .theatre, .studioArt {
   position: absolute;
   inset: 0;
   container-type: size;
-  overflow: clip;
 }
+.studioArt { overflow: clip; }
 .scene {
   position: absolute;
   width: max(100cqw, 100cqh * 16 / 9);
@@ -183,6 +187,7 @@
   top: 50%;
   left: 50%;
   translate: -50% -50%;
+  transform-origin: 50% var(--horizon);
   isolation: isolate;
 }
 .exposure, .scene picture, .scene picture img, .scene canvas, .bounce {
@@ -194,13 +199,18 @@
 }
 .exposure { opacity: 0; }
 .exposure[data-ready] { opacity: var(--light); }
-.foreground { transform: translateY(var(--parallax, 0)); }
+.shaft { opacity: var(--shaft, 1); }
+:is(.wall, .theatre) :is(.foreground, canvas) {
+  transform-origin: inherit;
+  transform: var(--foreground, none);
+  opacity: var(--near, 1);
+}
+.exposure { transform-origin: inherit; }
 .bounce {
   opacity: calc(.14 * var(--lit, 1));
   mix-blend-mode: screen;
   -webkit-mask: var(--mask) center / 100% 100%;
   mask: var(--mask) center / 100% 100%;
-  transition: background-color .45s ease-in-out;
 }
 .bounce:not([style*="--mask"]) { visibility: hidden; }
 .bounce picture { visibility: hidden; }
@@ -211,7 +221,7 @@
   margin: auto;
   z-index: -1;
 }
-.wall [data-frame] {
+.wall :is([data-frame], [data-mount]) {
   position: absolute;
   overflow: hidden;
   opacity: var(--centre-print, 1);
@@ -265,7 +275,7 @@
 .lightbox .controls { position: absolute; bottom: calc(14px + env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); }
 .cinema header { padding-block: clamp(20px, 3svh, 50px) 1svh; }
 .theatre { height: min(100%, 76vw); z-index: -1; }
-.theatre canvas { opacity: var(--beam, 1); transform: translateY(var(--parallax, 0)); }
+
 .screen, .screenAction { position: absolute; }
 .screenAction a { display: block; position: relative; height: 100%; }
 .screenAction img { opacity: 0; }
@@ -278,7 +288,6 @@
    surround through its antialiased edge, even without a cover. Beam and
    house exposures supply their own illuminated screen above this one. */
 [data-state="dark"] .screen { background: var(--seam-top); outline: 1px solid var(--seam-top); }
-.screen > * { opacity: var(--projection, 1); }
 .playlist, .cinema .empty {
   position: relative;
   margin: 0 auto;
@@ -307,94 +316,167 @@
 }
 .film :is(a, button):not(:has(img))::before { content: "▶"; display: grid; place-items: center; color: #cacaca; }
 .film span { font-size: .94rem; padding-bottom: 4px; overflow-wrap: anywhere; }
-.now strong, .film span, .contents span, .leaf h3, .leaf p {
+.now strong, .film span, .print h3, .print p {
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
 
-.journal .stage { height: 100svh; container-type: size; }
-.paperBounds {
-  position: absolute;
-  padding: min(1.6vw, 2svh);
-  display: grid;
-  place-items: center;
-  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+.journal {
+  --ink: #25211b;
+  --news: #ece5d4;
+  --serif: "Songti SC", "Noto Serif SC", SimSun, serif;
+  color: #f6efdf;
 }
-.paperStack {
+.journal .stage { height: 100dvh; container-type: size; }
+.journal header, .readActions, .journal .empty { text-shadow: 0 1px 8px #0d0806, 0 1px 2px #0d0806; }
+.journal header { pointer-events: none; }
+.journal header a { pointer-events: auto; }
+.journal h2 { font-family: var(--serif); }
+.readActions, .journal .empty, .journal .stage > noscript {
   position: relative;
-  width: min(100%, 1140px);
-  max-height: 100%;
-  display: grid;
-  box-shadow: 0 1px #29251f, 0 3px #ada695, 0 4px #615b51, 0 6px #41373180, 0 20px 50px #07071088;
+  margin: 0 max(var(--edge), 76px) max(3svh, 20px);
+  gap: .5rem;
 }
-/* Light the entire sheet, including the fold, after compositing the ink.
-   Keep the light outside the scrollport so a long article cannot move it. */
-.paperStack::after {
-  content: "";
+.journal .stage > noscript a { display: block; padding: 8px; background: #161a1e; }
+.journal .empty { align-self: center; margin-block: auto; }
+.desk {
   position: absolute;
-  inset: 0 0 -4px;
-  z-index: 3;
-  background: var(--moonlight, transparent);
-  pointer-events: none;
+  --height: min(69svh, 76vw);
+  --width: calc(.72 * var(--height));
+  touch-action: pan-y pinch-zoom;
+  user-select: none;
+  -webkit-user-select: none;
 }
 .paper {
-  position: relative;
-  overflow: auto;
-  color: #29251f;
-  padding: clamp(16px, min(3vw, 3svh), 48px);
-  background: #f7f4e9;
+  position: absolute;
+  z-index: var(--order);
+  left: 50%;
+  top: 50%;
+  width: var(--width);
+  height: var(--height);
+  margin: calc(-.5 * var(--height)) 0 0 calc(-.5 * var(--width));
+  transform: var(--pose);
 }
-/* The last corner settles as the print lands. */
-.paper::after {
+.sheet {
+  position: absolute;
+  inset: 0;
+  container-type: size;
+  background: var(--news);
+  color: var(--ink);
+  box-shadow: 1px 1px #d6cbb3, 2px 2px #b9b09a, 3px 3px #d8cfba,
+    0 2px 5px #0006, 0 calc(.025 * var(--height)) calc(.055 * var(--height)) #05070c80;
+}
+.paper:nth-child(2n) { --news: #efe8d7; }
+.paper:nth-child(3n) { --news: #e5ddcb; }
+.print {
+  position: absolute; inset: 0; overflow: hidden;
+  display: flex; flex-direction: column;
+  padding: 3.7cqw 4.6cqw;
+  background: linear-gradient(90deg, #8a785018, transparent 4% 96%, #8a785022), var(--news);
+  font-family: var(--serif);
+  overflow-wrap: anywhere;
+}
+.print > * { flex: none; }
+/* Keep the crease and the moonlit exposure over all the ink, including
+   the photograph. Isolate multiply inside the solid paper background. */
+.print::before, .print::after {
   content: "";
   position: absolute;
-  right: 0;
-  bottom: 0;
-  width: min(25%, 210px);
-  aspect-ratio: 1;
-  transform-origin: bottom right;
-  transform: scale(calc(1 - var(--turn, 1)));
-  clip-path: polygon(0 100%, 100% 0, 100% 100%);
-  background: linear-gradient(138deg, #bcae96 46%, #fffdf5 53%, #dfd6c3 62%, #938975 87%);
-  border-top-left-radius: 100%;
-  box-shadow: -8px -5px 25px #58422438;
+  inset: 0;
+  z-index: 1;
   pointer-events: none;
 }
-.paper header { margin: 0; padding: 0 0 1rem; border-bottom: 2px solid; }
-.journal h2, .leaf h3 { font-family: "Songti SC", SimSun, serif; }
-.book { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 5%; margin-top: 1.25rem; perspective: 1200px; }
-.leaf { transform-origin: right center; animation: turn .56s cubic-bezier(.22,1,.36,1); }
-@keyframes turn { from { transform: rotateY(38deg); opacity: .3; } }
-.reading, .contents, .book, .contents :is(a, button) { min-width: 0; overflow-wrap: anywhere; }
-.reading { display: flex; flex-direction: column; }
-.readActions { flex-wrap: wrap; gap: .5rem; }
-.leaf a { display: block; }
-.leaf img { width: 100%; height: clamp(112px, 19svh, 255px); object-fit: contain; object-position: left; margin-bottom: 1.25rem; }
-.leaf h3 { margin: .5rem 0 .85rem; font-size: clamp(1.45rem, min(2.5vw,4svh), 2.8rem); -webkit-line-clamp: 2; }
-.leaf p { line-height: 1.72; -webkit-line-clamp: 3; }
-.reading:has(.leaf a:hover) .readActions a, .readActions a:hover, .contents [data-selected="true"] a { color: #94351d; }
-.contents { border-left: 1px solid #cac3b3; padding-left: 10%; position: relative; }
-.contents::before { content: ""; background: #933823; position: absolute; right: 0; top: -2rem; height: 4rem; width: 1.4rem; clip-path: polygon(0 0, 100% 0, 100% 100%,50% 80%, 0 100%); }
-.contents h3 { font-size: 1.4rem; }
-.contents:has(> div:only-of-type) { display: none; }
-.book:has(.contents > div:only-of-type) { grid-template-columns: 1fr; }
-.contents :is(a, button) {
-  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
-  gap: .3rem .8rem; width: 100%; padding: clamp(.68rem, 1.8svh, 1.35rem) 0;
-  border-top: 1px solid #c8c1b2; font-weight: 600; text-align: left;
+.print::before { background: linear-gradient(180deg, transparent 49.7%, #0001 49.9%, #fff5 50.15%, transparent 50.8%); }
+.print::after { background: #011938; opacity: var(--moonlight, 0); }
+.dateline {
+  display: flex; justify-content: space-between;
+  padding-bottom: 1cqw;
+  font: 500 max(12px, 2.35cqw)/1.35 var(--font-mono);
+  color: #554d40;
+  border-bottom: 1px solid var(--ink);
 }
-.contents :is(span, small) { grid-column: 1; }
-.contents b { grid-row: 1 / 3; grid-column: 2; font-weight: 400; }
-.contents :is(a, button):is(:hover,:focus-visible) span { text-decoration: underline; text-underline-offset: .23em; }
-.contents small, .leaf span { font-size: .84rem; font-weight: 400; color: #635d52; }
-
+.masthead {
+  font: 900 13cqw/1.12 var(--serif);
+  letter-spacing: .16em;
+  text-indent: .16em;
+  text-align: center;
+  padding: 1.2cqw 0 1.6cqw;
+  border-bottom: 3px double var(--ink);
+}
+.print h3 {
+  margin: 2.5cqw 0 1.8cqw;
+  font: 900 7.2cqw/1.22 var(--serif);
+  -webkit-line-clamp: 3;
+  text-wrap: pretty;
+}
+.print p { margin: 0 0 1.8cqw; color: #4b4438; font: 600 max(12px, 3cqw)/1.5 var(--serif); }
+.print img { width: 100%; height: auto; aspect-ratio: 16 / 9; object-fit: cover; mix-blend-mode: multiply; }
+.columns {
+  flex: 1;
+  min-height: 0;
+  margin-top: 2cqw;
+  overflow: hidden;
+  columns: 3;
+  column-gap: 3.2cqw;
+  column-rule: 1px solid #25211b40;
+  column-fill: auto;
+  font-size: max(12px, 2.55cqw);
+  line-height: 1.62;
+  text-align: justify;
+}
+.print[data-illustrated="false"] h3 { font-size: 10cqw; -webkit-line-clamp: 4; margin-block: 3.4cqw; }
+.print[data-illustrated="false"] .columns { columns: 2; font-size: max(13px, 3cqw); }
+.print[data-illustrated="false"] .columns::first-letter {
+  font-size: 3.7em; float: left; line-height: .98; padding-right: .1em; font-weight: 900;
+}
+.paper :is(button, a) { position: absolute; z-index: 2; inset: 0; display: block; width: 100%; height: 100%; }
+.paper :is(button, a):focus-visible { outline: 3px solid #974423; outline-offset: -6px; }
+.paper:focus-within { z-index: 10; }
+@media (prefers-reduced-motion: no-preference) {
+  .paper { transition: transform .7s cubic-bezier(.22,.9,.24,1); }
+  .paper[data-selected="true"]:not(:only-child) .sheet { animation: lift .68s cubic-bezier(.22,.9,.24,1); }
+  .paper[data-selected="false"]:not([data-front="true"]):focus-within:not(:hover) { transform: translateY(-5%); }
+  @media (hover: hover) and (pointer: fine) {
+    .paper[data-selected="false"]:not([data-front="true"]):hover { transform: var(--pose) translateY(-6%); }
+  }
+}
+@keyframes lift {
+  0%, 100% { transform: none; }
+  28% { transform: translateY(-4%) scale(1.04); }
+}
+@media (max-width: 799px) {
+  /* A narrow crop exposes the foreground outside the edge of the plate.
+     Move it with the room on phones, preserving its contact shadows. */
+  :is(.wall, .theatre) :is(.foreground, canvas) { transform: none; opacity: 1; }
+  .columns { columns: 2; font-size: max(13px, 3.2cqw); }
+  .readActions { margin: 0 var(--edge) max(68px, env(safe-area-inset-bottom)); font-size: .86rem; }
+  .readActions .controls { gap: .2rem; font-size: .8rem; }
+}
+@media (orientation: portrait) {
+  /* The rotated 6° side sheet spans .82 paper heights. Reserve another
+     50px on each side for its offset and keep its entire hit box in view. */
+  .desk { --height: min(90vw, (100vw - 104px) / .83, 63svh, (100svh - 174px) / 1.65); }
+  .desk[data-desk="stack"] .paper:nth-child(4) h3 { text-align: left; }
+  .paper { transform: var(--mobile-pose); }
+}
+.paper[data-right="true"] h3 { text-align: right; }
+.journal [inert] :is(.paper, .sheet) { transition: none; animation: none; }
+@container (max-width: 290px) {
+  .print p { -webkit-line-clamp: 1; }
+  .print h3 { -webkit-line-clamp: 2; }
+}
 .profile { color: #382818; }
 .window {
   position: relative;
-  min-height: 100svh;
+  min-height: 100dvh;
   display: flex;
   align-items: center;
   background: #ede8dd;
-  background: color-mix(in srgb, var(--seam-bottom), #ede8dd calc(100% * var(--morning, 1)));
+}
+.window::before {
+  content: "";
+  position: absolute; inset: 0;
+  background: var(--seam-bottom);
+  opacity: calc(1 - var(--morning, 1));
 }
 .studioArt { height: 100svh; }
 .bio {
@@ -410,8 +492,6 @@
 .bio > div { justify-content: flex-start; gap: .8rem; flex-wrap: wrap; margin-top: 1.5rem; }
 .back { margin-top: 2rem; }
 .profile .window:has(.bio p:nth-of-type(2)) .bio { background: rgb(247 244 236 / .93); padding: 2rem; width: min(37%, 560px); margin-block: 4rem; }
-/* Keep the reading controls in place when switching between illustrated
-   and text-only articles. */
 @media (min-width: 800px), (min-width: 560px) and (max-height: 679px) {
   .caption { margin-inline: max(var(--edge), 74px, calc(54px + env(safe-area-inset-right))); }
   :global(body:has(.author-menu-floating)) .caption {
@@ -419,19 +499,9 @@
   }
   .film span { min-height: 2.9em; line-height: 1.4; }
   .now { min-height: clamp(44px, 6.6svh, 80px); }
-  .leaf a { display: flex; flex-direction: column; align-items: flex-start; }
-  .book:has(.contents > div:nth-of-type(2)) .reading { min-height: clamp(275px, 48svh, 530px); }
-  .leaf { flex: 1; display: flex; }
-  .leaf img { margin-bottom: 1rem; }
-  .leaf a { width: 100%; }
-  .leaf a:not(:has(img)) { justify-content: center; }
-  .leaf p:empty { display: none; }
-  .contents :is(a, button) { min-height: 4.4rem; }
 }
 @media (min-width: 800px) and (max-width: 1100px), (min-width: 560px) and (max-width: 799px) and (max-height: 679px) {
   .exhibition { --edge: 60px; }
-  .book { grid-template-columns: 1.1fr 1fr; gap: 4%; }
-  .contents { padding-left: 7%; }
 }
 @media (min-width: 800px) and (max-height: 760px), (min-width: 560px) and (max-height: 679px) {
   .exhibition header { padding-block: 1.45rem; }
@@ -439,12 +509,6 @@
   .playlist { padding-bottom: 1.35rem; }
   .film > div { max-width: 19svh; }
   .film span { font-size: .85rem; }
-  .paper { padding: 20px; }
-  .paper header { padding: 0 0 1rem; }
-  .book { margin-top: 1.25rem; }
-  .leaf img { height: 19svh; }
-  .contents :is(a, button) { min-height: 3.6rem; padding: .65rem 0; }
-  .contents::before { top: -1.25rem; height: 3rem; }
 }
 @media (min-width: 560px) and (max-height: 679px) {
   .cinema .stage { display: grid; grid-template-columns: minmax(0, 1.8fr) minmax(15rem, 1fr); align-content: center; align-items: center; padding: 0 var(--edge) 36px; }
@@ -460,17 +524,19 @@
   .film :is(a, button) { grid-template-columns: auto 1fr; align-items: center; min-height: 46px; }
   .film img, .film :is(a, button):not(:has(img))::before { width: 74px; height: 42px; }
   .film span { min-height: 0; }
-  .book:has(.contents > div:nth-of-type(2)) .reading { min-height: 310px; }
-  .leaf img { height: 112px; margin-bottom: .6rem; }
-  .leaf p { -webkit-line-clamp: 2; }
   .caption, .photography .empty { margin-bottom: 52px; }
 }
 @media (max-aspect-ratio: 36/25) {
   .photography { color: #f5f1e6; }
+  /* The surround dims with the room, or it would outshine the unlit plate
+     between two cuts. Stop at the ambient tone sampled along the plate's
+     edge: pure black would join it into a dead band on a tall phone. */
+  .photography .stage { background: color-mix(in srgb, #141920 calc(var(--lit, 1) * 100%), #130e0a); }
+  .cinema .stage { background: color-mix(in srgb, #141920 calc(var(--house, 1) * 100%), #111217); }
   .photography header, .caption, .photography .empty {
     align-self: center;
     width: calc(100% - 2 * var(--edge));
-    background: var(--seam-top);
+    background: #141920;
     padding: .6rem 1rem;
   }
   .photography header { margin-top: 4svh; }
@@ -483,10 +549,10 @@
 @media (max-width: 799px) {
   .exhibition { --edge: 6vw; }
   .index:not([hidden]) { display: none; }
-  .film [data-selected="true"], .contents [data-selected="true"], .film:has(> div:only-child) { display: none; }
+  .film [data-selected="true"], .film:has(> div:only-child) { display: none; }
 }
 /* A short landscape handset fits the same two-column composition as a
-   short laptop, with the active film and article still omitted from lists. */
+   short laptop, with the active film omitted from the list. */
 @media (max-width: 559px), (max-width: 799px) and (min-height: 680px) {
   .photography .stage { justify-content: center; gap: min(3svh, 24px); }
   .photography header { margin-top: 0; }
@@ -510,20 +576,6 @@
   .film :is(a, button) { gap: .25rem; min-height: 44px; }
   .film img, .film :is(a, button):not(:has(img))::before { height: clamp(52px, 9svh, 90px); }
   .film span { font-size: .85rem; line-height: 1.4; -webkit-line-clamp: 1; }
-  .paperBounds { padding-inline: 4vw; }
-  .paper { padding: 17px; }
-  .paper header { padding: 0 0 .65rem; }
-  .book { gap: .45rem; grid-template-columns: 1fr; margin-top: .8rem; }
-  .leaf { transform-origin: center bottom; }
-  .leaf img { height: clamp(90px,16svh,160px); margin-bottom: .65rem; }
-  .leaf h3 { font-size: 1.38rem; margin: .32rem 0 .48rem; }
-  .leaf p { line-height: 1.6; font-size: .94rem; margin-bottom: .64rem; -webkit-line-clamp: 2; }
-  .contents { border-left: none; padding: 0; margin-top: .7rem; }
-  .contents h3 { font-size: 1rem; margin-bottom: .45rem; }
-  .contents::before { top: 0; height: 1.2rem; }
-  .contents :is(a, button) { min-height: 48px; padding: .45rem 0; gap: .1rem .5rem; }
-  .contents span { -webkit-line-clamp: 1; }
-  .contents small { font-size: .78rem; }
 }
 @media (orientation: portrait), (max-width: 559px) {
   .window { display: flex; flex-direction: column; align-items: stretch; }
@@ -537,23 +589,14 @@
   .film { gap: 5px 12px; }
   .film img, .film :is(a, button):not(:has(img))::before { height: 8svh; }
   .now { margin-bottom: .45rem; }
-  .paper { padding: 16px; }
-  .book { gap: .32rem; margin-top: 12px; }
-  .leaf img { height: 16svh; margin-bottom: .33rem; }
-  .leaf p { margin-bottom: .3rem; line-height: 1.45; }
-  .contents :is(a, button) { min-height: 46px; }
-  .contents small { display: none; }
   .bio { padding: 1.25rem 0; }
   .bio p { margin-top: .65rem; line-height: 1.65; }
   .bio > div { margin-top: 1rem; gap: .75rem; }
 }
 @media (max-width: 559px) and (max-height: 620px) {
-  .paper header { padding-bottom: .6rem; }
-  .contents { margin-top: .25rem; }
-  .contents :is(a, button) { min-height: 44px; padding-block: .25rem; }
-  .contents h3 { margin-bottom: .3rem; }
-  .leaf img { height: 13svh; }
-  .leaf h3 { font-size: 1.17rem; }
+  .cinema .stage { padding-block: 10px 12px; }
+  .theatre { height: min(78vw, 36svh); }
+  .film { gap: 3px 12px; padding-block: 10px; }
   .caption { gap: .45rem; }
   .caption a { gap: .4rem; }
   .caption a strong { max-width: 45vw; }
@@ -561,14 +604,13 @@
 @media (min-width: 560px) and (max-height: 500px) {
   .heading { display: flex; align-items: baseline; gap: .8rem; }
   .exhibition header { padding-block: 12px; }
-  .cinema .stage { padding-block: 10px 32px; }
+  .cinema .stage { padding-block: 8px 18px; }
   .cinema header { padding: 0; margin-bottom: .65rem; }
   .film { gap: 0; padding: 9px 4px; }
   .film :is(a, button) { min-height: 44px; }
   .film img, .film :is(a, button):not(:has(img))::before { height: 32px; width: 56px; }
-  .film span, .contents span { -webkit-line-clamp: 1; }
+  .film span { -webkit-line-clamp: 1; }
   .now { margin-bottom: .5rem; }
-  .paperBounds { padding: 0 .6vw; }
   .readActions { gap: .2rem; }
   .caption { padding-inline: 12px; background: #eeeae2; color: #201e1c; }
   .now { display: flex; gap: .25rem; }
@@ -577,18 +619,7 @@
   .now strong { font-size: .9rem; }
   .formats { font-size: .7rem; max-width: none; }
   .now .controls, .readActions .controls { gap: .15rem; font-size: .76rem; }
-  .paper { padding: 10px 14px; }
-  .paper header { padding: 0 0 .35rem; }
-  .book { margin-top: .45rem; grid-template-columns: 1.6fr 1fr; gap: 3%; }
-  .contents h3 { font-size: 1rem; }
   .readActions a { font-size: .82rem; }
-  .book:has(.contents > div:nth-of-type(2)) .reading { min-height: 195px; }
-  .leaf img { height: 15svh; margin-bottom: .3rem; }
-  .leaf h3 { margin-block: .3rem; font-size: 1rem; }
-  .leaf p { font-size: .9rem; margin-bottom: .4rem; line-height: 1.45; -webkit-line-clamp: 1; }
-  .contents :is(a, button) { min-height: 44px; padding-block: .35rem; }
-  .contents small { display: none; }
-  .contents::before { top: -.75rem; height: 2rem; }
   .bio { padding: 2rem 0 4.2rem; width: 34%; }
   .bio p, .bio > div { margin-top: .65rem; line-height: 1.6; }
   .bio > div { gap: .6rem; }
@@ -597,9 +628,22 @@
   .caption .album { display: none; }
 }
 @media (min-width: 1550px) and (min-height: 680px) {
-  .film span, .bio p, .leaf p, .contents :is(a, button) { font-size: 1.12rem; }
-  .contents small, .leaf span, .formats { font-size: .97rem; }
-  .leaf img { height: min(21svh, 300px); }
+  .film span, .bio p { font-size: 1.12rem; }
+  .formats { font-size: .97rem; }
+}
+/* Clear the grading desk even with the longest two-line programme. */
+@media (min-width: 800px) and (min-height: 680px) {
+  .playlist { padding-bottom: 2.2svh; }
+  .now { margin-bottom: .75svh; min-height: 44px; }
+  .now strong { font-size: clamp(1.1rem, 3.25svh, 2rem); }
+  .film { padding-block: 1.65svh; }
+  .film > div { max-width: min(18svh, 222px); }
+  .film :is(a, button) { gap: .6svh; }
+  .film span { font-size: clamp(.82rem, 1.8svh, 1.06rem); }
+}
+@media (min-width: 560px) and (max-height: 679px) {
+  .desk { --height: min(63svh, 72vw); }
+  .readActions { margin: 0 max(70px, var(--edge)) 10px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .exhibition *, .exhibition *::before, .exhibition *::after { animation: none; transition: none; }

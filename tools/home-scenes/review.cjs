@@ -49,7 +49,7 @@ async function sheet(room, number) {
   const layers = [];
   const cam = scene.camera;
   const optics = cam.lens ? cam.lens + " mm" : "Orthographic";
-  const note = cam.horizon ? "46% horizon" : "60% clear width";
+  const note = cam.horizon ? "46% horizon" : "70% clear of raised props";
   layers.push({ input: text(`0${number}    /    ${room.toUpperCase()}      ·      ${optics}      ·      ${note}      ·      2560 × 1440     /     Filmic`, 28, "#f2eee8"), left: gap, top: 18 });
   let y = 74;
   async function row(items, height, ratios = items.map(() => 16/9)) {
@@ -73,12 +73,29 @@ async function sheet(room, number) {
   await row(states, states.length === 3 ? 352 : 534);
   const last = scene.states.at(-1);
   const full = states.at(-1)[1];
+  if (room === "cinema" || room === "journal") {
+    for (const [index, state] of scene.states.entries()) {
+      fs.writeFileSync(path.join(out, room + "-" + state + ".png"), states[index][1]);
+    }
+  }
+  if (room === "cinema") {
+    // Keep native-resolution inspection crops. Static AVIFs deliberately
+    // omit the six moving spokes drawn in the browser.
+    for (const [name, left, top, w, h] of [
+      ["console", 632, 746, 1460, 288],
+      ["projector", 0, 232, 798, 1208],
+    ]) {
+      const crop = await sharp(full).extract({ left, top, width: w, height: h }).png().toBuffer();
+      fs.writeFileSync(path.join(out, "cinema-" + name + ".png"), crop);
+      await sharp(crop).resize(w*2).png().toFile(path.join(out, "cinema-" + name + "-2x.png"));
+    }
+  }
   const parts = [];
   if (room === "journal") {
     const wood = await sharp(full).extract({ left: 493, top: 170, width: 920, height: 480 }).png().toBuffer();
     parts.push(["walnut   /   satin finish   ·   1:1", wood]);
     for (const [index, state] of scene.states.entries()) {
-      const crop = await sharp(states[index][1]).extract({ left: 1990, top: 810, width: 480, height: 480 }).png().toBuffer();
+      const crop = await sharp(states[index][1]).extract({ left: 0, top: 920, width: 480, height: 480 }).png().toBuffer();
       parts.push([state + "   /   loupe   ·   1:1", crop]);
     }
   } else {

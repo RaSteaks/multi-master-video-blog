@@ -602,6 +602,8 @@ async function main() {
             assert.ok(scroll > 0);
             await open.click(); await waitMode("showing");
             await page.waitForSelector("dialog[data-docked]");
+            assert.equal(await page.locator("[data-exhibition] [data-stage]:visible").count(), 0,
+              "The gallery under the contact strip stays hidden behind the portfolio dialog.");
             await page.setViewportSize({ width: landscape[0], height: landscape[1] });
             await page.waitForTimeout(700);
             const glass = await close.boundingBox();

@@ -15,6 +15,8 @@ const foregrounds = { gallery: "bench", cinema: "projector", lab: "monitor", stu
 
 function anchors(room, scene) {
   const a = scene.anchors;
+  const { stage, foreground } = scene.depth;
+  assert(Number.isFinite(stage) && Number.isFinite(foreground) && stage >= foreground && foreground > 0, room);
   for (const value of Object.values(a).flat(2)) assert(Number.isFinite(value) && value >= 0 && value <= 1, room);
   for (const key of ["frame-1", "frame0", "frame1", "screen", "paper"]) {
     if (!a[key]) continue;
@@ -22,20 +24,33 @@ function anchors(room, scene) {
     assert(w > 0 && h > 0 && x+w <= 1 && y+h <= 1, key);
   }
   if (room === "gallery") {
+    assert.deepEqual(scene.depth, { stage: 9.801, foreground: 6.23 });
     assert(a["frame-1"][0] < a.frame0[0] && a.frame0[0] < a.frame1[0]);
     assert(Math.abs(a.frame0[0]+a.frame0[2]/2-.5) < .0001);
   }
   if (room === "cinema") {
+    assert(foreground < stage);
+    assert.deepEqual(scene.camera.position, [0, 1.55, 7.42]);
+    assert.deepEqual(scene.camera.shift, [0, -.0225]);
     assert.equal(a.screen.length, 4);
+    const [left, top, w, h] = a.screen;
+    // Equal normalized spans in a 16:9 plate mean a 16:9 aperture.
+    assert(Math.abs(w-h) < .00001);
+    assert(Math.abs(left-.295) < .01 && Math.abs(left+w-.705) < .01);
+    assert(Math.abs(top-.12) < .01 && Math.abs(top+h-.53) < .01);
     assert.equal(a.reels.length, 2);
     for (const [x, y, rx, ry] of a.reels) {
-      assert(rx > 0 && ry > 0 && x-rx > 0 && x+rx < a.screen[0] && y-ry > 0 && y+ry < 1);
+      assert(rx > 0 && ry > 0 && x-rx >= .01 && x+rx < left && y-ry >= .15 && y+ry < 1);
     }
+    const [supply, takeup] = a.reels;
+    assert(takeup[1]-takeup[3] - (supply[1]+supply[3]) >= .015);
   }
   if (room === "journal") {
     assert.equal(scene.camera.type, "orthographic");
     const [x, y, w, h] = a.paper;
     const [cx, cy, r] = a.lampPool;
+    assert(Math.abs(cx-.5) < .01 && Math.abs(cy-.5) < .01);
+    assert(x <= .15001 && y <= .05001 && x+w >= .84999 && y+h >= .94999);
     assert(x < cx && cx < x+w && y < cy && cy < y+h && r > 0);
     // For centered cover crops, intersect the sheet with the visible
     // source rectangle. Portrait crops need responsive DOM reflow.
@@ -110,6 +125,20 @@ async function check() {
             assert(data.subarray(0, width*3*10).every((v,i) => Math.abs(v - [5, 9, 20][i%3]) <= 2), file + " seam");
           }
           if (!back) {
+            if (stem === scene.layers.beam) {
+              // Check optical falloff in the actual decoded shaft, averaging
+              // a strip around the screen centreline to suppress dust flecks.
+              const [x, y, w, h] = scene.anchors.screen;
+              const alpha = [0, .5, .85].map(t => {
+                const column = Math.round((x+t*w)*width);
+                let sum = 0;
+                for (let row = Math.round((y+.4*h)*info.height); row < (y+.6*h)*info.height; row++) {
+                  sum += data[4*(row*width + column) + 3];
+                }
+                return sum;
+              });
+              assert(alpha[0] > alpha[1] && alpha[1] > alpha[2] && alpha[2] > 0, file + " shaft falloff");
+            }
             if (room === "lab") {
               const [x, y, w, h] = scene.anchors.screen;
               // Both the screen and its metal lip must be opaque in each exposure.

@@ -138,6 +138,20 @@ const { startAuthFixture } = require("./helpers/manager-auth-fixture.cjs");
     await target.locator("#envDiscard").click();
     assert.equal(await canLeave(), true);
     console.log("PASS masked preview, exact units, escaped markup, unsaved changes, mobile layout, cancel, save and version restore");
+    await target.locator("#envSearch").fill("VIDEO_WORKER_ORIGINS");
+    const workerOrigins = target.locator("#field-VIDEO_WORKER_ORIGINS");
+    const allowedServers = "https://gpu.example.com,http://127.0.0.1:18061";
+    await workerOrigins.fill(allowedServers);
+    await target.locator("#envPreview").click();
+    await dialog.waitFor();
+    assert.ok((await dialog.innerText()).includes(allowedServers));
+    await target.locator("#envSave").click();
+    await dialog.waitFor({ state: "hidden" });
+    const env = require("node:util").parseEnv(await fs.readFile(api, "utf8"));
+    assert.equal(env.VIDEO_WORKER_ORIGINS, allowedServers);
+    assert.equal(env.VIDEO_WORKER_TOKEN, undefined);
+    await center.screenshot({ path: path.join(output, engine.name() + "-worker-origins.png") });
+    console.log("PASS Manager saves multiple allowed processing origins without storing a node token in api.env");
 
     // Exercise real admission, journal polling, and recovery without launching
     // services. No upload token is configured, so activity is unknown.

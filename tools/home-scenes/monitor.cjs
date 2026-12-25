@@ -10,7 +10,10 @@ const { dequantize, meshopt, weld } = optimizer("@gltf-transform/functions");
 const { MeshoptEncoder, MeshoptDecoder } = optimizer("meshoptimizer");
 
 const input = path.join(__dirname, "build/final/lab/monitor.glb");
-const output = path.resolve(__dirname, "../../apps/web/public/home/lab/monitor.glb");
+// Importing the image encoder here loads a second copy of libvips alongside
+// the optimizer's own sharp. Keep their native runtimes in separate processes.
+const output = path.resolve(__dirname, process.env.HOME_SCENES_STAGE === "1" ? "build/staging/home" : "../../apps/web/public/home",
+  "lab/monitor.glb");
 
 function inspect(document) {
   const root = document.getRoot();

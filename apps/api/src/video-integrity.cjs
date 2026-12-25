@@ -31,11 +31,11 @@ function createRpuHasher() {
   };
 }
 
-function hashDolbyRpu(ffmpeg, input, { cwd, timeoutMs = 3600000, signal } = {}) {
+function hashDolbyRpu(ffmpeg, input, { cwd, timeoutMs = 3600000, signal, inputOptions = [] } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
     const scanner = createRpuHasher();
-    const child = spawn(ffmpeg, ["-v", "error", "-nostdin", "-i", input, "-map", "0:v:0",
+    const child = spawn(ffmpeg, ["-v", "error", "-nostdin", ...inputOptions, "-i", input, "-map", "0:v:0",
       "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", "pipe:1"], { cwd, windowsHide: true });
     let failure;
     let stderr = "";

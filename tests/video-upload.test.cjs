@@ -58,6 +58,21 @@ test("manifest IDs are idempotent, reject rebinding, traversal and credential pe
   await assert.rejects(store.create(crypto.randomUUID(), { ...manifest(), files: [{ ...manifest().files[0], size: 101 }] }), { statusCode: 400 });
 });
 
+test("remote packages reject non-portable references before receiving bytes, without renaming loose files", async t => {
+  const { store } = await fixture(t);
+  const input = manifest("A|B?.mov");
+  input.fields.processingServerId = crypto.randomUUID();
+  const loose = await store.create(crypto.randomUUID(), input);
+  assert.equal(loose.files[0].name, "A|B?.mov");
+  input.fields.sourceKind = "master_package";
+  input.files[0].field = "masterPackage";
+  input.files[0].name = "archive/part?.mxf";
+  await assert.rejects(store.create(crypto.randomUUID(), input), { statusCode: 400 });
+  assert.equal(store.snapshot().sessions, 1);
+  input.fields.processingServerId = "local";
+  assert.equal((await store.create(crypto.randomUUID(), input)).state, "receiving");
+});
+
 test("checksums, exact chunk boundaries and duplicate offsets cannot corrupt confirmed bytes", async t => {
   const { store, config } = await fixture(t);
   const id = crypto.randomUUID(); await store.create(id, manifest());
@@ -333,4 +348,195 @@ test("cross-volume staging move preserves contents and never replaces an existin
   await assert.rejects(moveUploadFile(source, destination), { code: "EEXIST" });
   assert.deepEqual(await fs.readFile(destination), bytes);
   assert.equal(await fs.readFile(source, "utf8"), "other");
+});
+
+test("resumable uploads pin the processor and retry failed transfers without receiving the source again", async t => {
+  let enabled = false, attempts = 0;
+  const processor = crypto.randomUUID();
+  const f = await fixture(t, { canProcess: () => enabled, async processUpload(parsed, checkpoint) {
+    assert.equal(parsed.fields.processingServerId, processor);
+    assert.deepEqual(await fs.readFile(parsed.file.tempPath), bytes);
+    await checkpoint("remote_processing");
+    if (!attempts++) throw new Error("worker disconnected");
+    await checkpoint("publishing");
+    return { status: "ok", storage: "local" };
+  } });
+  const id = crypto.randomUUID();
+  const input = manifest();
+  input.fields.processingServerId = processor;
+  await f.store.create(id, input);
+  await receive(f.store, id);
+  await f.store.complete(id);
+  await f.restart();
+  assert.equal(f.store.previousProcessor(id), processor);
+  assert.ok(f.store.workerInUse(processor));
+  const mismatch = { ...input, fields: { ...input.fields, processingServerId: "local" } };
+  await assert.rejects(f.store.create(id, mismatch), { statusCode: 409 });
+  enabled = true;
+  await f.store.drain();
+  assert.equal(f.store.status(id).state, "failed");
+  assert.equal(f.store.status(id).canRetryProcessing, true);
+  assert.equal(f.store.receipts(id, 0).offset, bytes.length);
+  await f.store.retryProcessing(id);
+  await f.store.drain();
+  assert.equal(f.store.status(id).state, "completed");
+  assert.equal(attempts, 2);
+  assert.equal(f.store.workerInUse(processor), false);
+  await assert.rejects(f.store.retryProcessing(id), { statusCode: 409 });
+});
+
+test("remote startup recovery only requeues work before the publication boundary", async t => {
+  const f = await fixture(t);
+  const ids = {};
+  for (const phase of ["sending", "remote_processing", "retrieving", "publishing"]) {
+    const id = ids[phase] = crypto.randomUUID();
+    await f.store.create(id, manifest());
+    await receive(f.store, id);
+    const file = path.join(f.config.root, id, "session.json");
+    const journal = JSON.parse(await fs.readFile(file, "utf8"));
+    await fs.writeFile(file, JSON.stringify({ ...journal, state: "processing", phase }));
+  }
+  await f.restart();
+  for (const phase of ["sending", "remote_processing", "retrieving"]) assert.equal(f.store.status(ids[phase]).state, "queued");
+  assert.equal(f.store.status(ids.publishing).state, "interrupted");
+  await assert.rejects(f.store.retryProcessing(ids.publishing), { statusCode: 409 });
+});
+
+test("offline admission keeps the queue and its sources across expiry and restart without blocking another node", async t => {
+  let enabled = false, online = false, time = 1000;
+  const first = crypto.randomUUID(), second = crypto.randomUUID();
+  const attempts = [];
+  const f = await fixture(t, { remoteConcurrency: 1, ttlMs: 1000, now: () => time,
+    async checkWorker(id) {
+      assert.equal(id, first);
+      if (!online) throw Object.assign(new Error("offline"), { workerTemporary: true });
+      return { busy: false };
+    },
+    canProcess: () => enabled, async processUpload(parsed, checkpoint) {
+      const fields = parsed.fields;
+      attempts.push(fields.title);
+      await checkpoint("sending");
+      if (fields.processingServerId === first && !online) throw Object.assign(new Error("offline"), { workerUnavailable: true });
+      assert.deepEqual(await fs.readFile(parsed.file.tempPath), bytes);
+      await checkpoint("publishing");
+      return { status: "ok" };
+    } });
+  const ids = [];
+  for (const [title, processingServerId] of [["first", first], ["next", first], ["other", second]]) {
+    const id = crypto.randomUUID(), input = manifest();
+    Object.assign(input.fields, { title, processingServerId });
+    await f.store.create(id, input);
+    await receive(f.store, id);
+    await f.store.complete(id);
+    ids.push(id);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  enabled = true;
+  await f.store.drain();
+  assert.deepEqual(attempts, ["first", "other"]);
+  assert.equal(f.store.status(ids[0]).phase, "waiting_worker");
+  assert.equal(f.store.status(ids[1]).state, "queued");
+  assert.equal(f.store.status(ids[2]).state, "completed");
+  time += 2000;
+  await f.restart();
+  assert.equal(f.store.status(ids[0]).state, "queued");
+  assert.equal(f.store.receipts(ids[0], 0).offset, bytes.length);
+  assert.equal((await f.store.cancel(ids[1])).state, "canceled");
+  await f.store.drain();
+  assert.equal(f.store.status(ids[0]).phase, "waiting_worker");
+  assert.deepEqual(attempts, ["first", "other"]);
+  online = true;
+  await f.store.drain();
+  assert.equal(f.store.status(ids[0]).state, "completed");
+  assert.deepEqual(attempts, ["first", "other", "first"]);
+});
+
+test("waiting for an offline node remains cancelable during a health probe and never resurrects a canceled upload", async t => {
+  const probing = Promise.withResolvers(), health = Promise.withResolvers();
+  let enabled = false, attempts = 0;
+  const f = await fixture(t, {
+    canProcess: () => enabled,
+    checkWorker: async () => { probing.resolve(); return health.promise; },
+    async processUpload(parsed, checkpoint) {
+      attempts++;
+      await checkpoint("sending");
+      throw Object.assign(new Error("busy"), { workerBusy: true });
+    }
+  });
+  const id = crypto.randomUUID(), input = manifest();
+  input.fields.processingServerId = crypto.randomUUID();
+  await f.store.create(id, input);
+  await receive(f.store, id);
+  await f.store.complete(id);
+  await new Promise(resolve => setImmediate(resolve));
+  enabled = true;
+  await f.store.drain();
+  assert.equal(f.store.status(id).phase, "waiting_worker");
+  const pending = f.store.drain();
+  try {
+    await probing.promise;
+    await f.store.cancel(id);
+  } finally {
+    health.resolve({ busy: false });
+    await pending;
+  }
+  assert.equal(f.store.status(id).state, "canceled");
+  assert.equal(attempts, 1);
+});
+
+test("a credential refusal during a queued health check preserves the IMF summary for manual recovery", async t => {
+  let enabled = false;
+  const sourceFormat = { version: 1, container: "imf", colorModel: "rgb" };
+  const f = await fixture(t, {
+    canProcess: () => enabled,
+    checkWorker: async () => { throw new Error("credential rejected"); },
+    async processUpload(parsed, checkpoint) {
+      await checkpoint("sending");
+      throw Object.assign(new Error("offline"), { workerUnavailable: true, uploadResult: { sourceFormat } });
+    }
+  });
+  const id = crypto.randomUUID(), input = manifest("CPL.xml");
+  input.fields.processingServerId = crypto.randomUUID();
+  input.fields.sourceKind = "master_package";
+  input.files[0].field = "masterPackage";
+  await f.store.create(id, input);
+  await receive(f.store, id);
+  await f.store.complete(id);
+  await f.restart();
+  enabled = true;
+  await f.store.drain();
+  assert.equal(f.store.status(id).state, "queued");
+  await f.restart();
+  await f.store.drain();
+  const failed = f.store.status(id);
+  assert.equal(failed.canRetryProcessing, true);
+  assert.equal(failed.error, "credential rejected");
+  assert.deepEqual(failed.result.sourceFormat, sourceFormat);
+});
+
+test("separate worker queues overlap but keep each project and each processor serialized", async t => {
+  const a = crypto.randomUUID(), b = crypto.randomUUID();
+  let enabled = false;
+  const entered = [], open = Promise.withResolvers(), gate = Promise.withResolvers();
+  const f = await fixture(t, { canProcess: () => enabled, async processUpload(parsed, checkpoint) {
+    await checkpoint("processing");
+    entered.push(parsed.fields.title);
+    if (entered.length === 3) open.resolve();
+    await gate.promise;
+    return { status: "ok" };
+  } });
+  for (const [title, slug, id] of [["a1","alpha",a],["a2","beta",a],["b1","alpha",b],["b2","gamma",b],["home","local","local"]]) {
+    const input = manifest(), task = crypto.randomUUID();
+    Object.assign(input.fields, { title, slug, processingServerId: id });
+    await f.store.create(task, input); await receive(f.store, task); await f.store.complete(task);
+  }
+  enabled = true;
+  const running = f.store.drain();
+  const timeout = setTimeout(() => open.reject(new Error("Workers did not start in parallel")), 3000);
+  try {
+    await open.promise;
+    assert.deepEqual(entered.slice().sort(), ["a1", "b2", "home"]);
+  } finally { clearTimeout(timeout); gate.resolve(); await running; }
+  await f.store.drain();
+  assert.deepEqual(entered.slice().sort(), ["a1", "a2", "b1", "b2", "home"]);
 });

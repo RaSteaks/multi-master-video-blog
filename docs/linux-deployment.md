@@ -310,7 +310,26 @@ sudo -u admin sudo -n -l /usr/bin/systemctl --no-block restart video-blog-manage
 sudo systemctl restart video-blog-manager
 ```
 
-若 Manager 使用其他账号，先把模板中的 admin 改为该服务账号并校验。受控单元文件及其根权限启动脚本必须只允许可信管理员修改；CMS/API/Web 单元使用非 root 用户运行。Manager 单元需允许 sudo 提权；不要为它启用 `NoNewPrivileges=true`。sudoers 授权四个服务的启停、固定 Web 构建单元的 start，以及 Manager 单元自身的 `--no-block restart`。Manager 账号需要能写仓库 logs 目录。CMS/API/Web 单元把输出写入 journald，面板的 **Live output** 通过 `journalctl -u <单元>` 读取；这些单元以其他系统账号运行时，Manager 账号需加入 `systemd-journal` 组（`sudo usermod -aG systemd-journal admin`，再重启 Manager 单元），否则只能看到 journalctl 的权限提示。数据库和 CMS 健康检查使用相同的 Directus 配置。部署在 /etc 时，可用 CMS_ENV_FILE 指向 Manager 账号可读的配置，也可通过 Manager 单元的 EnvironmentFile 注入对应凭据。
+若 Manager 使用其他账号，先把模板中的 admin 改为该服务账号并校验。受控单元文件及其根权限启动脚本必须只允许可信管理员修改；CMS/API/Web 单元使用非 root 用户运行。Manager 单元需允许 sudo 提权；不要为它启用 `NoNewPrivileges=true`。sudoers 授权四个主站服务的启停、可选视频节点的启停和自启、固定 Web 构建单元的 start，以及 Manager 单元自身的 `--no-block restart`。Manager 账号需要能写仓库 logs 目录。CMS/API/Web 单元把输出写入 journald，面板的 **Live output** 通过 `journalctl -u <单元>` 读取；这些单元以其他系统账号运行时，Manager 账号需加入 `systemd-journal` 组（`sudo usermod -aG systemd-journal admin`，再重启 Manager 单元），否则只能看到 journalctl 的权限提示。数据库和 CMS 健康检查使用相同的 Directus 配置。部署在 /etc 时，可用 CMS_ENV_FILE 指向 Manager 账号可读的配置，也可通过 Manager 单元的 EnvironmentFile 注入对应凭据。
+
+#### 托管视频处理节点
+
+[Manager 服务器角色](manager-video-worker.md)可选纯计算或主站加节点。已有独立 `video-blog-worker.service` 时先等待其任务结束，备份单元与配置并停止旧服务，确认切换路径后再安装新单元。下列步骤仅用于完整仓库，独立压缩包仍使用原来的部署方法。
+
+1. 核对 [Worker 单元模板](../deployment/linux/systemd/video-blog-worker.service.example) 中的用户、工作目录和 Node.js 路径，保证与 Manager 使用同一个普通用户及当前检出的仓库，且该用户可以写入仓库的 `logs/`。该进程通过私有文件与 Manager 建立本机控制通道。仅向可信账户授予目录权限和所需的 GPU 设备权限。
+2. 按下方说明安装新版环境助手以及 sudoers。主机需要已创建的 `/etc/video-blog` 目录。新主机没有该目录时由管理员先创建。不要覆盖已有的 `worker.env`。
+
+```bash
+# 仅首次创建。替换为运行 Manager 的账户和实际工作盘位置。
+sudo install -d -o admin -g admin -m 0700 /var/lib/video-blog-worker
+sudo test -d /etc/video-blog || sudo install -d -o root -g root -m 0750 /etc/video-blog
+sudo test -e /etc/video-blog/worker.env || sudo install -o root -g root -m 0600 deployment/video-worker/worker.env.example /etc/video-blog/worker.env
+sudo install -o root -g root -m 0644 deployment/linux/systemd/video-blog-worker.service.example /etc/systemd/system/video-blog-worker.service
+sudo systemctl daemon-reload
+sudo systemctl show video-blog-worker.service -p User -p WorkingDirectory -p EnvironmentFiles
+```
+
+3. 在 Manager 选择角色，打开节点配置，生成独立令牌并检查路径。保存应用后运行 GPU 检测，再按需开启开机自启。日志由 journald 提供。停止与重启会检查节点活动，仍在处理或回传时会拒绝停机。单元必须保留 `--video-worker --managed` 参数及 `Restart=on-failure`。同一台机器不能同时运行两个使用相同工作目录的节点。
 
 #### 通过 Manager 管理环境配置
 
@@ -318,6 +337,7 @@ Manager 只监听本机（默认 `127.0.0.1:8070/manager`）。从本机或受�
 
 | 配置 | 生效范围 |
 | --- | --- |
+| `worker.env` | 仅重启已配置的 Video Worker，使用配对令牌和独立处理目录 |
 | `api.env` | 重启 API。发布令牌变更还会检查文章令牌是否共享 |
 | `cms.env` | 重启 CMS。API 通过 `CMS_ENV_FILE` 读取 `STORAGE_*`，这些改动还需要重启 API |
 | `web.env` | 重启 Web。`NEXT_PUBLIC_*`、`SITE_*`、`API_INTERNAL_URL`、构建设置等需要重新构建生产版 |
@@ -333,13 +353,13 @@ sudo install -o root -g root -m 0755 deployment/linux/video-blog-env-writer /usr
 sudo visudo -cf deployment/linux/manager.sudoers &&
 sudo install -o root -g root -m 0440 deployment/linux/manager.sudoers /etc/sudoers.d/video-blog-manager &&
 sudo visudo -c
-for name in api cms web resources; do
+for name in api cms web resources worker; do
   sudo -u admin sudo -n -l /usr/local/libexec/video-blog-env-writer "$name"
 done
 systemctl show video-blog-{api,cms,web}.service -p User -p EnvironmentFiles
 ```
 
-授权只涵盖助手后接 `api`、`cms`、`web`、`resources` 四种确切参数。请求和内容由标准输入传递，关闭这四条命令的 sudo 输入输出记录。助手可为 Manager 读取这四个文件和历史版本，因此 **admin 是受信任的配置管理员**。该账号可以接触服务密钥并影响服务账号执行的程序。不要在终端或日志中打印助手返回的数据。不要让 root 进程加载这些可编辑的环境变量，包括构建与维护任务。助手按文件独立限制可新增的键，已删除的未托管键只能随完整历史版本恢复。更新 release 不会自动更新助手，变量清单或助手变更后需单独审阅并重新安装。未安装助手且没有直接写权限、单元由 root 运行、加载顺序无法确认或使用自定义路径时，面板会解释只读原因。
+授权只涵盖助手后接 `api`、`cms`、`web`、`resources`、`worker` 五种确切参数。请求和内容由标准输入传递，关闭这些命令的 sudo 输入输出记录。助手可为 Manager 读取相应的文件和历史版本，因此 **admin 是受信任的配置管理员**。该账号可以接触服务密钥并影响服务账号执行的程序。不要在终端或日志中打印助手返回的数据。不要让 root 进程加载这些可编辑的环境变量，包括构建与维护任务。助手按文件独立限制可新增的键，已删除的未托管键只能随完整历史版本恢复。更新 release 不会自动更新助手，变量清单或助手变更后需单独审阅并重新安装。未安装助手且没有直接写权限、单元由 root 运行、加载顺序无法确认或使用自定义路径时，面板会解释只读原因。
 
 **预览与应用**。容量按二进制单位换算，例如 8 GiB 写成 `8589934592`。时间按各变量的毫秒、秒或小时原始单位写回。原文只读，隐藏注释内容、密钥及未托管变量的原值。未托管项只能替换已有键或移除，不能任意新增。密钥留空表示不更换，可清除的项目有单独按钮。清除 `ARTICLE_API_TOKEN` 会恢复继承上传令牌。只支持 UTF-8 单行赋值，每个文件最多 1 MiB，单次编辑请求最多 256 KiB。重复键、跨行或不支持的引号需先在受控环境修正。
 

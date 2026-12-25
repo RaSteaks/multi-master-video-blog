@@ -181,7 +181,8 @@ function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform
       manager: any(file => loaded.has(file)),
       dependencies: Object.values(dependencies).some(Boolean),
       schema,
-      api: all || dependencies.api || any(file => file.startsWith("apps/api/") || shared(file) || file === "config/storage.cjs"),
+      api: all || dependencies.api || any(file => file.startsWith("apps/api/") || shared(file)
+        || ["config/storage.cjs", "config/video-workers.cjs"].includes(file)),
       web: all || dependencies.web || any(file => file.startsWith("apps/web/") || shared(file)),
       cms: all || cmsRuntime,
       cmsRuntime,

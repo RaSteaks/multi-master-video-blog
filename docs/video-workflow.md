@@ -74,6 +74,11 @@ Shaka Player receives only HLS masters with a manifest and `verification_status=
 
 ## Automated Upload Workflow
 
+For file-backed versions the processing server and storage target are independent.
+An optional [video worker](../deployment/video-worker/README.md) runs FFmpeg and
+FFprobe without access to the CMS. The primary verifies and publishes the output.
+Bilibili URLs and cover images are never sent to the worker.
+
 The upload form supports Bilibili BV links and file-backed versions. A link can
 be previewed before saving and plays in the official iframe. The viewer sees a
 single row of version labels when embedded and uploaded versions coexist. Switching

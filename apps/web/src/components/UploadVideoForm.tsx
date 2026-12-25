@@ -14,6 +14,7 @@ import { MAX_IMAGE_BYTES } from "@/lib/markdown-import";
 import { IMAGE_LIBRARY_UPDATED } from "@/lib/image-library";
 import type { Lang, VideoFormMode } from "@/components/UploadPageClient";
 import { VideoProjectEditor } from "./VideoProjectEditor";
+import { VideoWorkerPicker, localWorkers, type VideoWorkers } from "./VideoWorkerPicker";
 import { SLUG_MAX_LENGTH, SLUG_PATTERN, sanitizeSlugInput, slugify, slugifyFileName, timestampSlug } from "@/lib/slug";
 import { VideoProjectPicker, type UploadProject } from "./VideoProjectPicker";
 import { VideoFormatInfo } from "./VideoFormatInfo";
@@ -21,7 +22,7 @@ import type { SourceFormat } from "@/lib/video-format";
 import { isRetryableVideoUploadError, matchUploadFiles, rememberedVideoUpload, rememberVideoUpload, transferVideoUpload,
   uploadDelay, uploadManifest, uploadRequest, VideoUploadError, type UploadProgress, type VideoUploadSession } from "@/lib/video-upload";
 
-type UploadState = "idle" | "uploading" | "paused" | "queued" | "processing" | "success" | "error";
+type UploadState = "idle" | "uploading" | "paused" | "queued" | "processing" | "canceling" | "success" | "error";
 type SourceKind = "embedded" | "master_package" | "hls_package" | "bilibili";
 const storageNames = {
   zh: { local: "服务器本地磁盘", nas: "挂载的 NAS", oss: "阿里云 OSS" },
@@ -462,6 +463,11 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const parsedLink = linked ? parseBilibiliVideo(link) : null;
   const [targets, setTargets] = useState<StorageTarget[]>([]);
   const [target, setTarget] = useState<StorageTarget>();
+  const [workers, setWorkers] = useState<VideoWorkers>(localWorkers);
+  const [selectedWorker, setSelectedWorker] = useState<string>();
+  const [workerBusy, setWorkerBusy] = useState(false);
+  const processorId = selectedWorker ?? workers.defaultId;
+  const processorAvailable = processorId === "local" || workers.servers.some(item => item.id === processorId && item.enabled);
   const [targetFailed, setTargetFailed] = useState(false);
   const [targetRetry, setTargetRetry] = useState(0);
   const [masterType, setMasterType] = useState("sdr");
@@ -480,6 +486,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const [state, setState] = useState<UploadState>("idle");
   const [progress, setProgress] = useState(0);
   const [message, setMessage] = useState("");
+  const [cancelError, setCancelError] = useState("");
   const [result, setResult] = useState<UploadResponse | null>(null);
   const [sourceError, setSourceError] = useState("");
   useDroppedFiles("video", selectSourceFiles);
@@ -487,16 +494,22 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const isHdr = ["hdr10", "hlg", "dolby_vision"].includes(masterType);
   const storageTarget = target && targets.includes(target) ? target : targets[0];
   const credential = token.trim() || (author.author ? author.csrf : "");
-  const needsUploadSettings = (!editing && !linked) || Boolean(cover);
+  const recoveryWorker = session?.canRetryProcessing ? session.fields.processingServerId : undefined;
+  const needsUploadSettings = sessionId ? Boolean(recoveryWorker) : (!editing && !linked) || Boolean(cover);
   const observeUploadResponse = useCallback((status: number) => {
     observeAuthorResponse(status, token);
     if (status === 401 || status === 403) denyImageLibraryAccess("video", credential);
   }, [credential, token]);
 
   useEffect(() => {
+    setSelectedWorker(undefined);
+    setWorkers(localWorkers);
+  }, [credential]);
+
+  useEffect(() => {
     setTargets([]);
     setTargetFailed(false);
-    if (!credential || sessionId || !needsUploadSettings) return;
+    if (!credential || !needsUploadSettings) return;
     const controller = new AbortController();
     // Avoid sending a request for every keystroke of a manual token.
     const timer = window.setTimeout(async () => {
@@ -508,7 +521,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         if (controller.signal.aborted) return;
         observeUploadResponse(response.status);
         if (!response.ok) throw new Error("Video storage unavailable");
-        const data: { targets: unknown; maxCoverBytes?: unknown } = await response.json();
+        const data: { targets: unknown; maxCoverBytes?: unknown; workers?: VideoWorkers } = await response.json();
         if (!Array.isArray(data.targets) || !data.targets.length ||
             !data.targets.every((id: unknown): id is StorageTarget => typeof id === "string" && Object.hasOwn(storageNames.en, id))) {
           throw new Error("Invalid video storage configuration");
@@ -517,13 +530,14 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         // Links and file uploads share the CMS cover limit. Older APIs only return targets.
         const limit = data.maxCoverBytes;
         setMaxCoverBytes(typeof limit === "number" && Number.isSafeInteger(limit) && limit > 0 ? limit : MAX_IMAGE_BYTES);
+        setWorkers(data.workers ?? localWorkers);
         setTargets(data.targets);
       } catch {
         if (!controller.signal.aborted) setTargetFailed(true);
       }
     }, token ? 300 : 0);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [credential, token, targetRetry, sessionId, needsUploadSettings, observeUploadResponse]);
+  }, [credential, token, targetRetry, needsUploadSettings, observeUploadResponse]);
 
   // Until the user edits the slug by hand, derive it from the title, then from the source file name.
   useEffect(() => {
@@ -579,7 +593,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     uncertain: "发布过程被中断，结果待确认。请检查项目中已有的母版，避免重复上传。",
     verifying: "正在核对已上传数据…", retrying: "连接暂时中断，正在重试…", uploading: "正在上传…",
     restart: "重新上传", resolved: "已确认，移除此任务", forget: "移除此设备的恢复记录", forgetNote: "仅移除本机记录，服务器上的任务仍会继续；未完成文件将在保留期后清理。",
-    cancel: "取消此上传", canceled: "上传已取消。", storage: "浏览器无法保存恢复记录，请保留此任务 ID：",
+    cancel: "取消此上传", canceling: "正在确认取消请求…", cancelFailed: "取消未获确认。", canceled: "上传已取消。", storage: "浏览器无法保存恢复记录，请保留此任务 ID：",
     expires: "恢复记录至少保留至", confirmed: "已确认", speed: "速度", remaining: "预计剩余", minutes: "分钟",
     error: "连接失败。已确认的数据保留，请检查网络或令牌后恢复。", title: "上传任务",
   } : {
@@ -593,11 +607,11 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     uncertain: "Publication was interrupted and its result needs checking. Check existing masters before another upload.",
     verifying: "Verifying confirmed data…", retrying: "Connection interrupted. Retrying…", uploading: "Uploading…",
     restart: "Upload again", resolved: "Checked, remove this task", forget: "Remove recovery record from this device", forgetNote: "This only removes the local record. Server jobs continue; unfinished files expire after the retention period.",
-    cancel: "Cancel this upload", canceled: "Upload canceled.", storage: "The browser could not save recovery information. Keep this task ID:",
+    cancel: "Cancel this upload", canceling: "Confirming cancellation…", cancelFailed: "Cancellation was not confirmed.", canceled: "Upload canceled.", storage: "The browser could not save recovery information. Keep this task ID:",
     expires: "Recovery available at least until", confirmed: "Confirmed", speed: "Speed", remaining: "Estimated remaining", minutes: "min",
     error: "Connection failed. Confirmed data is retained; check your network or token, then recover.", title: "Upload task",
   };
-  const busy = ["uploading", "queued", "processing"].includes(state);
+  const busy = ["uploading", "queued", "processing", "canceling"].includes(state);
 
   function successMessage(payload: UploadResponse | null) {
     if (payload?.sourceKind === "bilibili") return t.linkDone;
@@ -608,9 +622,17 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       : payload?.sdrDerivative?.status === "failed" ? t.dolbyPartial : t.uploadComplete;
   }
   // Derive completed and active phase copy from the current locale, even during a language switch.
-  const statusMessage = state === "success" ? successMessage(result)
+  const processingLabels: Record<string, string> = lang === "zh" ? {
+    waiting_worker: "节点忙或暂时离线，原片已保存在主站，恢复后将自动继续。", sending: "主站正在向处理服务器传送素材…", remote_processing: "处理服务器正在处理视频…",
+    retrieving: "正在取回并核验播放文件…", publishing: "正在发布播放版本…"
+  } : {
+    waiting_worker: "The worker is busy or offline. Your source is stored and processing will resume automatically.", sending: "Sending media to the worker…", remote_processing: "Processing on the video worker…",
+    retrieving: "Retrieving and checking renditions…", publishing: "Publishing playback versions…"
+  };
+  const phaseMessage = session && (state === "queued" || state === "processing") && processingLabels[session.phase];
+  const statusMessage = phaseMessage || (state === "success" ? successMessage(result)
     : state === "queued" || state === "processing" ? copy[state]
-    : state === "uploading" && transfer ? copy[transfer.activity] : message;
+    : state === "uploading" && transfer ? copy[transfer.activity] : message);
 
   function acceptSession(current: VideoUploadSession<UploadResponse>) {
     setSession(current);
@@ -628,11 +650,17 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     else { setState(current.state); setMessage(copy[current.state]); }
   }
 
-  async function runUpload(form?: FormData, resume = false) {
-    if (requestRef.current || !canAuthorize(token)) return;
+  async function runUpload(form?: FormData, action: "recover" | "resume" | "retry" | "cancel" = "recover") {
+    if (!canAuthorize(token)) return;
+    if (requestRef.current) {
+      if (action !== "cancel" || state !== "queued") return;
+      requestRef.current.abort();
+    }
     const controller = new AbortController(); requestRef.current = controller;
     const credential = token.trim();
-    setState("uploading"); setMessage(copy.verifying);
+    setCancelError("");
+    setState(action === "cancel" ? "canceling" : "uploading");
+    setMessage(action === "cancel" ? copy.canceling : copy.verifying);
     try {
       let current: VideoUploadSession<UploadResponse>;
       if (form) {
@@ -663,11 +691,22 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         }
       } else {
         if (!sessionId) return;
-        current = await uploadRequest(sessionId, credential, controller.signal);
+        if (action === "cancel") {
+          try { current = await uploadRequest(sessionId, credential, controller.signal, "POST", "/cancel"); }
+          catch (error) {
+            // Admission may have won the race, or the response may have been
+            // lost. Read the authoritative state and resume normal polling.
+            controller.signal.throwIfAborted();
+            current = await uploadRequest(sessionId, credential, controller.signal);
+            if (current.state !== "canceled") setCancelError(error instanceof Error ? error.message : copy.error);
+          }
+        } else if (action === "retry") {
+          current = await uploadRequest(sessionId, credential, controller.signal, "POST", "/retry-processing");
+        } else current = await uploadRequest(sessionId, credential, controller.signal);
       }
       acceptSession(current);
       if (current.state === "receiving") {
-        if (!form && !resume) return;
+        if (!form && action !== "resume") return;
         if (!sourcesRef.current.length) sourcesRef.current = await matchUploadFiles(current.files, resumeFiles, controller.signal);
         setState("uploading");
         current = await transferVideoUpload(current, sourcesRef.current, credential, controller.signal, value => {
@@ -680,6 +719,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         await uploadDelay(document.hidden ? 15_000 : 3000, controller.signal);
         try {
           current = await uploadRequest(current.id, credential, controller.signal);
+          controller.signal.throwIfAborted();
           failures = 0; acceptSession(current);
         } catch (error) {
           if (controller.signal.aborted || ++failures >= 5 || (error as { status?: number }).status === 401) throw error;
@@ -687,6 +727,8 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         }
       }
     } catch (error) {
+      // A cancellation takes ownership of the session from the old poll.
+      if (requestRef.current !== controller) return;
       if (controller.signal.aborted) { setState("paused"); setMessage(copy.paused); }
       else {
         // A mismatching selection must be replaceable on the next resume attempt.
@@ -698,14 +740,6 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         setMessage([400, 422].includes((error as { status?: number }).status || 0) ? detail : `${copy.error} ${detail}`);
       }
     } finally { if (requestRef.current === controller) requestRef.current = null; }
-  }
-
-  async function cancelUpload() {
-    if (!sessionId || requestRef.current) return;
-    const controller = new AbortController(); requestRef.current = controller;
-    try { acceptSession(await uploadRequest(sessionId, token.trim(), controller.signal, "POST", "/cancel")); }
-    catch (error) { setMessage(error instanceof Error ? error.message : copy.error); }
-    finally { requestRef.current = null; }
   }
 
   const ended = session?.state === "failed" || session?.state === "interrupted";
@@ -725,7 +759,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         t.sourceModes[1]
       : null;
   const hasFile = sourceKind === "embedded" ? Boolean(video) : masterPackageFiles.length > 0;
-  const sourceReady = linked ? Boolean(parsedLink && label.trim()) : Boolean(hasFile && storageTarget);
+  const sourceReady = linked ? Boolean(parsedLink && label.trim()) : Boolean(hasFile && storageTarget && processorAvailable && !workerBusy);
   // A link needs no storage target. Use the default cover limit if settings are unavailable.
   const checkingCoverLimit = cover && !targets.length && !targetFailed;
   const slugInvalid = Boolean(slug.trim() && !SLUG_PATTERN.test(slug.trim()));
@@ -880,6 +914,8 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       return;
     }
     form.append("storageTargetId", storageTarget);
+    // Only the ID is resumable. Neither the worker address nor its credentials belong in the upload journal.
+    if (workers.configured || workers.servers.length) form.append("processingServerId", processorId);
     form.append("sourceKind", sourceKind);
     if (sourceKind === "embedded" && video) {
       form.append("video", video);
@@ -970,7 +1006,14 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         <h2 id="upload-task-heading">{copy.title}</h2>
         <p className="field-note">{session ? session.fields.title || session.fields.projectId : copy.saved}</p>
         {session?.fields.storageTargetId ? <p className="field-note">{t.storageTarget} · {storageNames[lang][session.fields.storageTargetId as StorageTarget]}</p> : null}
+        {session?.fields.processingServerId && session.fields.processingServerId !== "local" && <p className="field-note">
+          {lang === "zh" ? "视频处理服务器" : "Video processing server"} · {workers.servers.find(item => item.id === session.fields.processingServerId)?.name || session.fields.processingServerId}
+        </p>}
+        {recoveryWorker && !busy && targets.length > 0 && <VideoWorkerPicker token={token} lang={lang} workers={workers}
+          selected={recoveryWorker} onSettings={setWorkers} onBusy={setWorkerBusy} />}
+        {recoveryWorker && targetFailed && <button type="button" onClick={() => setTargetRetry(count => count + 1)}>{t.retry}</button>}
         <code>{sessionId}</code>
+        {cancelError && state !== "success" && session?.state !== "canceled" ? <p role="alert">{copy.cancelFailed} {cancelError}</p> : null}
         {storageWarning ? <p role="alert">{copy.storage} {sessionId}</p> : null}
         {session ? <>
           <p className="field-note">{copy.expires}: {new Date(session.expiresAt).toLocaleString(lang === "zh" ? "zh-CN" : "en-US")}</p>
@@ -995,10 +1038,13 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         </> : null}
         <div className="upload-actions">
           {state === "uploading" ? <button type="button" onClick={() => requestRef.current?.abort()}>{copy.pause}</button> : null}
-          {!busy && state !== "success" ? <button type="button" disabled={!canAuthorize(token)}
-            onClick={() => void runUpload(undefined, session?.state === "receiving")}>{session?.state === "receiving" ? copy.resume : copy.recover}</button> : null}
-          {!busy && session?.state === "receiving" ? <button className="upload-secondary" type="button" disabled={!canAuthorize(token)} onClick={() => void cancelUpload()}>{copy.cancel}</button> : null}
-          {!busy ? <button className={session?.state === "failed" ? undefined : "upload-secondary"} type="button" onClick={forgetUpload}>
+          {!busy && session?.canRetryProcessing ? <button type="button" disabled={workerBusy || !canAuthorize(token)}
+            onClick={() => void runUpload(undefined, "retry")}>{lang === "zh" ? "重试远程处理（无需重新上传）" : "Retry processing without uploading again"}</button> : null}
+          {!busy && state !== "success" && !session?.canRetryProcessing ? <button type="button" disabled={!canAuthorize(token)}
+            onClick={() => void runUpload(undefined, session?.state === "receiving" ? "resume" : "recover")}>{session?.state === "receiving" ? copy.resume : copy.recover}</button> : null}
+          {(state === "queued" || (!busy && (session?.state === "receiving" || session?.canRetryProcessing || session?.state === "queued"))) ?
+            <button className="upload-secondary" type="button" disabled={!canAuthorize(token)} onClick={() => void runUpload(undefined, "cancel")}>{copy.cancel}</button> : null}
+          {!busy && !session?.canRetryProcessing ? <button className={session?.state === "failed" ? undefined : "upload-secondary"} type="button" onClick={forgetUpload}>
             {session?.state === "failed" ? copy.restart : session?.state === "interrupted" ? copy.resolved : copy.forget}</button> : null}
         </div>
         {!busy && !ended ? <p className="field-note">{copy.forgetNote}</p> : null}
@@ -1065,6 +1111,8 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
           </label>
           {targetFailed ? <button type="button" onClick={() => setTargetRetry(count => count + 1)}>{t.retry}</button> : null}
         </div> : null}
+        {!linked && targets.length > 0 && !sessionId && <VideoWorkerPicker token={token} lang={lang} workers={workers}
+          selected={processorId} onSelect={setSelectedWorker} onSettings={setWorkers} onBusy={setWorkerBusy} />}
         <div className="upload-assets-grid">
           {linked ? (
             <div className={appendProject ? "upload-wide" : undefined}>

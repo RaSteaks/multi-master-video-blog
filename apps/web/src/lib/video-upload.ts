@@ -8,6 +8,7 @@ export type VideoUploadSession<T = unknown> = {
   id: string;
   state: "receiving" | "queued" | "processing" | "completed" | "failed" | "interrupted" | "canceled";
   phase: string;
+  canRetryProcessing?: boolean;
   expiresAt: number;
   chunkBytes: number;
   fields: Record<string, string>;

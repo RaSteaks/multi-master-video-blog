@@ -51,6 +51,10 @@
         0.2257266
       ]
     },
+    "depth": {
+      "stage": 9.801,
+      "foreground": 6.23
+    },
     "layers": {
       "back": {
         "closed": "closed",
@@ -331,25 +335,29 @@
     },
     "anchors": {
       "screen": [
-        0.2652926,
-        0.0967962,
-        0.4694149,
-        0.3755319
+        0.2950044,
+        0.1199647,
+        0.4099912,
+        0.4099913
       ],
       "reels": [
         [
-          0.0917354,
-          0.3149693,
-          0.0576904,
-          0.1252957
+          0.1175935,
+          0.2891028,
+          0.0348591,
+          0.0815233
         ],
         [
-          0.2023969,
-          0.3336131,
-          0.0441055,
-          0.1091671
+          0.1588769,
+          0.5562462,
+          0.0314105,
+          0.0771556
         ]
       ]
+    },
+    "depth": {
+      "stage": 9.113,
+      "foreground": 4.955
     },
     "layers": {
       "back": {
@@ -372,31 +380,31 @@
         "1280": {
           "avif": {
             "path": "/home/cinema/dark-1280.avif",
-            "bytes": 1038
+            "bytes": 1305
           },
           "webp": {
             "path": "/home/cinema/dark-1280.webp",
-            "bytes": 2328
+            "bytes": 2600
           }
         },
         "1920": {
           "avif": {
             "path": "/home/cinema/dark-1920.avif",
-            "bytes": 1740
+            "bytes": 2505
           },
           "webp": {
             "path": "/home/cinema/dark-1920.webp",
-            "bytes": 5086
+            "bytes": 5770
           }
         },
         "2560": {
           "avif": {
             "path": "/home/cinema/dark-2560.avif",
-            "bytes": 2528
+            "bytes": 4081
           },
           "webp": {
             "path": "/home/cinema/dark-2560.webp",
-            "bytes": 8534
+            "bytes": 9354
           }
         }
       },
@@ -404,31 +412,31 @@
         "1280": {
           "avif": {
             "path": "/home/cinema/beam-1280.avif",
-            "bytes": 5937
+            "bytes": 16828
           },
           "webp": {
             "path": "/home/cinema/beam-1280.webp",
-            "bytes": 7620
+            "bytes": 18798
           }
         },
         "1920": {
           "avif": {
             "path": "/home/cinema/beam-1920.avif",
-            "bytes": 10396
+            "bytes": 33069
           },
           "webp": {
             "path": "/home/cinema/beam-1920.webp",
-            "bytes": 14760
+            "bytes": 35696
           }
         },
         "2560": {
           "avif": {
             "path": "/home/cinema/beam-2560.avif",
-            "bytes": 15913
+            "bytes": 57493
           },
           "webp": {
             "path": "/home/cinema/beam-2560.webp",
-            "bytes": 22440
+            "bytes": 57938
           }
         }
       },
@@ -436,31 +444,31 @@
         "1280": {
           "avif": {
             "path": "/home/cinema/house-1280.avif",
-            "bytes": 8206
+            "bytes": 24443
           },
           "webp": {
             "path": "/home/cinema/house-1280.webp",
-            "bytes": 10340
+            "bytes": 29308
           }
         },
         "1920": {
           "avif": {
             "path": "/home/cinema/house-1920.avif",
-            "bytes": 14944
+            "bytes": 48580
           },
           "webp": {
             "path": "/home/cinema/house-1920.webp",
-            "bytes": 19550
+            "bytes": 53786
           }
         },
         "2560": {
           "avif": {
             "path": "/home/cinema/house-2560.avif",
-            "bytes": 23451
+            "bytes": 85864
           },
           "webp": {
             "path": "/home/cinema/house-2560.webp",
-            "bytes": 29276
+            "bytes": 88394
           }
         }
       },
@@ -468,31 +476,31 @@
         "1280": {
           "avif": {
             "path": "/home/cinema/dark-projector-1280.avif",
-            "bytes": 7496
+            "bytes": 4893
           },
           "webp": {
             "path": "/home/cinema/dark-projector-1280.webp",
-            "bytes": 16708
+            "bytes": 10454
           }
         },
         "1920": {
           "avif": {
             "path": "/home/cinema/dark-projector-1920.avif",
-            "bytes": 12453
+            "bytes": 7832
           },
           "webp": {
             "path": "/home/cinema/dark-projector-1920.webp",
-            "bytes": 28318
+            "bytes": 18506
           }
         },
         "2560": {
           "avif": {
             "path": "/home/cinema/dark-projector-2560.avif",
-            "bytes": 15987
+            "bytes": 11192
           },
           "webp": {
             "path": "/home/cinema/dark-projector-2560.webp",
-            "bytes": 28498
+            "bytes": 20558
           }
         }
       },
@@ -500,31 +508,31 @@
         "1280": {
           "avif": {
             "path": "/home/cinema/beam-projector-1280.avif",
-            "bytes": 11697
+            "bytes": 16296
           },
           "webp": {
             "path": "/home/cinema/beam-projector-1280.webp",
-            "bytes": 21274
+            "bytes": 22188
           }
         },
         "1920": {
           "avif": {
             "path": "/home/cinema/beam-projector-1920.avif",
-            "bytes": 21524
+            "bytes": 29993
           },
           "webp": {
             "path": "/home/cinema/beam-projector-1920.webp",
-            "bytes": 36528
+            "bytes": 40096
           }
         },
         "2560": {
           "avif": {
             "path": "/home/cinema/beam-projector-2560.avif",
-            "bytes": 25682
+            "bytes": 43636
           },
           "webp": {
             "path": "/home/cinema/beam-projector-2560.webp",
-            "bytes": 41748
+            "bytes": 55500
           }
         }
       },
@@ -532,31 +540,31 @@
         "1280": {
           "avif": {
             "path": "/home/cinema/house-projector-1280.avif",
-            "bytes": 13774
+            "bytes": 21436
           },
           "webp": {
             "path": "/home/cinema/house-projector-1280.webp",
-            "bytes": 22596
+            "bytes": 29914
           }
         },
         "1920": {
           "avif": {
             "path": "/home/cinema/house-projector-1920.avif",
-            "bytes": 25691
+            "bytes": 40808
           },
           "webp": {
             "path": "/home/cinema/house-projector-1920.webp",
-            "bytes": 40488
+            "bytes": 54498
           }
         },
         "2560": {
           "avif": {
             "path": "/home/cinema/house-projector-2560.avif",
-            "bytes": 30150
+            "bytes": 61716
           },
           "webp": {
             "path": "/home/cinema/house-projector-2560.webp",
-            "bytes": 46938
+            "bytes": 77930
           }
         }
       },
@@ -564,31 +572,31 @@
         "1280": {
           "avif": {
             "path": "/home/cinema/shaft-1280.avif",
-            "bytes": 11714
+            "bytes": 13602
           },
           "webp": {
             "path": "/home/cinema/shaft-1280.webp",
-            "bytes": 28402
+            "bytes": 36828
           }
         },
         "1920": {
           "avif": {
             "path": "/home/cinema/shaft-1920.avif",
-            "bytes": 27407
+            "bytes": 31184
           },
           "webp": {
             "path": "/home/cinema/shaft-1920.webp",
-            "bytes": 59476
+            "bytes": 75770
           }
         },
         "2560": {
           "avif": {
             "path": "/home/cinema/shaft-2560.avif",
-            "bytes": 39799
+            "bytes": 50077
           },
           "webp": {
             "path": "/home/cinema/shaft-2560.webp",
-            "bytes": 76144
+            "bytes": 100540
           }
         }
       },
@@ -596,37 +604,37 @@
         "1280": {
           "avif": {
             "path": "/home/cinema/bounce-1280.avif",
-            "bytes": 6980
+            "bytes": 8126
           },
           "webp": {
             "path": "/home/cinema/bounce-1280.webp",
-            "bytes": 18564
+            "bytes": 19762
           }
         },
         "1920": {
           "avif": {
             "path": "/home/cinema/bounce-1920.avif",
-            "bytes": 13508
+            "bytes": 14889
           },
           "webp": {
             "path": "/home/cinema/bounce-1920.webp",
-            "bytes": 33404
+            "bytes": 35376
           }
         },
         "2560": {
           "avif": {
             "path": "/home/cinema/bounce-2560.avif",
-            "bytes": 21143
+            "bytes": 24000
           },
           "webp": {
             "path": "/home/cinema/bounce-2560.webp",
-            "bytes": 48976
+            "bytes": 50672
           }
         }
       }
     },
     "seam": {
-      "top": "#000000",
+      "top": "#010000",
       "bottom": "#000000"
     }
   },
@@ -660,16 +668,20 @@
     },
     "anchors": {
       "lampPool": [
-        0.4604167,
-        0.4666666,
-        0.3249999
+        0.5,
+        0.5,
+        0.325
       ],
       "paper": [
-        0.2,
-        0.1148148,
-        0.6,
-        0.7703703
+        0.15,
+        0.05,
+        0.6999999,
+        0.9
       ]
+    },
+    "depth": {
+      "stage": 3.63,
+      "foreground": 3.63
     },
     "layers": {
       "back": {
@@ -683,31 +695,31 @@
         "1280": {
           "avif": {
             "path": "/home/journal/moon-1280.avif",
-            "bytes": 11945
+            "bytes": 12713
           },
           "webp": {
             "path": "/home/journal/moon-1280.webp",
-            "bytes": 16148
+            "bytes": 16560
           }
         },
         "1920": {
           "avif": {
             "path": "/home/journal/moon-1920.avif",
-            "bytes": 25033
+            "bytes": 26227
           },
           "webp": {
             "path": "/home/journal/moon-1920.webp",
-            "bytes": 34772
+            "bytes": 35006
           }
         },
         "2560": {
           "avif": {
             "path": "/home/journal/moon-2560.avif",
-            "bytes": 44251
+            "bytes": 46671
           },
           "webp": {
             "path": "/home/journal/moon-2560.webp",
-            "bytes": 50330
+            "bytes": 52480
           }
         }
       },
@@ -715,37 +727,37 @@
         "1280": {
           "avif": {
             "path": "/home/journal/lamp-1280.avif",
-            "bytes": 24650
+            "bytes": 23306
           },
           "webp": {
             "path": "/home/journal/lamp-1280.webp",
-            "bytes": 32720
+            "bytes": 31008
           }
         },
         "1920": {
           "avif": {
             "path": "/home/journal/lamp-1920.avif",
-            "bytes": 56493
+            "bytes": 51959
           },
           "webp": {
             "path": "/home/journal/lamp-1920.webp",
-            "bytes": 73128
+            "bytes": 69130
           }
         },
         "2560": {
           "avif": {
             "path": "/home/journal/lamp-2560.avif",
-            "bytes": 105132
+            "bytes": 96861
           },
           "webp": {
             "path": "/home/journal/lamp-2560.webp",
-            "bytes": 109334
+            "bytes": 103296
           }
         }
       }
     },
     "seam": {
-      "top": "#080d18",
+      "top": "#070c18",
       "bottom": "#050914"
     }
   },
@@ -789,6 +801,10 @@
         0.4,
         0.4444443
       ]
+    },
+    "depth": {
+      "stage": 1.361,
+      "foreground": 1.361
     },
     "layers": {
       "back": {
@@ -980,6 +996,10 @@
         0.5,
         0.5000001
       ]
+    },
+    "depth": {
+      "stage": 8.1,
+      "foreground": 5.46
     },
     "layers": {
       "back": {

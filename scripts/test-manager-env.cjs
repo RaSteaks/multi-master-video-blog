@@ -96,12 +96,15 @@ test("the catalogue covers deployed examples, base units, profile ranges and act
   }
   assert.throws(() => convertUnits(1, field("VIDEO_UPLOAD_TTL_HOURS").units.min));
   validate("api", new Map([["FFMPEG_THREADS", "0"]]), ["FFMPEG_THREADS"]);
+  validate("api", new Map([["VIDEO_WORKER_ORIGINS", "https://gpu.example.com,http://127.0.0.1:8061"]]), ["VIDEO_WORKER_ORIGINS"]);
   validate("api", new Map([["MEDIA_PROCESS_MAX_PENDING", "0"]]), ["MEDIA_PROCESS_MAX_PENDING"]);
   assert.throws(() => validate("manager", new Map([["MANAGER_HOST", ""]]), ["MANAGER_HOST"]), { statusCode: 400 });
   validate("manager", new Map(), ["MANAGER_HOST"]);
   for (const [key, value] of [["FFMPEG_THREADS", "-1"], ["PORT", "65536"], ["TRUST_PROXY", "yes"],
     ["VIDEO_UPLOAD_MAX_BYTES", "3.5"], ["VIDEO_UPLOAD_MAX_BYTES", "1.00000000000000000001"],
     ["RESOURCE_PROFILE", "huge"], ["UPLOAD_API_TOKEN", "short"],
+    ["VIDEO_WORKER_ORIGINS", "http://gpu.example.com"], ["VIDEO_WORKER_ORIGINS", "https://first:secret@gpu.example.com"],
+    ["VIDEO_WORKER_ORIGINS", "https://gpu.example.com/path"], ["VIDEO_REMOTE_CONCURRENCY", "0"],
     ["VIDEO_NAS_ROOT", "../nas"], ["DIRECTUS_URL", "javascript:alert(1)"]]) {
     assert.throws(() => validate("api", new Map([[key, value]]), [key]), { statusCode: 400 });
   }
@@ -133,6 +136,42 @@ async function fixture(t, options = {}) {
   const manager = createEnvManager({ files, processEnv: {}, activity: async () => null, ...options });
   return { root, filename, files, manager };
 }
+
+test("worker settings validate TLS and paths, hide credentials and preserve the previous file on failure", async t => {
+  let busy = true;
+  const restarts = [];
+  const { root, manager } = await fixture(t, {
+    workerIdle: async () => {
+      if (busy) throw Object.assign(new Error("worker busy"), { statusCode: 409 });
+      return null;
+    },
+    restart: async id => { restarts.push(id); throw new Error("isolated failure"); }
+  });
+  const filename = path.join(root, "deployment/video-worker/worker.env");
+  await fs.mkdir(path.dirname(filename), { recursive: true });
+  const initial = await manager.view("worker");
+  const changes = { VIDEO_WORKER_TOKEN: "x".repeat(48), FFMPEG_PATH: path.join(root, "ffmpeg"),
+    FFPROBE_PATH: path.join(root, "ffprobe"), VIDEO_WORKER_ROOT: path.join(root, "working files") };
+  const payload = { file: "worker", changes, etag: initial.etag, apply: true };
+  for (const bad of [
+    { VIDEO_WORKER_TOKEN: "bad" }, { VIDEO_WORKER_PORT: "8060" }, { VIDEO_WORKER_CONCURRENCY: "0" },
+    { VIDEO_WORKER_ROOT: "../folder" }, { VIDEO_WORKER_HOST: "192.0.2.51" }, { VIDEO_WORKER_TLS_CERT: path.join(root, "tls.pem") }
+  ]) await assert.rejects(manager.prepare({ ...payload, changes: { ...changes, ...bad } }), { statusCode: 400 });
+  const plan = await manager.prepare(payload);
+  assert.deepEqual(plan.preview.services, ["worker"]);
+  assert.ok(!JSON.stringify(plan.preview).includes(changes.VIDEO_WORKER_TOKEN));
+  await assert.rejects(manager.prepare(payload, true), /worker busy/);
+  await assert.rejects(fs.access(filename), { code: "ENOENT" });
+  busy = false;
+  await assert.rejects((await manager.prepare(payload, true)).commit(), /还原旧配置/);
+  assert.deepEqual(restarts, ["worker"]);
+  await assert.rejects(fs.access(filename), { code: "ENOENT" });
+  await (await manager.prepare({ ...payload, apply: false }, true)).commit();
+  const view = await manager.view("worker");
+  assert.equal(view.fields.find(item => item.key === "VIDEO_WORKER_TOKEN").secret.set, true);
+  assert.ok(!JSON.stringify(view).includes(changes.VIDEO_WORKER_TOKEN));
+  assert.equal(parseEnv(await fs.readFile(filename, "utf8")).VIDEO_WORKER_ROOT, changes.VIDEO_WORKER_ROOT);
+});
 
 test("only fixed regular files can be edited, including when the target changes after preview", async t => {
   const { root, filename, manager } = await fixture(t);
@@ -639,7 +678,7 @@ rejected(lambda: request("history"))
 base.chmod(0o770)
 rejected(lambda: request("read"))
 `, helper, root], {
-      input: JSON.stringify(Object.fromEntries(["api", "cms", "web", "resources"].map(file =>
+      input: JSON.stringify(Object.fromEntries(["api", "cms", "web", "resources", "worker"].map(file =>
         [file, catalog[file].map(field => field.key).sort()]))),
       timeout: 10000
     });

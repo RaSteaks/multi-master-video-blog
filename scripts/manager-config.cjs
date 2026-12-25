@@ -18,6 +18,7 @@ function createConfigTransfer(root, systemDir = process.platform === "linux" ? "
   }
   // Use stable logical paths across machines, including customized deployment profiles.
   for (const name of [
+    "deployment/video-worker/worker.env",
     "deployment/docker/runtime.env", "deployment/docker/.release.env",
     "deployment/docker/compose.yaml", "deployment/docker/compose.override.yaml",
     "deployment/docker/compose.admin-local.yaml", "deployment/docker/compose.low-2gb.yaml",
