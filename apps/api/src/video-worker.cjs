@@ -5,8 +5,23 @@ const http = require("node:http");
 const https = require("node:https");
 const path = require("node:path");
 const { pipeline } = require("node:stream/promises");
-const lockfile = require("proper-lockfile");
-const { PROTOCOL, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative, receiveFile } = require("./video-worker-protocol.cjs");
+const { lockSpool } = require("./video-spool.cjs");
+const { openDirectInbox } = require("./video-direct-worker.cjs");
+const { PROTOCOL, DELIVERY, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative,
+  BATCH_LIMIT, streamFiles, receiveFiles } = require("./video-worker-protocol.cjs");
+
+// The worker token never leaves the node during code pairing. Issue a
+// separate bearer per primary. Its random identifier and MAC survive a
+// restart without another credential store. Rotating the node key revokes all.
+function primaryToken(secret, id) {
+  const mac = crypto.createHmac("sha256", secret).update("video-blog/primary/" + id).digest("base64url");
+  return "vb1_" + id + "_" + mac;
+}
+
+function matches(value, expected) {
+  const bytes = Buffer.from(value);
+  return bytes.length === expected.length && crypto.timingSafeEqual(bytes, expected);
+}
 
 // This entry point must not inherit API/CMS .env files or start their listeners.
 function workerEnvironment(source) {
@@ -64,8 +79,8 @@ async function collectOutputs(job, prepared, sha256File, maxBytes) {
       const size = (await fsp.stat(filename)).size;
       total += size;
       if (outputs.length >= 50000 || total > maxBytes) throw fail(413, "Worker output exceeds the configured limit.");
-      outputs.push({ group, name, size, sha256: await sha256File(filename) });
-      job.paths.push(filename);
+      outputs.push({ group, name, size, sha256: await sha256File(filename, job.controller.signal) });
+      job.paths.push({ tempPath: filename, size });
     }
   }
   for (const group of ["primary", "secondary"]) {
@@ -78,9 +93,9 @@ async function collectOutputs(job, prepared, sha256File, maxBytes) {
   return { ...prepared, outputs };
 }
 
-/** The worker only owns disposable media. The primary polls while processing
- * and downloads numbered files. Neither peer accepts paths for remote reads. */
-async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, sha256File, managerRoot }) {
+/** Relay jobs are disposable. Direct jobs retain their originals in a
+ * separate inbox until the primary acknowledges the complete delivery. */
+async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, sha256File, managerRoot, now = Date.now }) {
   const root = env.MEDIA_ROOT;
   const tls = Boolean(env.VIDEO_WORKER_TLS_CERT || env.VIDEO_WORKER_TLS_KEY);
   if (!tls && !["127.0.0.1", "::1", "localhost"].includes(env.HOST)) {
@@ -98,20 +113,33 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
   if (![capacity, maxBytes, maxOutput, timeout].every(value => Number.isSafeInteger(value) && value > 0) ||
       timeout > 2147483647 || capacity > 32) throw new Error("Invalid video worker limits.");
   await fsp.mkdir(root, { recursive: true, mode: 0o700 });
-  const unlock = await lockfile.lock(root, { realpath: true, retries: 0, stale: 30000 });
-  // Only reap directories we marked ourselves, while exclusively owning this spool.
-  for (const name of await fsp.readdir(root)) {
-    if (!JOB_ID.test(name)) continue;
-    const folder = path.join(root, name);
-    const stat = await fsp.lstat(folder);
-    if (stat.isDirectory() && fs.existsSync(path.join(folder, ".video-worker"))) {
-      await fsp.rm(folder, { recursive: true, force: true });
-    }
-  }
-  let capabilities = await probe();
-  if (!capabilities.ffmpeg || !capabilities.ffprobe) throw new Error("Worker requires FFmpeg and FFprobe.");
+  const unlock = await lockSpool(root, "VIDEO_WORKER_ROOT");
+  let capabilities, direct;
   const jobs = new Map();
   let closing = false;
+  let invitation, lastContact;
+  const active = () => jobs.size + direct.active();
+  try {
+    // Only reap directories we marked ourselves, while exclusively owning this spool.
+    for (const name of await fsp.readdir(root)) {
+      if (!JOB_ID.test(name)) continue;
+      const folder = path.join(root, name);
+      const stat = await fsp.lstat(folder);
+      if (stat.isDirectory() && fs.existsSync(path.join(folder, ".video-worker"))) {
+        await fsp.rm(folder, { recursive: true, force: true });
+      }
+    }
+    capabilities = await probe();
+    if (!capabilities.ffmpeg || !capabilities.ffprobe) throw new Error("Worker requires FFmpeg and FFprobe.");
+    direct = await openDirectInbox({
+      root: path.join(env.VIDEO_WORKER_ROOT, "direct"), mediaRoot: root, maxBytes, capacity, timeout, now,
+      parseManifest, compute, sha256File, readJsonBody, sendJson, canRun: () => !closing && active() < capacity,
+      collect: (job, prepared) => collectOutputs(job, prepared, sha256File, maxOutput)
+    });
+  } catch (error) {
+    await unlock();
+    throw error;
+  }
 
   async function dispose(job) {
     job.controller.abort();
@@ -134,26 +162,46 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
       job.code = error.statusCode === 422 && error.verificationErrors?.length ? "verification" : "processing";
     } finally {
       job.busy = false;
+      for (const wake of job.waiters) wake();
       if (job.controller.signal.aborted) await dispose(job);
     }
   }
 
   const server = (tls ? https : http).createServer({ ...serverOptions, requestTimeout: timeout, headersTimeout: Math.min(60000, timeout) }, async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
+    if (req.url.startsWith("/v1/ingest/")) {
+      try { return await direct.ingest(req, res); }
+      catch (error) {
+        if (!res.destroyed && !res.headersSent) sendJson(res, error.statusCode || 500,
+          { error: error.statusCode ? error.message : "Worker upload failed." });
+        return;
+      }
+    }
     const value = req.headers.authorization || "";
-    const supplied = Buffer.from(value.startsWith("Bearer ") ? value.slice(7) : "");
-    if (supplied.length !== secret.length || !crypto.timingSafeEqual(supplied, secret)) {
+    const supplied = value.startsWith("Bearer ") ? value.slice(7) : "";
+    if (req.url === "/v1/pair" && req.method === "POST") {
+      if (!invitation || closing || now() >= invitation.expiresAt || !matches(supplied, Buffer.from(invitation.code))) {
+        return sendJson(res, 401, { error: "Invalid or expired pairing code." });
+      }
+      // Consume synchronously, before any concurrent exchange can succeed.
+      invitation = undefined;
+      return sendJson(res, 200, { token: primaryToken(secret, crypto.randomUUID()) });
+    }
+    const id = /^vb1_([a-f0-9-]{36})_[a-zA-Z0-9_-]{43}$/.exec(supplied)?.[1];
+    if (!matches(supplied, secret) && !(id && matches(supplied, Buffer.from(primaryToken(secret, id))))) {
       return sendJson(res, 401, { error: "Worker authentication required." });
     }
+    lastContact = now();
     try {
       if (req.url === "/v1/health" && req.method === "GET") {
-        return sendJson(res, 200, { protocol: PROTOCOL, capabilities, active: jobs.size, capacity, maxBytes });
+        return sendJson(res, 200, { protocol: PROTOCOL, delivery: DELIVERY, capabilities, active: active(), capacity, maxBytes });
       }
+      if (req.url.startsWith("/v1/direct/")) return await direct.handle(req, res);
       if (req.url === "/v1/jobs" && req.method === "POST") {
         const input = parseManifest(await readJsonBody(req, 1024 * 1024), maxBytes);
         const space = await fsp.statfs(root);
         if (space.bavail * space.bsize < input.bytes * 2 + 64 * 1024 ** 2) throw fail(507, "Worker disk is full.");
-        if (closing || jobs.size >= capacity) {
+        if (closing || active() >= capacity) {
           // Distinguish a full worker from a proxy outage. Neither receives
           // input bytes until the primary has a confirmed job ID.
           res.setHeader("X-Video-Worker-State", "busy");
@@ -162,24 +210,41 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
         const id = crypto.randomUUID();
         const folder = path.join(root, id);
         const job = { ...input, id, folder, controller: new AbortController(), paths: [],
-          state: "receiving", touched: Date.now(), created: Date.now() };
+          state: "receiving", touched: now(), created: now(), waiters: new Set() };
         jobs.set(id, job);
         try {
           await fsp.mkdir(folder, { mode: 0o700 });
           await fsp.writeFile(path.join(folder, ".video-worker"), "", { flag: "wx" });
         } catch (error) { jobs.delete(id); throw error; }
-        return sendJson(res, 201, { id });
+        // Negotiate extensions at admission, never by retrying a transfer.
+        return sendJson(res, 201, { id, batch: true, wait: true });
       }
-      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(run|inputs|outputs)(?:\/(\d+))?)?$/.exec(req.url);
+      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(run|wait|inputs|outputs)(?:\/(\d+)(?:\/(\d+))?)?)?$/.exec(req.url);
       const job = match && jobs.get(match[1]);
       if (!job) throw fail(404, "Worker job not found.");
       const action = match[2], index = Number(match[3]);
-      job.touched = Date.now();
+      job.touched = now();
       if (!action && req.method === "DELETE") {
         await dispose(job);
         return sendJson(res, 200, { removed: true });
       }
-      if (!action && req.method === "GET") {
+      if ((!action || (action === "wait" && !match[3])) && req.method === "GET") {
+        if (action && job.state === "processing") {
+          // One bounded wait per status request. Dropping the connection
+          // releases the listener, never the encode or its reservation.
+          await new Promise(resolve => {
+            const timer = setTimeout(wake, 10000);
+            function wake() {
+              clearTimeout(timer);
+              job.waiters.delete(wake);
+              res.off("close", wake);
+              resolve();
+            }
+            job.waiters.add(wake);
+            res.once("close", wake);
+          });
+          if (res.destroyed) return;
+        }
         return sendJson(res, 200, { state: job.state, result: job.result, code: job.code });
       }
       if (job.busy) throw fail(409, "Worker job busy.");
@@ -188,28 +253,37 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
         void execute(job).catch(error => console.error("[worker] Cleanup:", error.message));
         return sendJson(res, 202, { state: job.state });
       }
-      const input = job.files[index];
-      if (action === "inputs" && req.method === "PUT" && input && !input.tempPath && job.state === "receiving") {
-        if (Number(req.headers["content-length"]) !== input.size) throw fail(400, "Incorrect file size.");
+      const count = Number(match[4] ?? 1);
+      if (!Number.isSafeInteger(index) || count < 1 || count > BATCH_LIMIT) throw fail(400, "Invalid file range.");
+      if (action === "inputs" && req.method === "PUT" && job.state === "receiving") {
+        const inputs = job.files.slice(index, index + count);
+        if (inputs.length !== count || inputs.some(input => input.tempPath)) throw fail(400, "Invalid worker inputs.");
+        const size = inputs.reduce((sum, file) => sum + file.size, 0);
+        if (Number(req.headers["content-length"]) !== size) throw fail(400, "Incorrect file size.");
         job.busy = true;
         try {
-          const target = path.join(job.folder, "input-" + index);
-          const sha256 = await receiveFile(req, target, input.size, job.controller.signal);
-          input.tempPath = target;
-          job.touched = Date.now();
-          return sendJson(res, 200, { sha256 });
+          const files = inputs.map((file, i) => ({ size: file.size, target: path.join(job.folder, "input-" + (index + i)) }));
+          const digests = await receiveFiles(req, files, job.controller.signal);
+          // A partial batch never satisfies the /run admission check.
+          inputs.forEach((file, i) => { file.tempPath = files[i].target; });
+          job.touched = now();
+          return sendJson(res, 200, { sha256: count === 1 ? digests[0] : digests });
         } finally {
           job.busy = false;
           if (job.controller.signal.aborted) await dispose(job);
         }
       }
-      if (action === "outputs" && req.method === "GET" && job.state === "ready" && job.paths[index]) {
-        res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": job.result.outputs[index].size });
+      if (action === "outputs" && req.method === "GET" && job.state === "ready" && index + count <= job.paths.length) {
+        const size = job.result.outputs.slice(index, index + count).reduce((sum, file) => sum + file.size, 0);
+        res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": size });
         job.busy = true;
-        try { await pipeline(fs.createReadStream(job.paths[index]), res, { signal: job.controller.signal }); }
+        try {
+          const signal = job.controller.signal;
+          await pipeline(streamFiles(job.paths.slice(index, index + count), signal), res, { signal });
+        }
         finally {
           job.busy = false;
-          job.touched = Date.now();
+          job.touched = now();
           if (job.controller.signal.aborted) await dispose(job);
         }
         return;
@@ -221,9 +295,9 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
     }
   });
   const clean = setInterval(() => {
-    const now = Date.now();
+    const time = now();
     for (const job of jobs.values()) {
-      if (now - job.created > timeout || ((!job.busy || job.state === "processing") && now - job.touched > WORKER_IDLE_MS)) {
+      if (time - job.created > timeout || ((!job.busy || job.state === "processing") && time - job.touched > WORKER_IDLE_MS)) {
         void dispose(job).catch(error => console.error("[worker] Cleanup:", error.message));
       }
     }
@@ -237,31 +311,37 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
       await closeControl?.();
     } catch (error) { console.error("[worker] Shutdown:", error.message); }
   });
-  if (managerRoot) {
-    const { openWorkerControl } = require("./video-worker-control.cjs");
-    closeControl = await openWorkerControl(managerRoot, {
-      status: () => ({ pid: process.pid, ready: server.listening && !closing, active: jobs.size, capacity,
-        host: env.HOST, port: Number(env.PORT), tls, capabilities, maxBytes,
-        tasks: [...jobs.values()].map(job => ({ id: job.id, state: job.state, created: job.created })) }),
-      probe: async () => { capabilities = await probe(); return capabilities; },
-      stop: () => {
-        // Test and close admission together. A pending manifest must not be
-        // accepted in the gap between the dashboard check and shutdown.
-        if (jobs.size || !server.listening) return false;
-        closing = true;
-        server.close();
-        return true;
-      }
-    });
-  }
   try {
+    if (managerRoot) {
+      const { openWorkerControl } = require("./video-worker-control.cjs");
+      closeControl = await openWorkerControl(managerRoot, {
+        status: () => ({ pid: process.pid, ready: server.listening && !closing, active: active(), capacity,
+          storageRoot: env.VIDEO_WORKER_ROOT,
+          host: env.HOST, port: server.address()?.port ?? Number(env.PORT), tls, capabilities, maxBytes, lastContact,
+          tasks: [...jobs.values()].map(job => ({ id: job.id, state: job.state, created: job.created })).concat(direct.tasks()) }),
+        invite: () => {
+          invitation = { code: "join_" + crypto.randomBytes(24).toString("base64url"), expiresAt: now() + 300000 };
+          return invitation;
+        },
+        probe: async () => { capabilities = await probe(); return capabilities; },
+        stop: () => {
+          // Test and close admission together. A pending manifest must not be
+          // accepted in the gap between the dashboard check and shutdown.
+          if (jobs.size || direct.busy() || !server.listening) return false;
+          closing = true;
+          server.close();
+          return true;
+        }
+      });
+    }
     await new Promise((resolve, reject) => {
       server.once("error", reject);
       server.listen(Number(env.PORT), env.HOST, resolve);
     });
   } catch (error) {
-    await closeControl?.();
+    clearInterval(clean);
     await unlock();
+    await closeControl?.();
     throw error;
   }
   console.log(`Video worker listening on ${env.HOST}:${server.address().port}`);

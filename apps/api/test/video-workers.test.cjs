@@ -5,13 +5,20 @@ const path = require("node:path");
 const os = require("node:os");
 const http = require("node:http");
 const crypto = require("node:crypto");
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
 const { once } = require("node:events");
+const { Readable } = require("node:stream");
 const { createVideoWorkers } = require("../src/video-workers.cjs");
-const { PROTOCOL } = require("../src/video-worker-protocol.cjs");
+const { PROTOCOL, DELIVERY, receiveFiles } = require("../src/video-worker-protocol.cjs");
+const { retrieveDirect } = require("../src/video-delivery.cjs");
 const { startVideoWorker, workerEnvironment } = require("../src/video-worker.cjs");
 const { openWorkerControl, workerControl } = require("../src/video-worker-control.cjs");
-const { videoWorkerOrigin } = require("../../../config/video-workers.cjs");
+const { videoWorkerOrigin, directUploadOrigins } = require("../../../config/video-workers.cjs");
 const { loadServer } = require("./helpers/imf-server.cjs");
+const { checkMediaContent, checkCopiedDisplay } = require("../src/video-content-check.cjs");
+const ffmpeg = process.env.FFMPEG_PATH || require("ffmpeg-static");
+const ffprobe = process.env.FFPROBE_PATH || require("ffprobe-static").path;
 
 async function directory(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "worker-protocol-"));
@@ -28,6 +35,129 @@ test("only complete HTTPS origins or a loopback tunnel can be authorized", () =>
   }
 });
 
+test("direct upload addresses map an approved tunnel to a distinct browser origin without ambiguous duplicates", () => {
+  const tunnel = "http://127.0.0.1:18061";
+  const studio = "https://studio.example.com";
+  const origins = directUploadOrigins(tunnel + "=" + studio + ",https://edit.example.com/");
+  assert.equal(origins.get(tunnel), studio);
+  assert.equal(origins.get("https://edit.example.com"), "https://edit.example.com");
+  for (const invalid of [tunnel + "=", tunnel + "=http://192.0.2.1", studio + "," + studio + "/=" + tunnel,
+    studio + "/ingest", tunnel + "=" + studio + "=" + studio]) assert.throws(() => directUploadOrigins(invalid));
+});
+
+test("content checks catch a replaced middle segment with unchanged timestamps and incorrect audio", async t => {
+  const root = await directory(t);
+  const api = loadServer(root, ffmpeg, ffprobe);
+  const meta = { sourceKind: "embedded", masterType: "sdr", mode: "copy" };
+  const signal = AbortSignal.timeout(60000);
+  async function pack(name, filter, frequency) {
+    const file = path.join(root, name + ".mp4"), dir = path.join(root, name);
+    await fs.mkdir(dir);
+    await promisify(execFile)(ffmpeg, ["-v", "error", "-nostdin", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=12",
+      "-f", "lavfi", "-i", "sine=frequency=" + frequency + ":sample_rate=48000:duration=12",
+      "-vf", filter, "-c:a", "aac", "-c:v", "libx264", "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709",
+      "-preset", "veryfast", "-g", "96", "-sc_threshold", "0", "-pix_fmt", "yuv420p", "-color_primaries", "bt709",
+      "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv", "-chroma_sample_location", "left", file]);
+    const probe = await api.probeVideo(file);
+    const packageInfo = await api.generateHls(file, dir, meta, probe);
+    return { file, dir, probe, packageInfo };
+  }
+  const source = await pack("original", "null", 440);
+  const altered = await pack("altered", "hflip", 440);
+  const wrongAudio = await pack("audio", "null", 880);
+  const check = async output => checkMediaContent({ ffmpeg, signal, source: source.file, output,
+    before: source.probe, after: await api.probeVideo(output) });
+  const result = await check(source.packageInfo.mediaPlaylistPath);
+  assert.equal(result.video.frames, 288);
+  assert.equal(result.audio[0].channels, 1);
+  assert.equal(result.audio[0].discontinuities, 0);
+  const delayed = path.join(root, "delayed.m3u8");
+  await promisify(execFile)(ffmpeg, ["-v", "error", "-i", source.file, "-c:v", "copy", "-af",
+    "asetpts='PTS+if(gte(T,3),1/TB,0)'", "-c:a", "aac", "-b:a", "192k", "-hls_segment_type", "fmp4",
+    "-hls_playlist_type", "vod", "-hls_time", "4", delayed], { cwd: root });
+  await assert.rejects(check(delayed), /audio timeline/);
+  const rotated = path.join(root, "rotated.mp4");
+  await promisify(execFile)(ffmpeg, ["-v", "error", "-display_rotation:v:0", "90", "-i", source.file, "-c", "copy", rotated]);
+  const portrait = await api.probeVideo(rotated);
+  assert.ok(portrait.side_data_list.some(item => Math.abs(item.rotation) === 90));
+  assert.doesNotThrow(() => checkCopiedDisplay(portrait, portrait));
+  await assert.rejects(check(rotated), /display matrix/);
+  assert.throws(() => checkCopiedDisplay(source.probe, { ...source.probe, sample_aspect_ratio: "2:1" }), /aspect ratio/);
+  await assert.rejects(check(wrongAudio.file), /audio content/);
+  const contract = api.buildColorContract(source.probe, meta);
+  const good = await api.finalizeHlsOutput(source.packageInfo, meta, contract, {}, source.probe);
+  await api.mediaContext.run({ workerRoot: root, signal }, () => api.verifyDirectRendition(source.file, source.probe, good));
+  const part = { ...good, probe: source.probe, sourceContract: contract };
+  const recorded = good.verification.hlsVariants[0];
+  const count = recorded.segmentCount;
+  recorded.segmentCount = count + 1;
+  await assert.rejects(api.importWorkerRendition(source.dir, part, meta, []), /分片数量/);
+  recorded.segmentCount = count;
+  recorded.uri = "other.m3u8";
+  await assert.rejects(api.importWorkerRendition(source.dir, part, meta, []), /播放列表路径/);
+  const middle = "segment_001.m4s";
+  await fs.copyFile(path.join(altered.dir, middle), path.join(source.dir, middle));
+  const verified = await api.finalizeHlsOutput(source.packageInfo, meta, api.buildColorContract(source.probe, meta), {}, source.probe);
+  await assert.rejects(api.mediaContext.run({ workerRoot: root, signal }, () =>
+    api.verifyDirectRendition(source.file, source.probe, verified)), /frame 96/);
+});
+
+test("a repeated GPU reference needs two clean observations at the original PTS and cannot excuse a changed output", async t => {
+  const root = await directory(t);
+  const source = path.join(root, "cut.mp4");
+  const still = path.join(root, "still.mp4");
+  for (const file of [source, still]) {
+    await promisify(execFile)(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "color=black:size=160x96:rate=2:duration=1",
+      "-vf", file === source ? "drawbox=color=white:t=fill:enable='gte(n,1)'" : "null", "-c:v", "libx264", file]);
+  }
+  const check = (input, conversion) => checkMediaContent({ ffmpeg, signal: AbortSignal.timeout(30000), source: input,
+    output: source, before: {}, after: {}, conversion });
+  // Model a stale GPU readback with an actual FFmpeg filter. The second
+  // PTS is unchanged, only the reference pixels repeat on selected passes.
+  const repeated = "select='eq(n,0)',loop=loop=1:size=1:start=0,settb=1/2,setpts=N";
+  for (const faulty of [[1], [1, 2], [1, 3]]) {
+    let pass = 0;
+    const conversion = { engine: "libplacebo", get filter() { return faulty.includes(++pass) ? repeated : "null"; } };
+    if (faulty.length === 1) {
+      const report = await check(source, conversion);
+      assert.equal(report.video.recheckedFrames, 1);
+      assert.equal(pass, 3);
+    } else {
+      await assert.rejects(check(source, conversion), /reference image at frame 1/);
+      assert.equal(pass, faulty[1]);
+    }
+  }
+  await assert.rejects(check(still, { engine: "libplacebo", filter: "null" }), /reference image at frame 1/);
+});
+
+test("AAC comparisons cross second boundaries, a silent opening and a periodic tone without re-aligning later edits", async t => {
+  const root = await directory(t);
+  const api = loadServer(root, ffmpeg, ffprobe);
+  const signal = AbortSignal.timeout(60000);
+  async function material(name, seconds, audio) {
+    const folder = path.join(root, name);
+    await fs.mkdir(folder);
+    const source = path.join(folder, "source.mov");
+    await promisify(execFile)(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=24",
+      "-f", "lavfi", "-i", audio, "-t", seconds, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", source]);
+    const before = await api.probeVideo(source);
+    const hls = await api.generateHls(source, folder, { mode: "copy", masterType: "sdr" }, before);
+    const output = hls.mediaPlaylistPath;
+    const after = await api.probeVideo(output);
+    const checked = await checkMediaContent({ ffmpeg, signal, source, output, before, after });
+    assert.equal(checked.audio.length, 1);
+    return { source, output, before, after };
+  }
+  await material("tail", "1.003", "sine=frequency=661:sample_rate=44100");
+  await material("onset", "3.62", "anoisesrc=seed=163:color=pink:r=48000,adelay=1040:all=1");
+  const tone = "sine=frequency=661:sample_rate=48000:duration=1.21[s];";
+  const track = seed => tone + "anoisesrc=color=pink:r=48000:seed=" + seed + "[n];[s][n]concat=n=2:v=0:a=1";
+  const first = await material("original", "3.1", track(197));
+  const second = await material("edited", "3.1", track(123));
+  await assert.rejects(checkMediaContent({ ffmpeg, signal, source: first.source, before: first.before,
+    output: second.output, after: second.after }), /audio content at second 1/);
+});
+
 test("a worker does not inherit the primary configuration or listen publicly in plaintext", async t => {
   const root = await directory(t);
   const env = workerEnvironment({ VIDEO_WORKER_TOKEN: crypto.randomUUID(), VIDEO_WORKER_ROOT: root,
@@ -39,6 +169,13 @@ test("a worker does not inherit the primary configuration or listen publicly in 
   }
   assert.throws(() => workerEnvironment({ VIDEO_WORKER_ROOT: root, VIDEO_WORKER_TOKEN: "short" }), /TOKEN/);
   await assert.rejects(startVideoWorker({ env }), /TLS/);
+});
+
+test("a failed worker startup releases the inbox lock for the next attempt", async t => {
+  const root = await directory(t);
+  const env = workerEnvironment({ VIDEO_WORKER_TOKEN: crypto.randomUUID(), VIDEO_WORKER_ROOT: root });
+  await assert.rejects(startVideoWorker({ env, probe: async () => ({ ffmpeg: false }) }), /FFmpeg/);
+  await assert.rejects(fs.stat(env.MEDIA_ROOT + ".lock"), { code: "ENOENT" });
 });
 
 test("an abandoned control descriptor cannot target a reused PID or port, but a live lock protects the worker", async t => {
@@ -132,6 +269,132 @@ async function peer(t, timeout) {
   });
   return { root, config, manager, add, transfer, state, input };
 }
+
+test("one-time pairing expires, preserves the node ID and keeps both credentials private", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "worker-invite-"));
+  let time = 1000000;
+  const token = crypto.randomUUID();
+  const env = workerEnvironment({ VIDEO_WORKER_ROOT: root, VIDEO_WORKER_PORT: "0", VIDEO_WORKER_TOKEN: token });
+  const server = await startVideoWorker({ env, managerRoot: root, now: () => time,
+    sendJson: (res, status, data) => res.writeHead(status).end(JSON.stringify(data)),
+    probe: async () => ({ ffmpeg: true, ffprobe: true, zscale: true }) });
+  t.after(async () => {
+    await new Promise(resolve => server.close(resolve));
+    for (let i = 0; i < 100 && await workerControl(root); i++) await new Promise(resolve => setTimeout(resolve, 10));
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  const origin = "http://127.0.0.1:" + server.address().port;
+  const manager = createVideoWorkers({ env: { VIDEO_WORKER_ORIGINS: origin }, root });
+  const issue = () => workerControl(root, "invite");
+  const join = (code, options) => manager.manage("PUT", "connect", { name: "Workstation", origin, code, ...options });
+  const expired = await issue();
+  assert.equal(expired.expiresAt, time + 300000);
+  time = expired.expiresAt;
+  await assert.rejects(join(expired.code), /配对码/);
+  const replaced = await issue();
+  const current = await issue();
+  await assert.rejects(join(replaced.code), /配对码/);
+  await assert.rejects(join(current.code, { origin: "https://unregistered.example.test" }), { statusCode: 403 });
+  const health = value => fetch(origin + "/v1/health", { headers: { Authorization: "Bearer " + value } });
+  assert.equal((await health(current.code)).status, 401);
+  const paired = await join(current.code);
+  assert.equal(paired.defaultId, "local");
+  assert.equal(paired.capabilities.capacity, 1);
+  assert.ok(paired.capabilities.latencyMs >= 0);
+  const delegated = manager.resolve(paired.id).token;
+  assert.ok(delegated !== token && delegated !== current.code);
+  assert.equal((await health(delegated)).status, 200);
+  const changed = delegated.slice(0, -1) + (delegated.endsWith("a") ? "b" : "a");
+  assert.equal((await health(changed)).status, 401);
+  await assert.rejects(join(current.code), /配对码/);
+  const next = await issue();
+  const updated = await join(next.code, { setDefault: true });
+  assert.equal(updated.defaultId, paired.id);
+  assert.ok(manager.resolve(paired.id).token !== delegated);
+  const status = await workerControl(root);
+  assert.equal(status.lastContact, time);
+  const list = await manager.manage("GET", "connections");
+  assert.equal(list.servers.length, 1);
+  assert.equal(list.servers[0].origin, origin);
+  for (const secret of [token, current.code, next.code, delegated, manager.resolve(paired.id).token]) {
+    assert.ok(!JSON.stringify([status, paired, list, updated]).includes(secret));
+  }
+  assert.ok(!(await fs.readFile(path.join(root, "processing-servers.json"), "utf8")).includes(next.code));
+});
+
+test("batch framing verifies boundaries and refuses damaged, truncated and oversized returns", async t => {
+  const root = await directory(t);
+  const signal = new AbortController().signal;
+  async function receive(name, data) {
+    const files = ["a", "", "bcd"].map((s, i) => ({ target: path.join(root, name + i), size: s.length,
+      sha256: crypto.createHash("sha256").update(s).digest("hex") }));
+    return receiveFiles(Readable.from(data.map(s => Buffer.from(s))), files, signal);
+  }
+  await receive("ok", ["abc", "d"]);
+  assert.equal(await fs.readFile(path.join(root, "ok2"), "utf8"), "bcd");
+  assert.equal((await fs.stat(path.join(root, "ok1"))).size, 0);
+  await assert.rejects(receive("short", ["ab"]), /不完整/);
+  await assert.rejects(receive("long", ["abcd", "e"]), /超过/);
+  await assert.rejects(receive("wrong", ["z", "bcd"]), /校验失败/);
+  await assert.rejects(fs.stat(path.join(root, "wrong2")), { code: "ENOENT" });
+  await assert.rejects(receive("ok", ["abcd"]), { code: "EEXIST" });
+});
+
+test("a real worker batches small files and survives a dropped wait without restarting the job", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "worker-batch-"));
+  const token = crypto.randomUUID();
+  const env = workerEnvironment({ VIDEO_WORKER_ROOT: root, VIDEO_WORKER_TOKEN: token, VIDEO_WORKER_PORT: "0" });
+  const api = loadServer(root);
+  const release = Promise.withResolvers();
+  let runs = 0;
+  const server = await startVideoWorker({ env, readJsonBody: api.readJsonBody, sha256File: api.sha256File,
+    sendJson: (res, status, value) => res.writeHead(status, { "Content-Type": "application/json" }).end(JSON.stringify(value)),
+    probe: async () => ({ ffmpeg: true, ffprobe: true }),
+    compute: async job => {
+      runs++;
+      await release.promise;
+      const directory = path.join(job.folder, "output");
+      await fs.mkdir(directory);
+      for (const file of job.files) await fs.copyFile(file.tempPath, path.join(directory, file.originalName));
+      return { primary: { directory } };
+    }
+  });
+  t.after(async () => {
+    release.resolve();
+    await new Promise(resolve => server.close(resolve));
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 3 });
+  });
+  const routes = [];
+  let waits = 0;
+  server.on("request", (req, res) => {
+    routes.push(req.method + " " + req.url);
+    if (!req.url.endsWith("/wait")) return;
+    // The first status connection drops while computation is still blocked.
+    // Only a new waiter for this job may release it.
+    if (++waits === 1) res.destroy();
+    else release.resolve();
+  });
+  const origin = "http://127.0.0.1:" + server.address().port;
+  const manager = createVideoWorkers({ env: { VIDEO_WORKER_ORIGINS: origin, VIDEO_WORKER_TIMEOUT_MS: "8000" }, root });
+  const { id } = await manager.manage("POST", "", { token, origin, name: "Batch" });
+  const files = [];
+  for (let i = 0; i < 65; i++) {
+    const tempPath = path.join(root, "source-" + i);
+    const size = i === 1 ? 300001 : i + 1;
+    await fs.writeFile(tempPath, Buffer.alloc(size, i));
+    files.push({ tempPath, field: "masterPackage", originalName: "video-" + i + ".ts", size });
+  }
+  await manager.process(id, { files, metadata: { sourceKind: "hls_package", masterType: "sdr", mode: "copy" },
+    generateSdr: false, folder: root, checkpoint: async () => {} });
+  assert.equal(runs, 1);
+  for (const file of files) assert.deepEqual(await fs.readFile(path.join(root, "primary", file.originalName)), await fs.readFile(file.tempPath));
+  assert.equal(routes.filter(r => r.includes("/inputs/")).length, 2);
+  assert.equal(routes.filter(r => r.includes("/outputs/")).length, 2);
+  assert.equal(waits, 2);
+  assert.equal(routes.filter(r => r.endsWith("/run")).length, 1);
+  assert.equal(routes.filter(r => r === "POST /v1/jobs").length, 1);
+  assert.deepEqual(await fs.readdir(env.MEDIA_ROOT), []);
+});
 
 test("registration is persistent, follows no redirects and never sends credentials in discovery", async t => {
   const { root, config, manager, add, state, input } = await peer(t);
@@ -335,4 +598,380 @@ test("failed imports roll back only this attempt's package, sources and renditio
   await assert.rejects(run("publish", "hls_package"), /CMS reply lost/);
   assert.equal(await fs.readFile(published.source, "utf8"), "confirmed source");
   assert.match(await fs.readFile(published.playlist, "utf8"), /#EXTM3U/);
+});
+
+async function directCompute(t, kind, type, mode, source) {
+  const root = await directory(t);
+  const api = loadServer(root, ffmpeg, ffprobe);
+  const id = crypto.randomUUID();
+  const folder = path.join(root, id);
+  await fs.mkdir(folder);
+  const files = [];
+  const sources = await source(folder);
+  for (const [index, item] of sources.entries()) {
+    const tempPath = path.join(folder, "input-" + index);
+    await fs.copyFile(item.path, tempPath);
+    files.push({ field: item.field, tempPath, originalName: item.name, size: (await fs.stat(tempPath)).size });
+  }
+  return api.mediaContext.run({ workerRoot: folder, signal: AbortSignal.timeout(90000) },
+    () => api.computeVideoJob({ id, folder, files, direct: true, generateSdr: true,
+      fields: { sourceKind: kind, masterType: type, mode } }));
+}
+
+test("direct Dolby Vision delivery checks both the RPU-preserving HLS and rendered SDR reference", async t => {
+  const result = await directCompute(t, "embedded", "dolby_vision", "copy", async () => [
+    { field: "video", name: "take.mp4", path: path.join(__dirname, "fixtures/dolby-p84-amve.mp4") }
+  ]);
+  assert.equal(result.primary.verification.content.video[0].frames, 12);
+  assert.equal(result.primary.outputContract.dolbyMetadata.rpuCount, 12);
+  assert.equal(result.secondary.kind, "derivative");
+  const [reference, exact] = result.secondary.verification.content.video;
+  assert.equal(reference.engine, "libplacebo");
+  assert.equal(reference.frames, 12);
+  assert.equal(exact.frames, 12);
+  assert.equal(exact.method, "decoded-sha256");
+});
+
+test("direct IMF delivery checks cropped RGB reference, synchronized audio and both HLS outputs", async t => {
+  const result = await directCompute(t, "master_package", "dolby_vision", "copy", async folder => {
+    const { createImfFixture } = require("./helpers/imf-fixture.cjs");
+    const imf = await createImfFixture(folder, ffmpeg, true);
+    return imf.files.map(item => ({ field: "masterPackage", name: item.filename, path: item.packagePath }));
+  });
+  for (const part of [result.primary, result.secondary]) {
+    assert.equal(part.verification.content.video.length, 2);
+    assert.equal(part.verification.content.video[0].frames, 12);
+    assert.equal(part.verification.content.audio.length, 2);
+  }
+});
+
+test("direct SDR transcodes preserve variable frame intervals and verify the filtered reference and AAC audio", async t => {
+  const result = await directCompute(t, "embedded", "sdr", "transcode", async folder => {
+    const file = path.join(folder, "take.mov");
+    await promisify(execFile)(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=2",
+      "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2", "-vf", "select='lt(n,24)+not(mod(n,2))'",
+      "-fps_mode", "passthrough", "-c:a", "pcm_s16le", "-c:v", "libx264",
+      "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709", "-pix_fmt", "yuv420p",
+      "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+      "-chroma_sample_location", "left", file]);
+    return [{ field: "video", name: "take.mov", path: file }];
+  });
+  assert.equal(result.primary.verification.content.video[0].method, "reference");
+  assert.equal(result.primary.verification.content.video[0].frames, 36);
+  assert.equal(result.primary.verification.content.audio.length, 1);
+});
+
+test("copy and transcode expose both PCM tracks as distinct HLS audio renditions and detect a swap", async t => {
+  const root = await directory(t);
+  const api = loadServer(root, ffmpeg, ffprobe);
+  const input = path.join(root, "two.mov");
+  await promisify(execFile)(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=2",
+    "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=2",
+    "-f", "lavfi", "-i", "sine=frequency=770:sample_rate=44100:duration=2",
+    // QuickTime MOV uses the bibliographic code for Chinese.
+    "-map", "0:v", "-map", "1:a", "-map", "2:a", "-metadata:s:a:0", "language=eng", "-metadata:s:a:1", "language=chi",
+    "-disposition:a:0", "0", "-disposition:a:1", "default", "-c:a", "pcm_s16le", "-c:v", "libx264",
+    "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709", "-pix_fmt", "yuv420p",
+    "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+    "-chroma_sample_location", "left", input]);
+  for (const mode of ["copy", "transcode"]) {
+    const result = await directCompute(t, "embedded", "sdr", mode, async () => [
+      { field: "video", name: "two.mov", path: input }
+    ]);
+    const { directory, verification } = result.primary;
+    const master = path.join(directory, "master.m3u8");
+    const text = await fs.readFile(master, "utf8");
+    assert.match(text, /#EXT-X-STREAM-INF:.*AUDIO="audio"/);
+    assert.match(text, /#EXT-X-MEDIA:.*LANGUAGE="eng".*DEFAULT=NO/);
+    assert.match(text, /#EXT-X-MEDIA:.*LANGUAGE="chi".*DEFAULT=YES/);
+    const audio = verification.content.audio;
+    assert.equal(audio.length, 2);
+    assert.notEqual(audio[0].alternate, audio[1].alternate);
+    assert.equal(audio[0].track, 0);
+    assert.equal(audio[1].track, 1);
+    const streams = await api.mediaContext.run({ workerRoot: directory }, () => api.probeMediaStreams(master));
+    assert.equal(streams.filter(stream => stream.codec_type === "audio" && stream.codec_name === "aac").length, 2);
+    const other = path.join(directory, audio[1].alternate);
+    const after = await api.mediaContext.run({ workerRoot: directory }, () => api.probeMediaStreams(other));
+    await assert.rejects(checkMediaContent({ ffmpeg, audioOnly: true, signal: AbortSignal.timeout(15000),
+      source: input, before: { audio_streams: [result.primary.probe.audio_streams[0]] },
+      output: other, after: { audio_streams: after } }), /audio content/);
+  }
+});
+
+test("the primary rejects mismatched reports and corrupt bytes, then reuses only a verified original", async t => {
+  const root = await directory(t);
+  const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
+  const source = Buffer.from("archived media");
+  const playlist = Buffer.from("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nmedia.m3u8\n");
+  const media = Buffer.from("#EXTM3U\n#EXTINF:1,\nchunk.ts\n#EXT-X-ENDLIST\n");
+  const input = { field: "masterPackage", name: "source/chunk.ts", size: source.length };
+  const direct = { id: crypto.randomUUID(), attempt: crypto.randomUUID(), roots: [hash(hash(source))],
+    directory: path.join(root, "delivery") };
+  const manifest = {
+    version: DELIVERY, id: direct.id, receipt: crypto.randomUUID(),
+    sources: [{ ...input, sha256: hash(source), chunkRoot: direct.roots[0] }],
+    outputs: [["master.m3u8", playlist], ["media.m3u8", media], ["chunk.ts", source]].map(([name, data]) =>
+      ({ group: "primary", name, size: data.length, sha256: hash(data) })),
+    primary: { outputProbe: { audio_streams: [] }, verification: {
+      status: "ready", playlistSha256: hash(playlist), hlsVariants: [{ uri: "media.m3u8", audioTracks: 0 }],
+      content: { status: "passed", audio: [], video: [{ uri: "media.m3u8", method: "decoded-sha256",
+        frames: 24, sequenceSha256: hash("frame-sequence"), maxSkew: 0 }] }
+    } }
+  };
+  const requests = [], receipts = [];
+  const folder = path.join(root, "received");
+  const files = [{ originalName: input.name, tempPath: path.join(root, "original") }];
+  let result = structuredClone(manifest);
+  let corrupt = true;
+  const retrieve = () => retrieveDirect({ direct, inputs: [input], files, folder, generateSdr: false,
+    timeout: 30000, outputLimit: 1024, metadata: { mode: "copy" },
+    checkpoint: async (phase, _, cleanup, receipt) => { if (receipt) receipts.push(receipt); },
+    async request(route) {
+      if (route.endsWith("/run")) return { state: "ready", result };
+      const suffix = route.split("/files/")[1];
+      requests.push(suffix);
+      const [index, count = 1] = suffix.split("/").map(Number);
+      const data = [source, playlist, corrupt ? Buffer.alloc(media.length) : media, source];
+      return new Response(Buffer.concat(data.slice(index, index + count)));
+    }
+  });
+  for (const [change, reason] of [
+    [r => { r.sources[0].chunkRoot = hash("other"); }, /浏览器/],
+    [r => { r.outputs[0].sha256 = hash("other"); }, /主播放列表/],
+    [r => { r.primary.verification.content.video = []; }, /校验记录/],
+    [r => { r.primary.verification.content.video[0].maxSkew = .1; }, /时间轴/],
+    [r => { r.primary.outputProbe.audio_streams.push({ channels: 2 }); }, /音视频轨道/],
+    [r => { r.secondary = { failed: true }; }, /版本不完整/]
+  ]) {
+    result = structuredClone(manifest);
+    change(result);
+    await assert.rejects(retrieve(), reason);
+  }
+  assert.deepEqual(requests, []);
+  result = structuredClone(manifest);
+  await assert.rejects(retrieve(), /校验失败/);
+  assert.deepEqual(receipts, []);
+  await assert.rejects(fs.stat(path.join(root, "delivery.json")), { code: "ENOENT" });
+  corrupt = false;
+  const accepted = await retrieve();
+  assert.equal(accepted.primary.verification.delivery.reusedBytes, source.length);
+  assert.deepEqual(requests, ["0/3", "2"]);
+  assert.deepEqual(receipts, [manifest.receipt]);
+  assert.deepEqual(await fs.readFile(path.join(folder, "primary/chunk.ts")), source);
+  assert.deepEqual(await fs.readFile(path.join(folder, "primary/media.m3u8")), media);
+});
+
+test("an immediate stale worker wait cannot spin past the direct processing deadline", async () => {
+  let waits = 0;
+  await assert.rejects(retrieveDirect({
+    direct: { id: crypto.randomUUID(), attempt: crypto.randomUUID() },
+    timeout: 100, checkpoint: async () => {}, generateSdr: false,
+    async request(route) {
+      if (route.endsWith("/wait")) assert.equal(++waits, 1, "the retry should be sleeping");
+      return { state: "processing" };
+    }
+  }), { name: "AbortError" });
+  assert.equal(waits, 1);
+});
+
+test("concurrent direct grants share the pending byte budget and a failed journal ends the long poll", async t => {
+  const root = await directory(t);
+  const token = crypto.randomUUID(), page = "https://author.example.test";
+  const api = loadServer(root);
+  const worker = await startVideoWorker({
+    env: workerEnvironment({ VIDEO_WORKER_TOKEN: token, VIDEO_WORKER_ROOT: root,
+      VIDEO_WORKER_PORT: "0", VIDEO_WORKER_MAX_BYTES: "100" }),
+    readJsonBody: api.readJsonBody, sha256File: api.sha256File,
+    probe: async () => ({ ffmpeg: true, ffprobe: true }),
+    sendJson: (res, code, body) => res.writeHead(code).end(JSON.stringify(body)),
+    compute: async job => {
+      // Fail the atomic replacement after the durable "processing" step.
+      await fs.mkdir(path.join(root, "direct", job.id, "session.json.next"));
+      throw new Error("isolated disk fault");
+    }
+  });
+  t.after(() => new Promise(resolve => { worker.close(resolve); worker.closeAllConnections(); }));
+  const origin = "http://127.0.0.1:" + worker.address().port;
+  const primary = createVideoWorkers({ root, env: { VIDEO_WORKER_ORIGINS: origin, VIDEO_WORKER_DIRECT_ORIGINS: origin } });
+  const { id } = await primary.manage("POST", "", { name: "Single slot", origin, token });
+  const files = [{ field: "video", name: "test.mp4", size: 75 }];
+  const sessions = Array.from({ length: 4 }, () => ({
+    files, fields: { processingServerId: id, sourceKind: "embedded" },
+    direct: { id: crypto.randomUUID(), attempt: crypto.randomUUID() }
+  }));
+  const requests = await Promise.allSettled(sessions.map(s => primary.directUploads.grant(s, page)));
+  assert.equal(requests.filter(r => r.status === "fulfilled").length, 1);
+  assert.ok(requests.every(r => r.status === "fulfilled" || /空间不足/.test(r.reason.message)));
+  const index = requests.findIndex(r => r.status === "fulfilled");
+  const session = sessions[index], grant = requests[index].value;
+  assert.deepEqual(await fs.readdir(path.join(root, "direct")), [session.direct.id]);
+  const body = Buffer.alloc(75, 34);
+  const checksum = crypto.createHash("sha256").update(body).digest("hex");
+  const response = await fetch(grant.url + "/0", { method: "PATCH", body, headers: {
+    Origin: page, Authorization: "Bearer " + grant.token, "Content-Type": "application/octet-stream",
+    "Upload-Offset": "0", "Upload-Checksum": checksum
+  } });
+  assert.equal(response.status, 200);
+  session.direct.roots = [crypto.createHash("sha256").update(checksum).digest("hex")];
+  await primary.directUploads.seal(session, session.direct.roots);
+  await assert.rejects(primary.process(id, {
+    files: [{ ...files[0], originalName: files[0].name }], direct: session.direct,
+    metadata: { mode: "copy" }, generateSdr: false, checkpoint: async () => {},
+    signal: AbortSignal.timeout(5000)
+  }), /日志/);
+  assert.equal((await primary.check(primary.resolve(id))).active, 0);
+  assert.deepEqual(await fs.readFile(path.join(root, "direct", session.direct.id, "0.bin")), body);
+});
+
+test("direct grants resume after reboot and a truncated delivery resumes by byte range without re-encoding", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "worker-inbox-"));
+  const token = crypto.randomUUID(), page = "https://primary.example.test";
+  const api = loadServer(root);
+  const env = workerEnvironment({ VIDEO_WORKER_TOKEN: token, VIDEO_WORKER_ROOT: root, VIDEO_WORKER_PORT: "0" });
+  const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
+  const prefix = Buffer.alloc(1024 ** 2, 97);
+  const tail = Buffer.from("a short final chunk");
+  const bytes = Buffer.concat([prefix, tail]);
+  let worker, time = Date.now(), runs = 0, interrupt = true, resumed;
+  const options = {
+    env, now: () => time, readJsonBody: api.readJsonBody, sha256File: api.sha256File,
+    probe: async () => ({ ffmpeg: true, ffprobe: true }),
+    sendJson: (res, code, body) => res.writeHead(code).end(JSON.stringify(body)),
+    compute: async job => {
+      runs++;
+      assert.deepEqual(await fs.readFile(job.files[0].tempPath), bytes);
+      const directory = path.join(job.folder, "hls");
+      await fs.mkdir(directory);
+      const text = "#EXTM3U\n#attempt " + runs + "\n";
+      await fs.writeFile(path.join(directory, "master.m3u8"), text);
+      const video = [{ method: "decoded-sha256", frames: 1, uri: "media.m3u8", sequenceSha256: hash(bytes), maxSkew: 0 }];
+      return { primary: { directory, verification: { status: "ready", playlistSha256: hash(text),
+        hlsVariants: [{ uri: "media.m3u8", audioTracks: 0 }],
+        content: { status: "passed", video, audio: [] } } } };
+    }
+  };
+  async function stop() {
+    if (!worker) return;
+    await new Promise(resolve => worker.close(resolve));
+    worker = null;
+    for (let i = 0; i < 100; i++) {
+      if (!await fs.stat(env.MEDIA_ROOT + ".lock").catch(() => null)) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+  const proxy = http.createServer((req, res) => {
+    const upstream = http.request({ hostname: "127.0.0.1", port: worker.address().port, path: req.url,
+      method: req.method, headers: req.headers }, response => {
+      res.writeHead(response.statusCode, response.headers);
+      if (req.url.includes("/files/") && interrupt) {
+        interrupt = false;
+        response.once("data", data => res.write(data.subarray(0, 1234), () => res.destroy()));
+        response.resume();
+        return;
+      }
+      if (req.headers.range) resumed = req.headers.range;
+      response.pipe(res);
+    });
+    upstream.on("error", () => res.destroy());
+    req.pipe(upstream);
+  });
+  t.after(async () => {
+    await new Promise(resolve => proxy.close(resolve));
+    await stop();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  worker = await startVideoWorker(options);
+  env.PORT = String(worker.address().port);
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  const control = "http://127.0.0.1:" + proxy.address().port;
+  const origin = "http://127.0.0.1:" + env.PORT;
+  const config = { root, env: { VIDEO_WORKER_ORIGINS: control, VIDEO_WORKER_DIRECT_ORIGINS: control + "=" + origin } };
+  const primary = createVideoWorkers(config);
+  const { id } = await primary.manage("POST", "", { name: "Direct", origin: control, token });
+  const direct = { id: crypto.randomUUID(), attempt: crypto.randomUUID(), directory: path.join(root, "delivery") };
+  const session = { direct, fields: { processingServerId: id, sourceKind: "embedded" },
+    files: [{ field: "video", name: "movie.mp4", size: bytes.length }] };
+  const empty = { ...session, direct: { id: crypto.randomUUID() } };
+  const unused = await primary.directUploads.grant(empty, page);
+  assert.equal(await primary.directUploads.expireEmpty(empty), false);
+  time = unused.expiresAt;
+  assert.equal(await primary.directUploads.expireEmpty(empty), true);
+  assert.deepEqual(await primary.directUploads.offsets(empty), []);
+  const grant = await primary.directUploads.grant(session, page);
+  const headers = { Origin: page, Authorization: "Bearer " + grant.token };
+  assert.equal((await fetch(origin + "/v1/health", { headers })).status, 401);
+  assert.equal((await fetch(grant.url + "/0", { headers: { ...headers, Origin: "https://other.example.test" } })).status, 403);
+  const patch = (permit, data, offset) => fetch(permit.url + "/0", { method: "PATCH", headers: {
+    Origin: page, Authorization: "Bearer " + permit.token, "Content-Type": "application/octet-stream",
+    "Upload-Offset": String(offset), "Upload-Checksum": hash(data)
+  }, body: data });
+  assert.equal((await patch(grant, prefix, 0)).status, 200);
+  assert.equal((await patch(grant, prefix, 0)).status, 409);
+  time = grant.expiresAt;
+  assert.equal(await primary.directUploads.expireEmpty(session), false);
+  assert.equal((await patch(grant, tail, prefix.length)).status, 401);
+  await stop();
+  worker = await startVideoWorker(options);
+  const fresh = await primary.directUploads.grant(session, page);
+  assert.equal((await fetch(grant.url + "/0", { headers })).status, 403);
+  assert.deepEqual(await primary.directUploads.offsets(session), [prefix.length]);
+  assert.equal((await patch(fresh, tail, prefix.length)).status, 200);
+  await assert.rejects(primary.directUploads.seal(session, [hash("invalid")]), /分块/);
+  direct.roots = [hash(hash(prefix) + hash(tail))];
+  await primary.directUploads.seal(session, direct.roots);
+  await primary.directUploads.seal(session, direct.roots);
+  assert.equal((await patch(fresh, tail, prefix.length)).status, 405);
+  const dest = path.join(root, "received.mp4");
+  const processJob = manager => manager.process(id, {
+    direct, files: [{ field: "video", originalName: "movie.mp4", tempPath: dest, size: bytes.length }],
+    folder: path.join(root, "return"), generateSdr: false, metadata: { mode: "copy" },
+    checkpoint: async (phase, result, cleanup, receipt) => { if (receipt) direct.receipt = receipt; }
+  });
+  await assert.rejects(processJob(primary), { workerTemporary: true });
+  const partial = (await fs.stat(path.join(direct.directory, "0"))).size;
+  assert.equal(partial, 1234);
+  await stop();
+  time += 8 * 24 * 3600000;
+  worker = await startVideoWorker(options);
+  const restarted = createVideoWorkers(config);
+  await restarted.init();
+  await processJob(restarted);
+  assert.equal(resumed, "bytes=" + partial + "-");
+  assert.equal(runs, 1);
+  assert.deepEqual(await fs.readFile(dest), bytes);
+  const priorReceipt = direct.receipt;
+  async function retry() {
+    await fs.rm(dest, { force: true });
+    await fs.rm(path.join(root, "return"), { recursive: true, force: true });
+    direct.attempt = crypto.randomUUID();
+    return processJob(restarted);
+  }
+  await retry();
+  assert.equal(direct.receipt, priorReceipt);
+  assert.equal(runs, 1, "a healthy cache survives a manual retry");
+  const cached = path.join(env.MEDIA_ROOT, direct.id, "hls/master.m3u8");
+  await fs.writeFile(cached, "#EXTM3U\n#attempt 0\n");
+  await retry();
+  assert.equal(runs, 2);
+  assert.notEqual(direct.receipt, priorReceipt);
+  assert.equal(await fs.readFile(path.join(root, "return/primary/master.m3u8"), "utf8"), "#EXTM3U\n#attempt 2\n");
+  await fs.unlink(cached);
+  await retry();
+  assert.equal(runs, 3);
+  assert.equal((await fs.readdir(direct.directory)).length, 2);
+  await stop();
+  const journal = path.join(root, "direct", direct.id, "session.json");
+  const saved = JSON.parse(await fs.readFile(journal, "utf8"));
+  saved.delivery.primary.verification.content.audio = [{ track: 0, channels: 1, samples: 8000, minCorrelation: 1 }];
+  await fs.writeFile(journal, JSON.stringify(saved));
+  worker = await startVideoWorker(options);
+  await retry();
+  assert.equal(runs, 4, "byte-identical pre-upgrade outputs need current timing evidence");
+  await assert.rejects(restarted.directUploads.release({ ...session, direct: { ...direct, receipt: "wrong" } }));
+  assert.deepEqual(await fs.readFile(path.join(root, "direct", direct.id, "0.bin")), bytes);
+  await restarted.directUploads.release(session);
+  await restarted.directUploads.release(session);
+  assert.deepEqual(await fs.readdir(path.join(root, "direct")), []);
 });

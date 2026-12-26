@@ -11,6 +11,7 @@ const { loginHtml } = require("./manager-login.cjs");
 const { createEnvManager } = require("./manager-env.cjs");
 const { createEnvFiles, environmentFiles } = require("./manager-env-files.cjs");
 const { createWorkerManager } = require("./manager-worker.cjs");
+const { workerSection, workerStyles, workerScript } = require("./manager-worker-ui.cjs");
 const { windowsStartup } = require("./manager-startup.cjs");
 const { conflict, setEnvValues } = require("./manager-env-store.cjs");
 const { envSection, envStyles, envScript } = require("./manager-env-ui.cjs");
@@ -2615,9 +2616,38 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
       return;
     }
 
+    if (req.method === "POST" && pathname === "/api/worker/invite") {
+      requireService("worker");
+      // This ephemeral capability must never enter the operation history,
+      // service status, ordinary log stream or a GET response.
+      sendJson(res, 200, { ok: true, ...await workerManager.invite() });
+      return;
+    }
+
+    if (pathname === "/api/worker/connections" && ["GET", "POST"].includes(req.method)) {
+      requireService("api");
+      const api = serviceMap.get("api").healthUrl;
+      if (req.method === "GET") {
+        sendJson(res, 200, { ok: true, ...await workerManager.connection(api, { action: "list" }, fetch) });
+        return;
+      }
+      const body = await readJsonBody(req, 4096);
+      if (!["connect", "local", "check", "default", "remove"].includes(body?.action)) {
+        throw conflict("不支持的节点操作。");
+      }
+      const run = () => {
+        requireService("api");
+        if (body.action === "local") requireService("worker");
+        return workerManager.connection(api, body, fetch);
+      };
+      const result = body.action === "check" ? await run() : await withOperation("worker:" + body.action, run);
+      sendJson(res, 200, { ok: true, ...result });
+      return;
+    }
+
     if (req.method === "POST" && pathname === "/api/worker/pair") {
       const operation = await beginManagedOperation("worker:pair", () => serviceStep(workerManager.service, "pair",
-        () => workerManager.pair(serviceMap.get("api").healthUrl, fetch)), () => {
+        () => workerManager.connection(serviceMap.get("api").healthUrl, { action: "local", setDefault: true }, fetch)), () => {
         requireService("worker");
         requireService("api");
       });
@@ -3498,7 +3528,7 @@ function html(csrfToken = "") {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="light dark" />
   <title>Service Manager</title>
-  <style>${managerStyles()}${envStyles()}</style>
+  <style>${managerStyles()}${envStyles()}${workerStyles()}</style>
 </head>
 <body>
   <div class="progress" aria-hidden="true"></div>
@@ -3672,6 +3702,7 @@ function html(csrfToken = "") {
       </div>
     </div>
 
+    ${workerSection(serverRole)}
     ${envSection(serverRole)}
     <section class="settings" aria-labelledby="settingsTitle">
       <div class="section-head">
@@ -4014,6 +4045,8 @@ function html(csrfToken = "") {
       const labels = { "start-all": "启动全部服务", "stop-all": "停止全部服务", "restart-all": "重启全部服务", "refresh-app": "更新 ${hasNode ? appNames() : "API 和 web"}", "upload-tokens": "保存令牌并重启 API",
         "env:save": "保存配置", "env:apply": "保存并应用配置", "worker:probe": "检测 GPU", "worker:startup": "设置节点开机自启",
         "manager:role": "切换服务器角色", "worker:pair": "配对本机节点",
+        "worker:connect": "配对视频节点", "worker:local": "配对本机节点",
+        "worker:default": "切换默认处理服务器", "worker:remove": "移除视频节点",
         "repo:fetch": "检查仓库更新", "repo:pull": "拉取仓库更新", "pull-update": "拉取仓库并更新 ${hasNode ? appNames() : "API 和 Web"}" };
       const phases = { install: "安装依赖", start: "启动并检查健康状态", stop: "停止并等待退出", build: "构建生产版本", "recovery-stop": "停止服务以恢复", "recovery-build": "重新构建原模式", "recovery-start": "恢复原模式",
         migrate: "升级数据结构", "check-schema": "检查 CMS 健康状态和管理员权限", resume: "核对待完成的提交",
@@ -4047,6 +4080,8 @@ function html(csrfToken = "") {
       if (operation.state === "running" && finishedOperations.has(operation.id)) return;
       renderCurrentTasks(operation);
       if (operation.state !== "running") {
+        if (!finishedOperations.has(operation.id) && (operation.label.startsWith("env:") ||
+            operation.label === "worker:pair") && typeof reloadWorkerConnections === "function") reloadWorkerConnections();
         finishedOperations.add(operation.id);
         if (finishedOperations.size > 24) finishedOperations.delete(finishedOperations.values().next().value);
       }
@@ -4330,21 +4365,22 @@ function html(csrfToken = "") {
     function workerTools(item) {
       const status = item.startup?.enabled;
       const action = status == null ? "开机自启不可用" : status ? "关闭开机自启" : "开启开机自启";
-      const phases = { receiving: "接收素材", processing: "正在处理", ready: "等待取回", failed: "处理失败" };
-      const jobs = (item.tasks || []).map(job => '<li>' + esc(job.id.slice(0, 8)) + ' · ' + esc(phases[job.state] || job.state)
+      const phases = { receiving: "接收素材", sealed: "原片已核对，等待处理", processing: "正在处理", ready: "等待主站确认", failed: "处理失败" };
+      const jobs = (item.tasks || []).map(job => '<li>' + (job.direct ? "直收 · " : "") + esc(job.id.slice(0, 8)) + ' · ' + esc(phases[job.state] || job.state)
         + ' · ' + esc(new Date(job.created).toLocaleString()) + '</li>').join("");
       const canPair = SERVER_ROLE === "combined" && item.healthy && item.origin?.startsWith("http://");
       const local = SERVER_ROLE === "combined" ? '<button class="button" type="button" data-configure="api">主站连接设置</button>' : "";
       const pair = canPair ? '<button class="button" type="button" data-worker="pair">配对并设为本站默认</button>' : "";
-      const hint = canPair ? "先在主站连接设置中保存并应用本机地址，再配对。现有任务仍使用原节点。" :
-        "在主站上传页配对。回环地址只供本机、反向代理或 SSH 隧道使用。";
+      const hint = item.lastContact ? "最近一次主站请求 " + new Date(item.lastContact).toLocaleString() :
+        "本次启动后尚未收到已验证的主站请求。";
       return '<div class="worker-tools" lang="zh-CN">'
-        + '<button class="button" type="button" data-configure="worker">节点配置</button>' + local + pair
+        + '<button class="button" type="button" data-configure="worker">节点配置</button>'
+        + '<button class="button" type="button" data-open-links>快速连接</button>' + local + pair
         + '<button class="button" type="button" data-worker="probe">检测 GPU</button>'
         + '<button class="button" type="button" data-worker="startup">' + action + '</button></div>'
         + (item.startup?.error ? '<p class="service-help">' + esc(item.startup.error) + '</p>' : "")
         + (jobs ? '<ul class="worker-jobs">' + jobs + '</ul>' : "")
-        + '<p class="service-help">' + hint + '</p>';
+        + (item.healthy ? '<p class="service-help">' + esc(hint) + '</p>' : "");
     }
 
     function serviceCard(item) {
@@ -4423,7 +4459,8 @@ function html(csrfToken = "") {
         + (["api", "web"].includes(item.id) ? '<p class="dlg-warning" data-launch-block hidden></p>' : "")
         + '<div class="svc-ops">'
         + webMode
-        + (item.id === "api" && SERVER_ROLE === "primary" ? '<button class="button" type="button" data-configure="api">处理服务器地址</button>' : "")
+        + (item.id === "api" && SERVER_ROLE === "primary" ? '<button class="button" type="button" data-open-links>快速连接</button>'
+          + '<button class="button" type="button" data-configure="api">处理服务器地址</button>' : "")
         + '<button class="button' + (item.running ? "" : " primary") + '" type="button" data-action="start" data-id="' + esc(item.id) + '" aria-label="Start ' + esc(item.name) + '">Start</button>'
         + '<button class="button warn" type="button" data-action="restart" data-id="' + esc(item.id) + '" aria-label="Restart ' + esc(item.name) + '">Restart</button>'
         + rebuild
@@ -5670,6 +5707,7 @@ function html(csrfToken = "") {
     });
   </script>
   <script>${envScript()}</script>
+  <script>${workerScript()}</script>
 </body>
 </html>`;
 }

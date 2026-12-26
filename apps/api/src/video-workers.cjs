@@ -1,12 +1,13 @@
 const crypto = require("node:crypto");
-const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
 const { Readable } = require("node:stream");
 const { setTimeout: pause } = require("node:timers/promises");
-const { videoWorkerOrigin, videoWorkerOrigins } = require("../../../config/video-workers.cjs");
+const { videoWorkerOrigin, videoWorkerOrigins, directUploadOrigins } = require("../../../config/video-workers.cjs");
+const { retrieveDirect } = require("./video-delivery.cjs");
 const { createKeyedQueue } = require("./task-limiter.cjs");
-const { PROTOCOL, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative, receiveFile } = require("./video-worker-protocol.cjs");
+const { PROTOCOL, DELIVERY, DIRECT_CHUNK, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative,
+  batches, streamFiles, receiveFiles } = require("./video-worker-protocol.cjs");
 
 const temporaryNetworkErrors = new Set(["ECONNREFUSED", "ECONNRESET", "ENETUNREACH", "EHOSTUNREACH",
   "ENOTFOUND", "EAI_AGAIN", "EPIPE", "ETIMEDOUT", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT",
@@ -14,6 +15,7 @@ const temporaryNetworkErrors = new Set(["ECONNREFUSED", "ECONNRESET", "ENETUNREA
 
 async function workerRequest(worker, route, options = {}) {
   const headers = { Authorization: "Bearer " + worker.token };
+  if (options.start) headers.Range = "bytes=" + options.start + "-";
   let body;
   if (options.file) {
     body = options.file;
@@ -43,7 +45,10 @@ async function workerRequest(worker, route, options = {}) {
       throw Object.assign(fail(503, "处理服务器正在忙，请稍后再试。"), { workerBusy: true });
     }
     const reason = {
-      401: "节点令牌不正确。", 403: "节点拒绝访问。", 404: "节点接口或任务不存在。",
+      401: route === "/v1/pair" ? "配对码无效、已使用或已过期，请在节点重新生成。" : "节点令牌不正确。",
+      403: "节点拒绝访问。", 404: "节点接口或任务不存在。",
+      410: "节点交付文件已丢失或不完整，请重试处理以检查并重建交付包。",
+      409: "节点任务状态已变化，请刷新进度后重试。", 422: "节点核对原片时发现分块不完整或内容不一致。",
       413: "超过节点的文件大小限制。", 503: "处理服务器正在忙，请稍后再试。", 507: "节点临时磁盘空间不足。"
     }[response.status];
     throw Object.assign(fail(502, reason || `处理服务器返回 HTTP ${response.status}。`),
@@ -67,6 +72,7 @@ async function workerRequest(worker, route, options = {}) {
 }
 
 async function checkWorker(worker) {
+  const started = performance.now();
   const status = await workerRequest(worker, "/v1/health", { timeout: 7000 });
   if (status?.protocol !== PROTOCOL || status.capabilities?.ffmpeg !== true || status.capabilities.ffprobe !== true ||
       !Number.isSafeInteger(status.maxBytes) || status.maxBytes < 1 || !Number.isSafeInteger(status.capacity) ||
@@ -74,11 +80,13 @@ async function checkWorker(worker) {
     throw fail(422, "节点协议不匹配或缺少 FFmpeg / FFprobe，请核对主站与节点版本。");
   }
   return { vulkan: status.capabilities.vulkan === true, libplacebo: status.capabilities.libplacebo === true,
-    zscale: status.capabilities.zscale === true, busy: status.active >= status.capacity, maxBytes: status.maxBytes };
+    zscale: status.capabilities.zscale === true, busy: status.active >= status.capacity, maxBytes: status.maxBytes,
+    direct: status.delivery === DELIVERY, active: status.active, capacity: status.capacity, latencyMs: Math.round(performance.now() - started) };
 }
 
 function createVideoWorkers({ env, root }) {
   const allowed = videoWorkerOrigins(env.VIDEO_WORKER_ORIGINS);
+  const ingress = directUploadOrigins(env.VIDEO_WORKER_DIRECT_ORIGINS);
   const filename = path.join(root, "processing-servers.json");
   const timeout = Number(env.VIDEO_WORKER_TIMEOUT_MS || 6 * 3600_000);
   const outputLimit = Number(env.VIDEO_WORKER_MAX_OUTPUT_BYTES || 24 * 1024 ** 3);
@@ -115,7 +123,8 @@ function createVideoWorkers({ env, root }) {
   function list() {
     return {
       defaultId: registry.defaultId,
-      servers: registry.servers.map(worker => ({ id: worker.id, name: worker.name, enabled: allowed.has(worker.origin) })),
+      servers: registry.servers.map(worker => ({ id: worker.id, name: worker.name, enabled: allowed.has(worker.origin),
+        ...(ingress.has(worker.origin) ? { direct: true } : {}) })),
       configured: allowed.size > 0
     };
   }
@@ -129,6 +138,13 @@ function createVideoWorkers({ env, root }) {
 
   async function manage(method, action, input, inUse) {
     if (method === "GET" && !action) return { ...list(), origins: [...allowed] };
+    if (method === "GET" && action === "connections") {
+      // Only the authenticated service endpoint requests origin mappings.
+      // Keep the ordinary author picker and public target list unchanged.
+      return { defaultId: registry.defaultId, origins: [...allowed],
+        servers: registry.servers.map(({ id, name, origin }) => ({ id, name, origin, enabled: allowed.has(origin),
+          uploadOrigin: ingress.get(origin) })) };
+    }
     if (method === "POST" && action?.endsWith("/check")) {
       const worker = resolve(action.slice(0, -6));
       if (!worker) throw fail(400, "请选择远程处理服务器。");
@@ -136,20 +152,32 @@ function createVideoWorkers({ env, root }) {
     }
     return serialize("settings", async () => {
       const localPair = method === "PUT" && action === "loopback";
-      if ((method === "POST" && !action) || localPair) {
+      const connect = method === "PUT" && action === "connect";
+      if ((method === "POST" && !action) || localPair || connect) {
         let origin;
         try { origin = videoWorkerOrigin(input?.origin); }
         catch (error) { throw fail(400, error.message); }
         if (!allowed.has(origin)) throw fail(403, "此地址未获准。请先在 Manager 的 API 环境中配置 VIDEO_WORKER_ORIGINS 并重启 API。");
-        // Manager may re-pair its own local service after a token rotation.
-        // This does not relax the operator allowlist or replace a remote ID.
+        // A re-pair can only update the credential at the exact same
+        // operator-approved origin. Already queued jobs keep their IDs.
         if (localPair && !origin.startsWith("http://")) throw fail(400, "本机配对仅支持回环地址。");
-        if (!validToken(input.token)) throw fail(400, "请填写节点专用令牌（32–256 位字母、数字、下划线或短横线）。");
-        const previous = localPair && registry.servers.find(item => item.origin === origin);
+        const previous = (localPair || connect) && registry.servers.find(item => item.origin === origin);
         const name = previous?.name || (typeof input.name === "string" ? input.name.trim() : "");
         if (!name || name.length > 60 || /[\x00-\x1f]/.test(name)) throw fail(400, "请输入 1–60 个字符的节点名称。");
         if (!previous && registry.servers.some(item => item.origin === origin || item.name === name)) throw fail(409, "该名称或服务器地址已添加。");
-        const worker = { id: previous?.id || crypto.randomUUID(), name, origin, token: input.token };
+        let token = input.token;
+        if (connect && input.code !== undefined) {
+          if (token !== undefined || typeof input.code !== "string" || !/^join_[a-zA-Z0-9_-]{32}$/.test(input.code)) {
+            throw fail(400, "请粘贴节点生成的完整配对码。");
+          }
+          // Check the allowlist, name and potential conflicts before
+          // consuming a one-use code. The exchanged token stays on the API.
+          const result = await workerRequest({ origin, token: input.code }, "/v1/pair", { method: "POST", timeout: 7000 });
+          if (!validToken(result?.token)) throw fail(502, "节点未返回有效的配对凭据，请检查节点版本。");
+          token = result.token;
+        }
+        if (!validToken(token)) throw fail(400, "请填写节点专用令牌（32–256 位字母、数字、下划线或短横线）。");
+        const worker = { id: previous?.id || crypto.randomUUID(), name, origin, token };
         const capabilities = await checkWorker(worker);
         const servers = previous ? registry.servers.map(item => item.id === previous.id ? worker : item) : [...registry.servers, worker];
         await commit({ servers, defaultId: input.setDefault === true ? worker.id : registry.defaultId });
@@ -180,8 +208,75 @@ function createVideoWorkers({ env, root }) {
     });
   }
 
-  return { init, list, manage, resolve, check: checkWorker,
+  function directRequest(session, action, json) {
+    return workerRequest(resolve(session.fields.processingServerId), "/v1/direct/" + session.direct.id + "/" + action,
+      { method: "POST", json, timeout: 10000 });
+  }
+
+  const directUploads = {
+    async offsets(session) {
+      const response = await workerRequest(resolve(session.fields.processingServerId), "/v1/direct/" + session.direct.id,
+        { timeout: 3500 });
+      const media = session.files.filter(file => file.field !== "cover");
+      if (!Array.isArray(response?.offsets) || (response.offsets.length && response.offsets.length !== media.length) ||
+          response.offsets.some((offset, i) => !Number.isSafeInteger(offset) || offset < 0 || offset > media[i].size)) {
+        throw fail(502, "节点进度记录不完整。");
+      }
+      return response.offsets;
+    },
+    async grant(session, page) {
+      const worker = resolve(session.fields.processingServerId);
+      const uploadOrigin = ingress.get(worker.origin);
+      if (!uploadOrigin) throw fail(409, "该节点尚未配置直收地址，请检查主站 Manager。");
+      let origin;
+      try { origin = videoWorkerOrigin(page); }
+      catch { throw fail(400, "请从 HTTPS 或本机回环地址打开上传页面。"); }
+      const fields = session.fields;
+      const files = session.files.filter(file => file.field !== "cover").map((file, i) =>
+        workerInput({ ...file, originalName: file.name }, i));
+      const result = await workerRequest(worker, "/v1/direct/" + session.direct.id, {
+        method: "PUT", timeout: 10000, json: { protocol: PROTOCOL, version: DELIVERY, origin, files,
+          sourceKind: fields.sourceKind, masterType: fields.masterType || "sdr", mode: fields.mode || "copy",
+          clip: fields.dolbyXmlClipName || "", generateSdr: false }
+      });
+      if (!JOB_ID.test(result?.ticket) || !JOB_ID.test(result.challenge) || !validToken(result.token) ||
+          result.token === worker.token || result.chunkBytes !== DIRECT_CHUNK ||
+          !Number.isSafeInteger(result.expiresAt)) throw fail(502, "节点未签发有效的直收许可。");
+      return { url: uploadOrigin + "/v1/ingest/" + result.ticket, token: result.token,
+        challenge: result.challenge, expiresAt: result.expiresAt };
+    },
+    async seal(session, roots) {
+      const result = await directRequest(session, "seal", { roots });
+      if (!result?.sealed) throw fail(502, "节点未确认原片。");
+    },
+    async release(session) {
+      const result = await directRequest(session, "ack", { receipt: session.direct.receipt });
+      if (!result?.removed) throw fail(502, "节点未确认交付。");
+    },
+    async expireEmpty(session) {
+      const result = await directRequest(session, "expire", {});
+      return result?.removed === true;
+    },
+    async cancel(session) {
+      try {
+        const result = await directRequest(session, "cancel", {});
+        if (!result?.removed) throw fail(502, "节点未确认取消。");
+      } catch (error) {
+        // If only the reply was lost, a successful lookup of an absent
+        // inbox confirms cancellation. An unreachable worker proves nothing.
+        if (!error.workerTemporary || (await directUploads.offsets(session)).length) throw error;
+      }
+    }
+  };
+
+  return { init, list, manage, resolve, check: checkWorker, directUploads,
+    acceptsDirect: worker => ingress.has(worker.origin),
     async process(id, options) {
+      if (options.direct) {
+        const worker = resolve(id);
+        return retrieveDirect({ ...options, inputs: options.files.map(workerInput), timeout, outputLimit,
+          request: (route, config) => workerRequest(worker, route, config) });
+      }
       await options.checkpoint("sending");
       return processRemoteVideo(resolve(id), { ...options, timeout, outputLimit });
     }
@@ -199,24 +294,25 @@ function workerInput(file, index) {
   return { field: file.field, name: `input-${index}.${extension}`, size: file.size };
 }
 
-async function runWorkerJob(request, job, signal) {
+async function runWorkerJob(request, job, signal, wait) {
   try { await request(job + "/run", { method: "POST" }); }
   catch (error) {
     // The node may already be encoding. Query the existing job instead of
     // repeating the command or discarding work on a lost acknowledgement.
     if (!error.workerTemporary) throw error;
   }
-  let lastContact = Date.now(), delay = 1200;
+  const interval = wait ? 0 : 1200;
+  let lastContact = Date.now(), delay = interval;
   while (true) {
-    await pause(delay, undefined, { signal });
+    if (delay) await pause(delay, undefined, { signal });
     try {
-      const progress = await request(job, { limit: 24 * 1024 ** 2 });
+      const progress = await request(wait ? job + "/wait" : job, { limit: 24 * 1024 ** 2 });
       if (progress?.state !== "processing") return progress;
       lastContact = Date.now();
-      delay = 1200;
+      delay = interval;
     } catch (error) {
       if (!error.workerTemporary || Date.now() - lastContact >= WORKER_IDLE_MS) throw error;
-      delay = Math.min(delay * 2, 15000);
+      delay = Math.min(delay ? delay * 2 : 1200, 15000);
     }
   }
 }
@@ -237,21 +333,18 @@ async function processRemoteVideo(worker, { files, metadata, clip, generateSdr, 
   });
   if (!JOB_ID.test(created?.id)) throw fail(502, "节点没有返回有效的任务编号。");
   const job = "/v1/jobs/" + created.id;
+  const batch = created.batch === true;
   try {
-    for (const [index, file] of files.entries()) {
-      const hash = crypto.createHash("sha256");
-      // Stream each source once. Only the transfer digest crosses back, never another copy of the original.
-      async function* body() {
-        for await (const chunk of fs.createReadStream(file.tempPath, { signal: jobSignal })) {
-          hash.update(chunk);
-          yield chunk;
-        }
-      }
-      const receipt = await request(job + "/inputs/" + index, { method: "PUT", file: body(), size: file.size, timeout });
-      if (receipt?.sha256 !== hash.digest("hex")) throw fail(502, "处理节点收到的源文件与主站不一致。");
+    for (const part of batches(files, batch)) {
+      const digests = [];
+      const body = streamFiles(part.files, jobSignal, digests);
+      const receipt = await request(job + "/inputs/" + part.suffix, { method: "PUT", file: body, size: part.size, timeout });
+      const received = part.files.length === 1 ? [receipt?.sha256] : receipt?.sha256;
+      if (!Array.isArray(received) || received.length !== part.files.length || digests.length !== received.length ||
+          digests.some((digest, i) => digest !== received[i])) throw fail(502, "处理节点收到的源文件与主站不一致。");
     }
     await checkpoint("remote_processing");
-    const progress = await runWorkerJob(request, job, jobSignal);
+    const progress = await runWorkerJob(request, job, jobSignal, created.wait === true);
     if (progress?.state !== "ready" || !Array.isArray(progress.result?.outputs)) {
       const reason = progress?.code === "verification" ? "素材未通过媒体校验，请核对母版类型和色彩信息。" : "节点处理未完成，请检查该服务器上的 FFmpeg 和素材。";
       throw fail(502, `${reason} 任务 ${created.id}`);
@@ -274,12 +367,19 @@ async function processRemoteVideo(worker, { files, metadata, clip, generateSdr, 
     }
     const disk = await fsp.statfs(folder);
     if (disk.bavail * disk.bsize < total + 64 * 1024 ** 2) throw fail(507, "主站磁盘空间不足，无法接收处理结果。");
-    for (const [index, output] of result.outputs.entries()) {
-      const target = path.join(folder, output.group, output.name);
-      await fsp.mkdir(path.dirname(target), { recursive: true });
-      const response = await request(job + "/outputs/" + index, { binary: true, timeout });
-      const digest = await receiveFile(Readable.fromWeb(response.body), target, output.size, jobSignal);
-      if (digest !== output.sha256) throw fail(502, "处理结果校验失败，未发布视频。");
+    const directories = new Set();
+    for (const part of batches(result.outputs, batch)) {
+      const destinations = part.files.map(output => ({
+        target: path.join(folder, output.group, output.name), size: output.size, sha256: output.sha256
+      }));
+      for (const file of destinations) {
+        const directory = path.dirname(file.target);
+        if (directories.has(directory)) continue;
+        await fsp.mkdir(directory, { recursive: true });
+        directories.add(directory);
+      }
+      const response = await request(job + "/outputs/" + part.suffix, { binary: true, timeout });
+      await receiveFiles(Readable.fromWeb(response.body), destinations, jobSignal);
     }
     return result;
   } finally {

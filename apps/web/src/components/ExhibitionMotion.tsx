@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { clamp, fade, monitorTravel } from "@/lib/monitor-geometry";
-import { liftFilm, matchCrop, matchCut, projectRoom, type Aperture } from "@/lib/match-cut";
+import { liftFilm, matchCrop, matchCut, projectRoom, wipeEdge, type Aperture } from "@/lib/match-cut";
 import scenes from "../../public/home/scenes.json";
 import styles from "./HomeExhibition.module.css";
 
@@ -107,6 +107,13 @@ function projectionLayer(layer: HTMLDivElement) {
   return (layout: Layout, cut: number, t: number, rect?: Aperture) => {
     const from = cut === 0 ? layout.source : layout.frames[cut - 1];
     const to = layout.frames[cut];
+    // The lab is wiped in over the still, which stays on its page throughout
+    // instead of taking the crop of the display, and goes with the desk.
+    const wiped = cut === 3;
+    const edge = wiped ? wipeEdge(layout.width, t) : 0;
+    if (wiped && rect && from) {
+      rect = edge < layout.width ? { ...rect, width: rect.height * from.width / from.height } : undefined;
+    }
     const source = cut === 0 && rect ? from?.image : undefined;
     if (negative !== source) {
       negative?.style.removeProperty("opacity");
@@ -122,12 +129,15 @@ function projectionLayer(layer: HTMLDivElement) {
     const id = rooms[cut + 1][0];
     if (layer.dataset.cut !== id) layer.dataset.cut = id;
     if (layer.hidden) layer.hidden = false;
-    const mix = cut === 3 ? fade(t, .7, .9) : fade(t, .42, .58);
+    const mix = wiped ? 0 : fade(t, .42, .58);
     const lift = fade(t, 0, .1);
     const land = fade(t, .9, 1);
     if (negative) set(negative, "opacity", 1 - lift);
     set(layer, "transform", `translate(${rect.x - rect.width / 2}px, ${rect.y - rect.height / 2}px) scale(${rect.width / layout.width}, ${rect.height / layout.height})`);
     set(layer, "opacity", lift * (1 - land));
+    // The clip is in the layer's own, scaled coordinates.
+    const cleared = clamp((edge - rect.x + rect.width / 2) / rect.width);
+    set(layer, "clip-path", edge && cleared ? `inset(0px 0px 0px ${cleared * 100}%)` : "none");
     for (const [i, frame] of [from, to].entries()) {
       const canvas = buffers[i];
       const image = frame?.image;
@@ -203,8 +213,9 @@ export function ExhibitionMotion() {
         stop.stage.toggleAttribute("data-off", !still && (enter === 0 || leave === 1));
         set(sections[i], "--controls", still ? 1 : fade(enter, .84, 1) * (1 - fade(leave, 0, .1)));
         // Only the incoming room dissolves. The previous room stays opaque
-        // behind it, so no third colour leaks through the blend.
-        if (i > 0 && i < 4) set(stop.stage, "opacity", fade(enter, .4, .6));
+        // behind it, so no third colour leaks through the blend. The lab is
+        // wiped in below, never blended.
+        if (i > 0 && i < 3) set(stop.stage, "opacity", fade(enter, .4, .6));
       });
 
       const [gallery, cinema, journal, lab, studio] = sections;
@@ -249,6 +260,13 @@ export function ExhibitionMotion() {
       set(journal, "--lamp", lamp);
       set(journal, "--moonlight", .6 * (1 - lamp));
 
+      const bench = layout.stops[3].stage;
+      const edge = still ? layout.width : wipeEdge(layout.width, d);
+      const wiping = edge > 0 && edge < layout.width;
+      set(bench, "clip-path", edge < layout.width ? `inset(0px ${layout.width - edge}px 0px 0px)` : "none");
+      bench.toggleAttribute("data-wipe", wiping);
+      if (wiping) set(bench, "--wipe", edge + "px");
+
       const enter = still ? 1 : d;
       const exit = still ? 0 : e;
       if (enter !== lastEnter || exit !== lastExit) {
@@ -256,7 +274,7 @@ export function ExhibitionMotion() {
         lastExit = exit;
         const travel = monitorTravel(layout.frames[3], layout.width, layout.height, exit);
         set(lab, "--signal", fade(enter, .57, .92));
-        set(lab, "--signal-picture", fade(enter, .4, .56) * (1 - fade(exit, .14, .16)));
+        set(lab, "--signal-picture", 1 - fade(exit, .14, .16));
         lab.toggleAttribute("data-zoom", exit > .18 && exit < 1);
         set(lab, "--zoom", travel.frame.zoom);
         set(lab, "--wall-zoom", travel.backZoom);
@@ -282,6 +300,13 @@ export function ExhibitionMotion() {
       dirty = true;
       schedule();
     }
+    function loaded(event: Event) {
+      // Plates are absolutely positioned against a surveyed 16:9 plane.
+      // Decoding another exposure cannot move an aperture. Art, papers
+      // and the live preview still invalidate measurements on load.
+      if (event.target instanceof HTMLImageElement && event.target.closest("[data-state] picture, [data-bounce] picture")) return;
+      refresh();
+    }
     const resize = new ResizeObserver(refresh);
     for (const node of chapters) resize.observe(node);
     const content = new MutationObserver(refresh);
@@ -290,7 +315,7 @@ export function ExhibitionMotion() {
     root.addEventListener("transitionend", refresh, options);
     root.addEventListener("transitioncancel", refresh, options);
     root.addEventListener("animationend", refresh, options);
-    root.addEventListener("load", refresh, true);
+    root.addEventListener("load", loaded, true);
     home.addEventListener("load", refresh, true);
     home.addEventListener("scroll", refresh, true);
     window.addEventListener("resize", refresh, options);
@@ -451,7 +476,7 @@ export function ExhibitionMotion() {
       cancel();
       resize.disconnect();
       content.disconnect();
-      root.removeEventListener("load", refresh, true);
+      root.removeEventListener("load", loaded, true);
       home.removeEventListener("load", refresh, true);
       home.removeEventListener("scroll", refresh, true);
       cancelAnimationFrame(returnFrame);

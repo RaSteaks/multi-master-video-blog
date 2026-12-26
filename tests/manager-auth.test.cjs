@@ -195,10 +195,11 @@ test("HTTP protection binds mutation tokens to sessions and rejects unauthentica
   }
   assert.notEqual(sessions[0].nonce, sessions[1].nonce);
   assert.equal((await post("/api/logout", "{}", { cookie: sessions[1].cookie, "x-manager-csrf": sessions[0].nonce })).status, 403);
-  for (const route of ["/api/services/web/restart", "/api/stack/stop-all", "/api/upload-tokens"]) {
+  for (const route of ["/api/services/web/restart", "/api/stack/stop-all", "/api/upload-tokens", "/api/worker/invite", "/api/worker/connections"]) {
     assert.equal((await post(route, '{"isAdmin":true}', { cookie: "manager_session=" + "a".repeat(64), "x-manager-csrf": sessions[0].nonce })).status, 401);
+    assert.equal((await post(route, "{}", { cookie: sessions[1].cookie, "x-manager-csrf": sessions[0].nonce })).status, 403);
   }
-  for (const route of ["/api/status", "/api/logs/web", "/api/logs/%2e%2e%2f.env"]) {
+  for (const route of ["/api/status", "/api/worker/connections", "/api/logs/web", "/api/logs/%2e%2e%2f.env"]) {
     assert.equal((await fetch(root + route)).status, 401);
   }
   const poisoned = await post("/api/login", '{"username":"admin","password":"never-echo-this-secret", invalid}');

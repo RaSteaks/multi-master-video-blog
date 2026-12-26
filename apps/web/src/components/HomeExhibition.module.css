@@ -190,7 +190,7 @@
   transform-origin: 50% var(--horizon);
   isolation: isolate;
 }
-.exposure, .scene picture, .scene picture img, .scene canvas, .bounce {
+.exposure, .scene picture, .scene picture img, .scene canvas, .foreground, .bounce {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -200,7 +200,7 @@
 .exposure { opacity: 0; }
 .exposure[data-ready] { opacity: var(--light); }
 .shaft { opacity: var(--shaft, 1); }
-:is(.wall, .theatre) :is(.foreground, canvas) {
+:is(.wall, .theatre) .foreground {
   transform-origin: inherit;
   transform: var(--foreground, none);
   opacity: var(--near, 1);
@@ -365,6 +365,8 @@
   box-shadow: 1px 1px #d6cbb3, 2px 2px #b9b09a, 3px 3px #d8cfba,
     0 2px 5px #0006, 0 calc(.025 * var(--height)) calc(.055 * var(--height)) #05070c80;
 }
+.paper { --aside: -14%; }
+.paper[data-right="true"] { --aside: 14%; }
 .paper:nth-child(2n) { --news: #efe8d7; }
 .paper:nth-child(3n) { --news: #e5ddcb; }
 .print {
@@ -431,22 +433,35 @@
 .paper :is(button, a) { position: absolute; z-index: 2; inset: 0; display: block; width: 100%; height: 100%; }
 .paper :is(button, a):focus-visible { outline: 3px solid #974423; outline-offset: -6px; }
 .paper:focus-within { z-index: 10; }
+/* Above the central sheet even while that sheet holds keyboard focus. */
+.paper[data-raised] { z-index: 11; }
 @media (prefers-reduced-motion: no-preference) {
-  .paper { transition: transform .7s cubic-bezier(.22,.9,.24,1); }
+  /* A sheet slides clear before it changes layers. */
+  .paper { transition: transform .7s cubic-bezier(.22,.9,.24,1), z-index 0s .11s; }
+  .sheet { transition: transform .4s cubic-bezier(.22,.9,.24,1), box-shadow .4s; }
   .paper[data-selected="true"]:not(:only-child) .sheet { animation: lift .68s cubic-bezier(.22,.9,.24,1); }
-  .paper[data-selected="false"]:not([data-front="true"]):focus-within:not(:hover) { transform: translateY(-5%); }
-  @media (hover: hover) and (pointer: fine) {
-    .paper[data-selected="false"]:not([data-front="true"]):hover { transform: var(--pose) translateY(-6%); }
+  /* Keyboard focus alone. A pressed mouse button must not move the sheet, and a
+     focused sheet must not slide out from under the pointer. */
+  .paper[data-selected="false"]:not([data-front="true"]):has(:focus-visible) { transform: translateY(-5%); }
+  /* The lifted sheet still covers its resting outline, so the pointer never
+     falls off an edge and makes it flicker. */
+  .paper[data-raised] .sheet {
+    transform: translateY(-2%) scale(1.04);
+    animation: raise .42s cubic-bezier(.3,.7,.3,1);
+    box-shadow: 1px 1px #d6cbb3, 2px 2px #b9b09a, 3px 3px #d8cfba,
+      0 4px 10px #0006, 0 calc(.045 * var(--height)) calc(.09 * var(--height)) #05070ca6;
   }
 }
+@keyframes raise {
+  28% { transform: translate(var(--aside), -1%) scale(1.02); }
+}
 @keyframes lift {
-  0%, 100% { transform: none; }
   28% { transform: translateY(-4%) scale(1.04); }
 }
 @media (max-width: 799px) {
   /* A narrow crop exposes the foreground outside the edge of the plate.
      Move it with the room on phones, preserving its contact shadows. */
-  :is(.wall, .theatre) :is(.foreground, canvas) { transform: none; opacity: 1; }
+  :is(.wall, .theatre) .foreground { transform: none; opacity: 1; }
   .columns { columns: 2; font-size: max(13px, 3.2cqw); }
   .readActions { margin: 0 var(--edge) max(68px, env(safe-area-inset-bottom)); font-size: .86rem; }
   .readActions .controls { gap: .2rem; font-size: .8rem; }
@@ -460,6 +475,8 @@
 }
 .paper[data-right="true"] h3 { text-align: right; }
 .journal [inert] :is(.paper, .sheet) { transition: none; animation: none; }
+.journal [inert] .paper[data-raised] { z-index: var(--order); }
+.journal [inert] .paper[data-raised] .sheet { transform: none; }
 @container (max-width: 290px) {
   .print p { -webkit-line-clamp: 1; }
   .print h3 { -webkit-line-clamp: 2; }
@@ -626,6 +643,14 @@
 }
 @media (min-width: 560px) and (max-width: 700px) and (max-height: 679px) {
   .caption .album { display: none; }
+}
+/* Full-width plates include the timber returns and both track spots,
+   even on short landscape screens. Wider crops cut off the track. */
+@media (min-width: 560px) and (min-aspect-ratio: 3/2) {
+  .photography header { margin-inline: max(var(--edge), 10vw); }
+}
+@media (min-width: 560px) and (min-aspect-ratio: 3/2) and (max-aspect-ratio: 2/1) {
+  .photography header { padding-top: 10svh; }
 }
 @media (min-width: 1550px) and (min-height: 680px) {
   .film span, .bio p { font-size: 1.12rem; }

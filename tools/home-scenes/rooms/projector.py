@@ -209,7 +209,7 @@ def reel(key, y, z, roll, nickel, black, brass):
     box("片盘 · 蝶形螺母", (.378, y, z), (.014, .055, .012), black, .004).rotation_euler.x = .56
 
 
-def threading(black, brass, nickel):
+def threading(black, brass, nickel, loops=False):
     # Use cut-outs instead of painted dots. Each 4-perf frame travels 19 mm.
     film = finish("35 mm · 片基", (.16, .079, .026), .282, .391)
     # The film runs on the outer tangents, around the guide drums and
@@ -217,9 +217,35 @@ def threading(black, brass, nickel):
     wheels = [SPOOLS["supply"], (.039, 2.154, .034), (.215, 2.16, .034),
               (.425, 2.15, .034), (.426, 1.817, .034), (.493, 1.72, .034),
               (.331, 1.616, .034), (.225, 1.525, .034), SPOOLS["takeup"]]
+    if loops:
+        wheels.pop(4)
     path = []
     for j, ((y, z, r), (ny, nz, nr)) in enumerate(zip(wheels, wheels[1:])):
         a = atan2(nz-z, ny-y) + pi/2 + asin((nr-r)/hypot(ny-y, nz-z))
+        if loops and j == 3:
+            # Leave the upper drum at its crown, bend back toward the gate
+            # and run along the optical bench's pitched gate, not world Z.
+            for k in range(1, 9):
+                t = previous+(pi/2-previous)*k/8
+                path.append((y+r*cos(t), z+r*sin(t)))
+
+            def cubic(u, v, end):
+                start = Vector(path[-1])
+                for k in range(1, 41):
+                    t = k/40
+                    path.append(tuple(start*(1-t)**3+3*t*(1-t)**2*Vector(u)+3*t*t*(1-t)*Vector(v)+t**3*Vector(end)))
+
+            pitch = bpy.context.scene.objects["放映 · 俯仰座"].rotation_euler.x
+
+            def gate(d):
+                return (.48475*cos(pitch)-d*sin(pitch), 1.893+.48475*sin(pitch)+d*cos(pitch))
+
+            cubic((.646, 2.184), gate(.16), gate(.07))
+            path.append(gate(-.058))
+            cubic(gate(-.157), (.605, 1.833), (.554, 1.789))
+            cubic((.53, 1.768), (ny+nr, nz+.035), (ny+nr, nz))
+            previous = 0
+            continue
         if j:
             delta = (a-previous+pi) % tau - pi
             for k in range(1, 9):
@@ -259,3 +285,95 @@ def threading(black, brass, nickel):
             for x, k in ((left, 0), (right, 0), (right, stop), (left, stop)):
                 verts.append(a.lerp(b, k) + Vector((x/SCALE, 0, 0)))
     mesh("走片 · 双排齿孔", verts, faces, film)
+
+
+def refit(scene):
+    from rooms.machining import retire
+    from standards import light, power
+
+    objects = scene.objects
+    machine = objects["放映机总成"]
+    black = objects["灯箱 · 排风管"].active_material
+    brass = objects["走片 · 轮轴"].active_material
+    nickel = objects["走片 · 导轮"].active_material
+    existing = set(scene.collection.objects)
+    for obj in list(objects):
+        if obj.hide_render:
+            continue
+        name = obj.name.split(".")[0]
+        if name in ("放映台 · 踏步灯", "放映台 · 侧阶灯"):
+            side = name == "放映台 · 侧阶灯"
+            outward = Vector(SIDE if side else REAR)
+            start = obj.location + outward*.012
+            lamp = light("踏步 · 下照", 'AREA', start, start+outward*.042-Vector((0, 0, .093)), (1, .34, .094))
+            lamp.data.shape = 'RECTANGLE'
+            lamp.data.size, lamp.data.size_y = (.145 if side else .119), .009
+            lamp.data.spread = 1.85
+            power(lamp, "机灯", .00003, .059 if side else .016, .27 if side else .076)
+        elif name == "放映台 · 地台":
+            # A tread below the three side lights catches their grazing pools.
+            for v in obj.data.vertices:
+                if v.co.x > 0:
+                    v.co.x += .128
+        elif name == "电表 · 指针":
+            obj.location.y = -.5813
+        elif name == "整流柜 · 保险丝":
+            obj.location.y = -.558
+        elif name == "俯仰 · 轴肩":
+            obj.location.x = .2614
+        elif name == "俯仰 · 紧固螺母":
+            obj.location.x = .3004
+        elif name == "片门 · 搭扣":
+            retire(obj)
+        elif name == "片门 · 压片板":
+            obj.location = (.294, .515, .006)
+            obj.dimensions.z = .122
+        elif name.startswith("走片 · ") or name == "灯箱 · 排风管":
+            retire(obj)
+        elif name in ("丝印 · ARC", "丝印 · FOCUS", "丝印 · 35   /   4 PERF"):
+            if name == "丝印 · ARC":
+                obj.location.x = .26315
+            elif name == "丝印 · FOCUS":
+                obj.location.x = .24265
+                obj.location.z = .149
+            else:
+                obj.location.y = -.66865
+            obj.visible_shadow = False
+    # Pressure shoe clamped to the gate, leaving a film-width slit.
+    for dz in (-.043, .043):
+        box("片门 · 连杆", (.251, .488, .006+dz), (.042, .07, .012), nickel, .002).parent = objects["放映 · 俯仰座"]
+        box("片门 · 夹持", (.28, .508, .006+dz), (.039, .026, .012), nickel, .002).parent = objects["放映 · 俯仰座"]
+    rod("片门 · 搭扣", (.304, .516, .035), (.338, .53, .071), .011, brass).parent = objects["放映 · 俯仰座"]
+    threading(black, brass, nickel, loops=True)
+    for obj in set(scene.collection.objects)-existing:
+        if not obj.parent:
+            obj.parent = machine
+        if obj.type != 'LIGHT':
+            obj["foreground"] = "projector"
+
+    # The duct turns away from the operator, reaching the left wall at
+    # normal incidence. Ribbed matte hose keeps the header dark.
+    previous = set(scene.collection.objects)
+    base = matrix(objects["放映 · 俯仰座"]) @ Vector((-.14, -.354, .203))
+    hose = finish("排风 · 黑色织物", (.009, .011, .014), .93)
+    shader(hose).inputs["Specular"].default_value = .055
+    ring = finish("排风 · 发黑钢", (.025, .029, .033), .67, .43)
+    path = [base, base+Vector((0, 0, .125))]
+    for i in range(1, 19):
+        angle = i*pi/36
+        path.append(base+Vector((.165*(cos(angle)-1), 0, .125+.165*sin(angle))))
+    end = Vector((-3.93, base.y, path[-1].z))
+    path.append(end)
+    cable("灯箱 · 排风管", path, .043, hose)
+    disc("排风 · 法兰", end, .101, .018, ring, SIDE, edge=.005)
+    disc("排风 · 卡箍", end+Vector((.018, 0, 0)), .048, .039, ring, SIDE, edge=.002)
+    disc("排风 · 卡箍", base, .051, .044, ring, edge=.003)
+    distance = .055
+    for a, b in zip(path, path[1:]):
+        length = (b-a).length
+        while distance < length:
+            disc("排风 · 波纹", a.lerp(b, distance/length), .0455, .006, hose, b-a, .041, .0018, 24)
+            distance += .018
+        distance -= length
+    for obj in set(scene.collection.objects)-previous:
+        obj["foreground"] = "projector"

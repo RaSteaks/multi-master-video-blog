@@ -9,6 +9,8 @@ function loadServer(root, ffmpeg, ffprobe) {
     ...require("../../src/imf.cjs"), ...require("../../src/video-sdr.cjs"),
     ...require("../../../../shared/video-source-format.cjs"),
     ...require("../../src/video-integrity.cjs"), ...require("../../src/hls-metadata.cjs"),
+    ...require("../../src/video-content-check.cjs"),
+    validateHlsPaths: require("../../src/video-worker-protocol.cjs").validateHlsPaths,
     ...require("../../src/video-color-evidence.cjs"),
     ...require("../../src/multipart-utils.cjs"),
     newVideoProject: require("../../src/video-projects.cjs").newVideoProject,

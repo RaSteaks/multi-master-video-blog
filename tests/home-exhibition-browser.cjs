@@ -5,6 +5,7 @@ const http = require("node:http");
 const { firefox, webkit } = require("playwright");
 const sharp = require("sharp");
 const { startFixture } = require("./helpers/create-menu-fixture.cjs");
+const { cinema } = require("../apps/web/public/home/scenes.json");
 
 // Software WebGL can take longer than a fixed timeout after a large
 // reverse jump. Wait for scroll, pose, paint and composite before sampling.
@@ -358,6 +359,26 @@ async function intervals(page) {
   }));
 }
 
+async function checkReels(page) {
+  const wheels = await page.locator("#cinema [data-scene]").evaluate((scene, anchors) => {
+    const projector = scene.querySelector('[data-state="house"] picture:last-child').getBoundingClientRect();
+    return [...scene.querySelectorAll("canvas")].map((canvas, i) => {
+      const box = canvas.getBoundingClientRect();
+      const [x, y] = anchors[i];
+      const { data } = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height);
+      return {
+        pixels: canvas.width * canvas.height,
+        painted: data.some((value, index) => index % 4 === 3 && value > 0),
+        error: Math.hypot(box.left + box.width/2 - projector.left - x*projector.width,
+          box.top + box.height/2 - projector.top - y*projector.height)
+      };
+    });
+  }, cinema.anchors.reels);
+  assert.equal(wheels.length, 2);
+  assert.ok(wheels.every(w => w.painted && w.error < 1), JSON.stringify(wheels));
+  assert.ok(wheels.reduce((sum, w) => sum + w.pixels, 0) < 100000, "bound the two reel buffers");
+}
+
 async function registration(page, id, p) {
   const sample = await page.evaluate(({ id, p }) => {
     const stage = document.querySelector("#" + id + " [data-stage]");
@@ -371,29 +392,56 @@ async function registration(page, id, p) {
       document.querySelector("#laboratory [data-glass]"),
     ];
     const index = [...document.querySelectorAll("[data-exhibition] > section")].indexOf(stage.parentElement);
-    const check = index === 0 ? p >= .8 : index < 4 && (p <= .39 || p >= .61);
+    const wiped = id === "laboratory";
+    const bench = getComputedStyle(stage);
+    const check = wiped ? Boolean(overlay) : index === 0 ? p >= .8 : index < 4 && (p <= .39 || p >= .61);
     let error;
     if (check && p > 0 && p < 1 && overlay) {
-      const a = anchors[p < .4 ? index - 1 : index].getBoundingClientRect();
+      const a = anchors[wiped || p < .4 ? index - 1 : index].getBoundingClientRect();
       const b = overlay.getBoundingClientRect();
       error = Math.max(...["top", "left", "right", "bottom"].map(key => Math.abs(a[key] - b[key])));
     }
     return { active, pinned: visible.every(s => Math.abs(s.getBoundingClientRect().top) <= 1),
       blocked: visible.every(s => s.inert), error, check, overlay: overlay?.dataset.cut,
+      wipe: wiped && { opacity: bench.opacity, clip: bench.clipPath, still: overlay && getComputedStyle(overlay).clipPath },
       layers: overlay && [...overlay.children].map(canvas => Number(getComputedStyle(canvas).opacity)) };
   }, { id, p });
   const label = JSON.stringify({ id, p, width: page.viewportSize().width, sample });
   assert.ok(sample.pinned && sample.blocked, label);
   assert.equal(sample.active.length, id === "photography" ? 1 : 2, label);
   assert.equal(sample.active.at(-1), id, label);
-  if (id !== "profile") {
+  if (id === "laboratory") {
+    // One straight line parts the rooms. Neither is ever seen through the other.
+    assert.equal(sample.wipe.opacity, "1", label);
+    // Whole-pixel scrolling can leave the line a hair short of the edge at .66.
+    if (p <= .65 || p >= .67) assert.equal(sample.overlay, p < .66 ? id : undefined, label);
+    if (sample.check) assert.ok(sample.error < 1, "the still stays on its page " + label);
+    if (p === .5) {
+      assert.deepEqual(sample.layers, [1, 0], label);
+      assert.match(sample.wipe.clip, /^inset\(0px \d+px 0px 0px\)$/, label);
+      assert.match(sample.wipe.still, /^inset\(0px 0px 0px [\d.]+%\)$/, label);
+    }
+    if (p >= .67) assert.equal(sample.wipe.clip, "none", label);
+  } else if (id !== "profile") {
     assert.equal(sample.overlay, id, label);
     if (sample.check) assert.ok(sample.error < 1, label);
-    if (p === .5 && id !== "laboratory") {
+    if (p === .5) {
       assert.ok(sample.layers.every(a => a > .2) && sample.layers[1] < .8, "both works contribute " + label);
     }
   }
   return sample.error ?? 0;
+}
+
+// Keys can start native scrolling that outlives a fixed pause on a busy machine.
+// Wait until the page has started any scroll and then held still.
+async function scrolled(page) {
+  await page.waitForTimeout(280);
+  await page.evaluate(async () => {
+    for (let y = scrollY, still = performance.now(); performance.now() - still < 200;) {
+      await new Promise(requestAnimationFrame);
+      if (scrollY !== y) { y = scrollY; still = performance.now(); }
+    }
+  });
 }
 
 // Hit test rotated paper, not the centre of an axis-aligned bounding box.
@@ -413,6 +461,149 @@ async function paperTarget(page, index, size = 44) {
   return point;
 }
 
+// A rear sheet comes to the front under the pointer without being chosen. After
+// a choice, the sheet that slides beneath a resting pointer stays at the back.
+async function checkRaise(page, screenshot) {
+  const desk = page.locator("[data-desk]");
+  const raised = desk.locator("[data-raised]");
+  const settle = async () => {
+    // A sheet that rises as the others land replaces their animations.
+    await page.waitForTimeout(800);
+    await page.waitForFunction(el => el.getAnimations({ subtree: true }).every(a => a.playState !== "running"),
+      await desk.elementHandle());
+  };
+  const top = () => desk.locator("[data-paper]").evaluateAll(nodes => {
+    const z = nodes.map(node => Number(getComputedStyle(node).zIndex));
+    return z.indexOf(Math.max(...z));
+  });
+  const enter = async ({ x, y }) => {
+    await page.mouse.move(x - 2, y);
+    await page.mouse.move(x, y, { steps: 3 });
+  };
+  const chosen = await desk.locator('[data-front="true"]').getAttribute("data-paper");
+  const state = await desk.getAttribute("data-desk");
+  // Measure the pile at rest. A raised sheet exposes points over the others.
+  await page.mouse.move(4, 5);
+  await settle();
+  const points = [];
+  for (let i = 0; i < 4; i++) points.push(await paperTarget(page, i));
+  for (const i of [1, 2, 3]) {
+    await enter(points[i]);
+    await settle();
+    assert.equal(await raised.getAttribute("data-paper"), String(i));
+    assert.equal(await top(), i, "the hovered sheet covers every other");
+    assert.equal(await desk.getAttribute("data-desk"), state);
+    assert.equal(await desk.locator('[data-front="true"]').getAttribute("data-paper"), chosen, "hover never chooses");
+    if (i === 1) await screenshot("raised-" + state);
+  }
+  await page.mouse.move(4, 5, { steps: 3 });
+  await settle();
+  assert.equal(await raised.count(), 0);
+  assert.equal(await top(), Number(chosen));
+
+  await enter(points[1]);
+  await page.mouse.down();
+  await page.mouse.up();
+  await settle();
+  assert.equal(await top(), 1);
+  const under = ({ x, y }) => page.evaluate(({ x, y }) =>
+    document.elementFromPoint(x, y)?.closest("[data-paper]")?.dataset.paper, { x, y });
+  const beneath = await under(points[1]);
+  assert.ok(beneath && beneath !== "1", "a rear sheet slid beneath the pointer");
+  await page.mouse.move(points[1].x + 3, points[1].y + 3, { steps: 3 });
+  await settle();
+  assert.equal(await raised.count(), 0, "paper " + beneath + " does not cover the new choice");
+  const next = await paperTarget(page, 2);
+  await page.mouse.move(4, 5);
+  await enter(next);
+  await settle();
+  assert.equal(await top(), 2, "leaving the desk arms hover again");
+  const reset = async () => {
+    await page.keyboard.press("Escape");
+    await page.mouse.move(4, 5);
+    await settle();
+  };
+
+  // The first movement after the sheets land can be a long one.
+  await reset();
+  await enter(points[1]);
+  await page.mouse.down();
+  await page.mouse.up();
+  await settle();
+  const flick = { x: points[1].x, y: points[1].y + 40 };
+  assert.equal(await under(flick), await under(points[1]), "the flick stays on one sheet");
+  await page.mouse.move(flick.x, flick.y);
+  await settle();
+  assert.equal(await raised.count(), 0, "a flick does not cover the new choice");
+  const other = await paperTarget(page, 3);
+
+  // Moving on to another sheet while they are still landing raises that sheet.
+  await reset();
+  await enter(points[1]);
+  await page.mouse.down();
+  await page.mouse.up();
+  await page.waitForTimeout(150);
+  await enter(other);
+  await settle();
+  assert.equal(await raised.getAttribute("data-paper"), "3");
+
+  // Going away and back in that time is a fresh approach to the same sheet.
+  await reset();
+  await enter(points[1]);
+  await page.keyboard.press("Escape");
+  await page.mouse.move(4, 5);
+  await enter(points[1]);
+  await settle();
+  assert.equal(await raised.getAttribute("data-paper"), "1", "a quick return raises the sheet");
+
+  // Repeated keys keep protecting the choice from a pointer that never moved.
+  await reset();
+  await enter(points[1]);
+  for (let i = 0; i < 3; i++) {
+    await page.keyboard.press("ArrowRight");
+    await page.waitForTimeout(i ? 60 : 800);
+  }
+  await settle();
+  const landed = await under(points[1]);
+  const front = await desk.locator('[data-front="true"]').getAttribute("data-paper");
+  assert.ok(landed && landed !== front, "a rear sheet rests beneath the pointer");
+  await page.mouse.move(points[1].x + 1, points[1].y);
+  await settle();
+  assert.equal(await raised.count(), 0, "a nudge does not cover the keyboard choice");
+
+  // Keyboard focus takes the top from a hovered sheet, and stays put under it.
+  await reset();
+  await enter(points[1]);
+  await settle();
+  assert.equal(await top(), 1);
+  await desk.locator('[data-paper="2"] button').evaluate(el => el.focus({ focusVisible: true }));
+  await settle();
+  assert.ok(await desk.locator('[data-paper="2"]').evaluate(el => el.matches(":has(:focus-visible)")));
+  assert.equal(await top(), 2, "the focused sheet is not hidden by the hovered one");
+  const box = () => desk.locator('[data-paper="2"]').evaluate(el => el.getBoundingClientRect().toJSON());
+  const still = await box();
+  await enter({ x: still.x + 12, y: still.y + still.height / 2 });
+  await settle();
+  assert.deepEqual(await box(), still, "a focused sheet does not slide away from the pointer");
+
+  // A browser repeating the last position is not a movement.
+  await reset();
+  await page.evaluate(({ x, y }) => {
+    const move = () => document.elementFromPoint(x, y).dispatchEvent(new PointerEvent("pointermove",
+      { bubbles: true, pointerType: "mouse", clientX: 4, clientY: 5 }));
+    move();
+    move();
+  }, points[1]);
+  await settle();
+  assert.equal(await raised.count(), 0);
+
+  await page.keyboard.press("Escape");
+  await page.mouse.move(4, 5);
+  await settle();
+  assert.equal(await raised.count(), 0);
+  assert.equal(await desk.getAttribute("data-desk"), "stack");
+}
+
 async function checkPapers(page, fixture, screenshot, reduced = false) {
   const desk = page.locator("[data-desk]");
   const lead = desk.locator('[data-front="true"]');
@@ -421,7 +612,11 @@ async function checkPapers(page, fixture, screenshot, reduced = false) {
     await page.mouse.move(4, 5);
     await desk.evaluate(async el => {
       await new Promise(requestAnimationFrame);
-      await Promise.all(el.getAnimations({ subtree: true }).map(a => a.finished));
+      // Choosing a sheet as it rises replaces that animation, which rejects.
+      let running;
+      while ((running = el.getAnimations({ subtree: true }).filter(a => a.playState === "running")).length) {
+        await Promise.allSettled(running.map(a => a.finished));
+      }
     });
   };
   const geometry = () => desk.locator("[data-paper]").evaluateAll(nodes => nodes.map(node => {
@@ -452,9 +647,12 @@ async function checkPapers(page, fixture, screenshot, reduced = false) {
   await page.mouse.move(points[1].x, points[1].y);
   await page.waitForTimeout(280);
   assert.equal(await link.count(), 0, "hover leaves the pile closed");
+  await checkRaise(page, (name) => screenshot((reduced ? "mobile-" : "") + name));
   await page.locator("#journal header a").press("Shift+ArrowRight");
   assert.equal(await link.count(), 0);
-  // Firefox may scroll its text selection to the top on Shift+Arrow.
+  // Firefox may scroll its text selection to the top on Shift+Arrow, some
+  // 30-100 ms after the key. Let that finish before returning to the room.
+  await scrolled(page);
   await page.locator("#journal").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
   await page.locator("#journal [data-stage]:not([inert])").waitFor();
   await lead.locator("button").click();
@@ -621,6 +819,7 @@ async function checkTransitions(page, screenshot) {
       if (p > 0 && p < 1) {
         error = Math.max(error, await registration(page, id, p));
         if (p === .5) {
+          if (id === "cinema" || id === "journal") await checkReels(page);
           middle = await frame();
           assert.ok(await page.locator("[data-exhibition] > section, [data-stage], [data-scene]").evaluateAll(nodes =>
             nodes.every(node => [null, "::before", "::after"].every(pseudo => {
@@ -707,7 +906,8 @@ async function checkSnap(page) {
     assert.equal(await page.evaluate(() => scrollY), y, "snap blocked by " + label);
   };
   await page.keyboard.press("ArrowDown");
-  await page.waitForTimeout(300);
+  await scrolled(page);
+  await page.keyboard.press("Shift");
   await paused("keyboard");
   await page.evaluate(() => window.dispatchEvent(new Event("touchstart")));
   await page.locator("#cinema").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
@@ -850,6 +1050,7 @@ async function main() {
         await landed("photography");
         await page.keyboard.press("PageDown");
         await landed("cinema");
+        await checkReels(page);
         assert.equal(await page.evaluate(() => document.activeElement.id), "cinema");
         assert.ok((await page.locator("#cinema").innerText()).includes("1080p / SDR"));
         assert.ok(!requests.some(url => url.includes("/media/mock/")), "a preview never starts the HLS player");
@@ -1037,6 +1238,16 @@ async function main() {
           await page.waitForTimeout(490);
           await visit("photography");
           await fits(fullscreen, "photo commands fit at " + viewport.width);
+          if (viewport.width / viewport.height <= 2) {
+            const clearance = await page.locator("#photography").evaluate(room => {
+              const plate = room.querySelector("[data-scene]").getBoundingClientRect();
+              const heading = room.querySelector("header > div").getBoundingClientRect();
+              const frame = room.querySelector('[data-frame="-1"]').getBoundingClientRect();
+              // The lower lip of the track light is 8.6% down this plate.
+              return Math.min(heading.top - plate.top - .086 * plate.height, frame.top - heading.bottom);
+            });
+            assert.ok(clearance > 0, "heading clears the track light and left print at " + viewport.width);
+          }
           assert.ok(await fullscreen.evaluate(button => {
             const box = button.getBoundingClientRect();
             return [...document.querySelectorAll(".bg-control-floating button, .author-menu-floating button")].every(tool => {

@@ -97,6 +97,7 @@ test("the catalogue covers deployed examples, base units, profile ranges and act
   assert.throws(() => convertUnits(1, field("VIDEO_UPLOAD_TTL_HOURS").units.min));
   validate("api", new Map([["FFMPEG_THREADS", "0"]]), ["FFMPEG_THREADS"]);
   validate("api", new Map([["VIDEO_WORKER_ORIGINS", "https://gpu.example.com,http://127.0.0.1:8061"]]), ["VIDEO_WORKER_ORIGINS"]);
+  validate("api", new Map([["VIDEO_WORKER_DIRECT_ORIGINS", "http://127.0.0.1:18061=https://gpu.example.com"]]), ["VIDEO_WORKER_DIRECT_ORIGINS"]);
   validate("api", new Map([["MEDIA_PROCESS_MAX_PENDING", "0"]]), ["MEDIA_PROCESS_MAX_PENDING"]);
   assert.throws(() => validate("manager", new Map([["MANAGER_HOST", ""]]), ["MANAGER_HOST"]), { statusCode: 400 });
   validate("manager", new Map(), ["MANAGER_HOST"]);
@@ -104,6 +105,9 @@ test("the catalogue covers deployed examples, base units, profile ranges and act
     ["VIDEO_UPLOAD_MAX_BYTES", "3.5"], ["VIDEO_UPLOAD_MAX_BYTES", "1.00000000000000000001"],
     ["RESOURCE_PROFILE", "huge"], ["UPLOAD_API_TOKEN", "short"],
     ["VIDEO_WORKER_ORIGINS", "http://gpu.example.com"], ["VIDEO_WORKER_ORIGINS", "https://first:secret@gpu.example.com"],
+    ["VIDEO_WORKER_DIRECT_ORIGINS", "http://127.0.0.1:8061=http://not-secure.example"],
+    ["VIDEO_WORKER_DIRECT_ORIGINS", "https://host.example=https://user:password@host.example"],
+    ["VIDEO_WORKER_DIRECT_ORIGINS", "https://host.example,https://host.example:443=https://other.example"],
     ["VIDEO_WORKER_ORIGINS", "https://gpu.example.com/path"], ["VIDEO_REMOTE_CONCURRENCY", "0"],
     ["VIDEO_NAS_ROOT", "../nas"], ["DIRECTUS_URL", "javascript:alert(1)"]]) {
     assert.throws(() => validate("api", new Map([[key, value]]), [key]), { statusCode: 400 });
@@ -171,6 +175,30 @@ test("worker settings validate TLS and paths, hide credentials and preserve the 
   assert.equal(view.fields.find(item => item.key === "VIDEO_WORKER_TOKEN").secret.set, true);
   assert.ok(!JSON.stringify(view).includes(changes.VIDEO_WORKER_TOKEN));
   assert.equal(parseEnv(await fs.readFile(filename, "utf8")).VIDEO_WORKER_ROOT, changes.VIDEO_WORKER_ROOT);
+});
+
+test("switching worker volumes protects active and stopped direct inboxes but permits same-root configuration", async t => {
+  let live;
+  const { root, manager } = await fixture(t, { workerIdle: async () => live, restart: async () => {} });
+  const old = path.join(root, "old");
+  const inbox = path.join(old, "direct", require("node:crypto").randomUUID());
+  await fs.mkdir(path.join(root, "deployment/video-worker"), { recursive: true });
+  const changes = { VIDEO_WORKER_TOKEN: "x".repeat(48), FFMPEG_PATH: path.join(root, "ffmpeg"),
+    FFPROBE_PATH: path.join(root, "ffprobe"), VIDEO_WORKER_ROOT: old };
+  const prepare = async (values, apply = false) => manager.prepare({ file: "worker", changes: values,
+    etag: (await manager.view("worker")).etag, apply }, true);
+  await (await prepare(changes)).commit();
+  const move = { VIDEO_WORKER_ROOT: path.join(root, "new") };
+  live = { active: 0, tasks: [{ direct: true, state: "sealed" }] };
+  await assert.rejects(prepare(move, true), /直收任务/);
+  await (await prepare({ FFMPEG_THREADS: "2" }, true)).commit();
+  live = null;
+  await fs.mkdir(inbox, { recursive: true });
+  await assert.rejects(prepare(move), /直收任务/);
+  await assert.rejects(prepare(move, true), /直收任务/);
+  await fs.rmdir(inbox);
+  await (await prepare(move, true)).commit();
+  assert.equal((await manager.view("worker")).fields.find(field => field.key === "VIDEO_WORKER_ROOT").value, move.VIDEO_WORKER_ROOT);
 });
 
 test("only fixed regular files can be edited, including when the target changes after preview", async t => {

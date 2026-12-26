@@ -10,7 +10,7 @@ const lockfile = require("proper-lockfile");
 const descriptor = root => path.join(root, "logs", "worker-control.json");
 const controlLock = { realpath: false, stale: 30000 };
 
-async function openWorkerControl(root, { status, stop, probe }) {
+async function openWorkerControl(root, { status, stop, probe, invite }) {
   const filename = descriptor(root);
   await fs.mkdir(path.dirname(filename), { recursive: true });
   const release = await lockfile.lock(filename, controlLock);
@@ -20,6 +20,9 @@ async function openWorkerControl(root, { status, stop, probe }) {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("Content-Type", "application/json");
     if (req.method === "GET" && req.url === "/status") return res.end(JSON.stringify(status()));
+    if (invite && req.method === "POST" && req.url === "/invite") {
+      return res.end(JSON.stringify(invite()));
+    }
     if (req.method === "POST" && req.url === "/stop") {
       if (!stop()) return res.writeHead(409).end();
       return res.end("{}");

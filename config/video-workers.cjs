@@ -17,4 +17,19 @@ function videoWorkerOrigins(value = "") {
   return new Set(entries.map(videoWorkerOrigin));
 }
 
-module.exports = { videoWorkerOrigin, videoWorkerOrigins };
+// The browser may reach the same worker at a different address from an
+// API using a private tunnel. Only the operator can declare that mapping.
+function directUploadOrigins(value = "") {
+  const result = new Map();
+  for (const entry of value.split(",").map(item => item.trim()).filter(Boolean)) {
+    const parts = entry.split("=");
+    if (parts.length > 2) throw new Error("直收地址使用 控制地址=浏览器地址 格式。");
+    const control = videoWorkerOrigin(parts[0]);
+    if (result.has(control)) throw new Error("同一处理节点只能设置一个直收地址。");
+    result.set(control, videoWorkerOrigin(parts[1] ?? parts[0]));
+  }
+  if (result.size > 32) throw new Error("最多允许 32 个节点直收地址。");
+  return result;
+}
+
+module.exports = { videoWorkerOrigin, videoWorkerOrigins, directUploadOrigins };

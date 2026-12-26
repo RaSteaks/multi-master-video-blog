@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { liftFilm, matchCrop, matchCut, paperPose, projectRoom } from "./match-cut";
+import { liftFilm, matchCrop, matchCut, paperPose, projectRoom, wipeEdge } from "./match-cut";
 
 const photo = { x: 720, y: 320, width: 420, height: 260 };
 const paper = { x: 720, y: 418, width: 360, height: 500 };
@@ -47,6 +47,11 @@ describe("match cuts", () => {
     expect(matchCrop(portrait, frame, 0)).toEqual({ x: .5, y: 1 });
     expect(matchCrop(portrait, frame, 1)).toEqual({ x: 1, y: 2 });
     expect(matchCrop(portrait, frame, .5).y).toBeCloseTo(Math.SQRT2);
+  });
+
+  it("wipes the lab in on whole pixels while the camera is closest", () => {
+    expect([0, .34, .5, .66, 1].map(t => wipeEdge(1440, t))).toEqual([0, 0, 720, 1440, 1440]);
+    expect(wipeEdge(390, .47)).toBe(Math.round(390 * .13 / .32));
   });
 });
 

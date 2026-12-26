@@ -20,6 +20,10 @@ def cinema_review(scene, anchors):
         transform = matrix(obj)
         return [transform @ v.co for v in obj.data.vertices]
 
+    def centre_point(obj):
+        # The T-bar's origin is at the end of its shaft.
+        return sum(points(obj), Vector()) / len(obj.data.vertices)
+
     screen = points(next(o for o in objects if o.get("bounce")))
     centre = sum(screen, Vector()) / 4
     height = max(v.z for v in screen) - min(v.z for v in screen)
@@ -62,13 +66,17 @@ def cinema_review(scene, anchors):
 
     top = max(p.z for p in points(objects["操作台 · 台面"]))
     assert .74 <= top <= .82
-    deck = objects["调色 · 操作面"]
-    assert matrix(deck).col[2].y < -.3
+    decks = [o for o in objects if o.name.startswith("调色 · 操作面")]
+    assert len(decks) == 3 and all(matrix(o).col[2].y < -.3 for o in decks)
     controls = [o for o in objects if o.name.startswith(("调色 · 轨迹球 ", "调色 · 编码器", "调色 · 快捷键"))]
-    balls = [o for o in controls if o.name.startswith("调色 · 轨迹球 ")]
-    assert len(balls) == 3
+    balls = [objects["调色 · 轨迹球 " + mode] for mode in ("LIFT", "GAMMA", "GAIN", "OFFSET")]
+    assert set(balls) == {o for o in controls if o.name.startswith("调色 · 轨迹球 ")}
+    # In the camera view the T-bar and jog wheel flank all four balls.
+    handle, wheel = objects["调色 · T 杆"], objects["调色 · 搜索轮"]
+    positions = [project(scene, centre_point(o))[0] for o in (handle, *balls, wheel)]
+    assert all(a < b for a, b in zip(positions, positions[1:]))
     lcds = [o for o in objects if o.name.startswith("调色显示 · ")]
-    assert len(lcds) == 5
+    assert len(lcds) == 7
     for obj in lcds:
         assert min(project(scene, p)[1] for p in points(obj)) > y+h
         tex = next(n for n in obj.active_material.node_tree.nodes if n.type == 'TEX_IMAGE')
@@ -76,11 +84,11 @@ def cinema_review(scene, anchors):
     # A clear bounding band alone would still pass with a reference monitor
     # in front of the balls. Test the first surface on each centre ray.
     camera = matrix(scene.camera).translation
-    for obj in [*balls, *lcds]:
-        direction = matrix(obj).translation - camera
+    for obj in [handle, *balls, objects["调色 · 搜索轮盖"], *lcds]:
+        direction = centre_point(obj) - camera
         hit, _, _, _, visible, _ = scene.ray_cast(graph(), camera, direction.normalized())
         assert hit and visible == obj, (obj.name, visible)
-    band = [project(scene, p)[1] for obj in [deck, *controls, *lcds] for p in points(obj)]
+    band = [project(scene, p)[1] for obj in [*decks, *controls, handle, wheel, *lcds] for p in points(obj)]
     assert .54 <= min(band) <= .57 and .65 <= max(band) <= .68
     print("CINEMA", "lens", start, "screen", centre, "size", width, height, "pitch", pitch,
           "yaw", yaw, "lens uv", project(scene, start), "corner error", max(errors),

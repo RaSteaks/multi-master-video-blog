@@ -54,6 +54,18 @@ export function srgbDecode(encoded: number) {
   return encoded <= 0.04045 ? encoded / 12.92 : ((encoded + 0.055) / 1.055) ** 2.4;
 }
 
+// Integrate the contribution from an SDR image over the whole aperture.
+// Letterboxing and transparent pixels supply no additional bounce light.
+export function reflectedSrgb(pixels: Uint8ClampedArray, coverage: number): Vector {
+  const sums: [number, number, number] = [0, 0, 0];
+  for (let i = 0; i < pixels.length; i += 4) {
+    const alpha = pixels[i + 3] / 255;
+    for (let c = 0; c < 3; c++) sums[c] += srgbDecode(pixels[i + c] / 255) * alpha;
+  }
+  const scale = coverage / (pixels.length / 4);
+  return mapVector(sums, value => srgbEncode(value * scale));
+}
+
 export const REC709_TO_XYZ: Matrix = [[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.072175], [0.0193339, 0.119192, 0.9503041]];
 export const XYZ_TO_REC709: Matrix = invert(REC709_TO_XYZ);
 export const D65_WHITE: Vector = apply(REC709_TO_XYZ, [1, 1, 1]);

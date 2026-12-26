@@ -6,7 +6,7 @@ import { authorHeaders, observeAuthorResponse } from "@/lib/author-session";
 import type { Lang } from "./UploadPageClient";
 import styles from "./VideoWorkerPicker.module.css";
 
-type VideoWorker = { id: string; name: string; enabled: boolean };
+type VideoWorker = { id: string; name: string; enabled: boolean; direct?: boolean };
 export type VideoWorkers = { defaultId: string; servers: VideoWorker[]; configured: boolean };
 type Check = { vulkan: boolean; libplacebo: boolean; zscale: boolean; busy: boolean; maxBytes: number };
 type ResponseData = VideoWorkers & { origins?: string[]; id?: string; capabilities?: Check; error?: string };
@@ -132,7 +132,7 @@ export function VideoWorkerPicker({ token, lang, workers, selected, onSelect, on
         if (!open && workers.configured) void manage("load");
       }}>{open ? t.close : "+ " + t.connect}</button>
     </div>}
-    {onSelect && <p className="field-note">{unavailable ? t.lost : t.hint}</p>}
+    {onSelect && (unavailable || !current?.direct) && <p className="field-note">{unavailable ? t.lost : t.hint}</p>}
     {!onSelect && unavailable && <p className="field-note">{t.restore}</p>}
     <div className={styles.tools}>
       {current?.enabled && <button type="button" disabled={busy} onClick={() => void manage("test")}>{t.test}</button>}

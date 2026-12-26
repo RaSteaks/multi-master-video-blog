@@ -331,6 +331,8 @@ sudo systemctl show video-blog-worker.service -p User -p WorkingDirectory -p Env
 
 3. 在 Manager 选择角色，打开节点配置，生成独立令牌并检查路径。保存应用后运行 GPU 检测，再按需开启开机自启。日志由 journald 提供。停止与重启会检查节点活动，仍在处理或回传时会拒绝停机。单元必须保留 `--video-worker --managed` 参数及 `Restart=on-failure`。同一台机器不能同时运行两个使用相同工作目录的节点。
 
+Linux 只负责主站、Windows 负责处理时，无需在 Linux 上安装 Worker 服务。更新主站的 API、Web、Manager 和下方的环境写入助手，按[浏览器直传处理节点](manager-video-worker.md#浏览器直传处理节点)分别配置 `VIDEO_WORKER_ORIGINS` 和 `VIDEO_WORKER_DIRECT_ORIGINS`。允许主站向 Windows 发起控制请求和拉取交付文件。作者的浏览器直接访问处理机的 HTTPS 入口，保留 Linux 上的 OSS 和 CMS 凭据。
+
 #### 通过 Manager 管理环境配置
 
 Manager 只监听本机（默认 `127.0.0.1:8070/manager`）。从本机或受信任的 SSH 隧道登录，禁止直接开放到公网。**Configuration / 配置** 按服务显示文件来源和加载顺序。先选文件，搜索变量名或中英文说明，再点 **预览改动**。每次处理一个文件。空白输入框中的默认值只是提示，未编辑的项目不会写入文件。

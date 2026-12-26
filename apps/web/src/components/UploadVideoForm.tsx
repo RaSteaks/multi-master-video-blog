@@ -22,13 +22,31 @@ import type { SourceFormat } from "@/lib/video-format";
 import { isRetryableVideoUploadError, matchUploadFiles, rememberedVideoUpload, rememberVideoUpload, transferVideoUpload,
   uploadDelay, uploadManifest, uploadRequest, VideoUploadError, type UploadProgress, type VideoUploadSession } from "@/lib/video-upload";
 
-type UploadState = "idle" | "uploading" | "paused" | "queued" | "processing" | "canceling" | "success" | "error";
+type UploadState = "idle" | "uploading" | "paused" | "queued" | "processing" | "canceling" | "reviewing" | "success" | "error";
 type SourceKind = "embedded" | "master_package" | "hls_package" | "bilibili";
 const storageNames = {
   zh: { local: "服务器本地磁盘", nas: "挂载的 NAS", oss: "阿里云 OSS" },
   en: { local: "Local disk", nas: "Mounted NAS", oss: "Alibaba Cloud OSS" }
 };
 type StorageTarget = keyof typeof storageNames.zh;
+
+type UploadVerification = {
+  status?: string;
+  verifiedAt?: string;
+  conversion?: { intent?: string; usesDolbyMetadata?: boolean };
+  delivery?: { version: string; originals: number; outputs: number; bytes: number; reusedBytes: number; manifestSha256: string };
+  content?: {
+    video: { method: "reference" | "decoded-sha256"; frames: number }[];
+    audio: { channels: number }[];
+  };
+};
+
+type SdrUpload = {
+  status: "ready" | "failed";
+  hlsUrl?: string;
+  error?: string;
+  verification?: UploadVerification;
+};
 
 type UploadResponse = {
   status: string;
@@ -42,11 +60,7 @@ type UploadResponse = {
     colorTransfer?: string | null;
     hlsVideoRange?: string | null;
   };
-  verification?: {
-    status?: string;
-    verifiedAt?: string;
-    conversion?: { intent?: string; usesDolbyMetadata?: boolean };
-  };
+  verification?: UploadVerification;
   sourceKind?: SourceKind;
   masterPackage?: {
     fileCount: number;
@@ -58,13 +72,9 @@ type UploadResponse = {
     slug?: string;
     published?: boolean | number;
   };
-  companionSdr?: { status: "ready" | "failed"; hlsUrl?: string; error?: string } | null;
+  companionSdr?: SdrUpload | null;
   error?: string;
-  sdrDerivative?: {
-    status: "ready" | "failed";
-    hlsUrl?: string;
-    error?: string;
-  } | null;
+  sdrDerivative?: SdrUpload | null;
 };
 
 type DirectoryInputProps = {
@@ -425,8 +435,35 @@ function defaultMasterLabel(sourceKind: SourceKind, masterType: string) {
 
 // ── UploadVideoForm ───────────────────────────────────────────────────────────
 
-export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionId, projectMode, onMode }: {
-  lang?: Lang; initialProjectId?: string; initialSessionId?: string;
+function DeliveryReview({ lang, projectId, disabled, release }: {
+  lang: Lang; projectId?: number; disabled: boolean; release: () => void;
+}) {
+  const [checked, setChecked] = useState(false);
+  const [archived, setArchived] = useState(false);
+  const zh = lang === "zh";
+  return <fieldset className="upload-review" disabled={disabled}>
+    <legend>{zh ? "交付待核对" : "Review delivery"}</legend>
+    <p>{zh ? "发布未完全确认。请先核对已有版本和存储副本，需要时补交缺失版本。"
+      : "Publication was not fully confirmed. Check the saved versions and storage, then add any missing versions."}</p>
+    <a href={projectId ? `/upload?projectId=${projectId}&edit=1` : "/upload?edit=1"} target="_blank" rel="noopener noreferrer">
+      {zh ? "在新标签页核对作品 ↗" : "Check saved versions in a new tab ↗"}
+    </a>
+    <div className="upload-checks">
+      <label><input type="checkbox" checked={checked} onChange={event => setChecked(event.target.checked)} />
+        {zh ? "已核对作品和发布结果" : "I checked the project and publication status"}</label>
+      <label><input type="checkbox" checked={archived} onChange={event => setArchived(event.target.checked)} />
+        {zh ? "原片和需要的版本已另存，可独立恢复" : "I can recover all originals and required versions from separate copies"}</label>
+    </div>
+    <p>{zh ? "确认后会删除节点原片和主站交付暂存，释放上传额度。已发布的版本保持不变，不会重新发布。"
+      : "Confirmation removes worker originals and delivery staging and frees the upload quota. Published versions stay unchanged."}</p>
+    <button className="upload-secondary" type="button" disabled={!checked || !archived} onClick={release}>
+      {zh ? "确认核对并释放暂存" : "Confirm review and release staging"}
+    </button>
+  </fieldset>;
+}
+
+export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionId, initialEdit, projectMode, onMode }: {
+  lang?: Lang; initialProjectId?: string; initialSessionId?: string; initialEdit?: boolean;
   projectMode: VideoFormMode; onMode: (value: VideoFormMode) => void;
 }) {
   const t = translations[lang];
@@ -465,8 +502,11 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const [target, setTarget] = useState<StorageTarget>();
   const [workers, setWorkers] = useState<VideoWorkers>(localWorkers);
   const [selectedWorker, setSelectedWorker] = useState<string>();
+  const [relayWorker, setRelayWorker] = useState<string>();
   const [workerBusy, setWorkerBusy] = useState(false);
   const processorId = selectedWorker ?? workers.defaultId;
+  const supportsDirect = workers.servers.some(item => item.id === processorId && item.enabled && item.direct);
+  const direct = supportsDirect && processorId !== relayWorker;
   const processorAvailable = processorId === "local" || workers.servers.some(item => item.id === processorId && item.enabled);
   const [targetFailed, setTargetFailed] = useState(false);
   const [targetRetry, setTargetRetry] = useState(0);
@@ -487,6 +527,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const [progress, setProgress] = useState(0);
   const [message, setMessage] = useState("");
   const [cancelError, setCancelError] = useState("");
+  const [confirmDirectCancel, setConfirmDirectCancel] = useState(false);
   const [result, setResult] = useState<UploadResponse | null>(null);
   const [sourceError, setSourceError] = useState("");
   useDroppedFiles("video", selectSourceFiles);
@@ -494,7 +535,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const isHdr = ["hdr10", "hlg", "dolby_vision"].includes(masterType);
   const storageTarget = target && targets.includes(target) ? target : targets[0];
   const credential = token.trim() || (author.author ? author.csrf : "");
-  const recoveryWorker = session?.canRetryProcessing ? session.fields.processingServerId : undefined;
+  const recoveryWorker = session?.canRetryProcessing || session?.offsetsUnavailable ? session.fields.processingServerId : undefined;
   const needsUploadSettings = sessionId ? Boolean(recoveryWorker) : (!editing && !linked) || Boolean(cover);
   const observeUploadResponse = useCallback((status: number) => {
     observeAuthorResponse(status, token);
@@ -564,12 +605,13 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   }, [video, sdrVideo, masterPackageFiles.length, state]);
 
   useEffect(() => {
-    // An explicit project link must not be replaced by an unrelated recovery bookmark.
-    setSessionId(initialSessionId || (initialProjectId ? null : rememberedVideoUpload()));
+    // A review may open the editor in a second tab before a project ID
+    // is known. Leave the recovery bookmark in the original tab.
+    setSessionId(initialSessionId || (initialProjectId || initialEdit ? null : rememberedVideoUpload()));
     // Keep SSR inputs inert until React owns changes and the recovery bookmark has loaded.
     setHydrated(true);
     return () => { requestRef.current?.abort(); };
-  }, [initialSessionId, initialProjectId]);
+  }, [initialSessionId, initialProjectId, initialEdit]);
 
   const readLinkedSession = useEffectEvent(() => {
     if (linkedRead.current || !canAuthorize(token)) return;
@@ -611,7 +653,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     expires: "Recovery available at least until", confirmed: "Confirmed", speed: "Speed", remaining: "Estimated remaining", minutes: "min",
     error: "Connection failed. Confirmed data is retained; check your network or token, then recover.", title: "Upload task",
   };
-  const busy = ["uploading", "queued", "processing", "canceling"].includes(state);
+  const busy = ["uploading", "queued", "processing", "canceling", "reviewing"].includes(state);
 
   function successMessage(payload: UploadResponse | null) {
     if (payload?.sourceKind === "bilibili") return t.linkDone;
@@ -622,25 +664,45 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       : payload?.sdrDerivative?.status === "failed" ? t.dolbyPartial : t.uploadComplete;
   }
   // Derive completed and active phase copy from the current locale, even during a language switch.
+  const directSession = session?.fields.uploadPath === "direct";
+  const review = session?.deliveryReview;
+  const unknownProgress = session?.offsetsUnavailable && state !== "uploading";
   const processingLabels: Record<string, string> = lang === "zh" ? {
     waiting_worker: "节点忙或暂时离线，原片已保存在主站，恢复后将自动继续。", sending: "主站正在向处理服务器传送素材…", remote_processing: "处理服务器正在处理视频…",
-    retrieving: "正在取回并核验播放文件…", publishing: "正在发布播放版本…"
+    retrieving: "正在取回并核验播放文件…", publishing: "正在发布播放版本…",
+    verifying_delivery: "主站正在验收原片、播放列表和校验报告…",
+    ...(directSession && { waiting_worker: "节点忙或暂时离线。主站将继续同一任务，无需重传。",
+      remote_processing: "节点正在处理并逐帧校验视频…", retrieving: "节点正在向主站交付原片和播放版本…" })
   } : {
     waiting_worker: "The worker is busy or offline. Your source is stored and processing will resume automatically.", sending: "Sending media to the worker…", remote_processing: "Processing on the video worker…",
-    retrieving: "Retrieving and checking renditions…", publishing: "Publishing playback versions…"
+    retrieving: "Retrieving and checking renditions…", publishing: "Publishing playback versions…",
+    verifying_delivery: "Checking the returned originals, playlists and verification report…",
+    ...(directSession && { waiting_worker: "The worker is busy or offline. This job will resume without another upload.",
+      remote_processing: "Processing and checking frames on the worker…", retrieving: "Returning originals and renditions to the primary…" })
   };
   const phaseMessage = session && (state === "queued" || state === "processing") && processingLabels[session.phase];
+  const delivery = result?.verification?.delivery;
+  const checkLabels = lang === "zh" ? { reference: "转换参考画面", "decoded-sha256": "解码像素与时间轴" }
+    : { reference: "Converted reference", "decoded-sha256": "Decoded pixels and timing" };
+  const reports = [
+    { name: lang === "zh" ? "主版本" : "Primary", content: result?.verification?.content },
+    { name: lang === "zh" ? "配对 SDR" : "Paired SDR", content: result?.companionSdr?.verification?.content },
+    { name: lang === "zh" ? "自动生成的 SDR" : "Automatic SDR", content: result?.sdrDerivative?.verification?.content },
+  ];
   const statusMessage = phaseMessage || (state === "success" ? successMessage(result)
     : state === "queued" || state === "processing" ? copy[state]
     : state === "uploading" && transfer ? copy[transfer.activity] : message);
 
   function acceptSession(current: VideoUploadSession<UploadResponse>) {
     setSession(current);
+    if (current.deliveryReview === "released") dismissAuthorTask(`video:${current.id}`);
+    if ((current.deliveryReview === "released" || (current.state === "completed" && !current.deliveryReview)) &&
+        rememberedVideoUpload() === current.id) rememberVideoUpload(null);
     const total = current.files.reduce((sum, file) => sum + file.size, 0);
     setProgress(total ? Math.floor(current.files.reduce((sum, file) => sum + file.offset, 0) / total * 100) : 0);
     if (current.state === "completed") {
       const payload = current.result;
-      setState("success"); setResult(payload); rememberVideoUpload(null);
+      setState("success"); setResult(payload);
       setMessage(successMessage(payload));
     } else if (current.state === "failed" || current.state === "interrupted") {
       setState("error"); setResult(current.result);
@@ -650,7 +712,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     else { setState(current.state); setMessage(copy[current.state]); }
   }
 
-  async function runUpload(form?: FormData, action: "recover" | "resume" | "retry" | "cancel" = "recover") {
+  async function runUpload(form?: FormData, action: "recover" | "resume" | "retry" | "cancel" | "review" = "recover") {
     if (!canAuthorize(token)) return;
     if (requestRef.current) {
       if (action !== "cancel" || state !== "queued") return;
@@ -659,8 +721,14 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     const controller = new AbortController(); requestRef.current = controller;
     const credential = token.trim();
     setCancelError("");
-    setState(action === "cancel" ? "canceling" : "uploading");
-    setMessage(action === "cancel" ? copy.canceling : copy.verifying);
+    setConfirmDirectCancel(false);
+    if (action === "review") {
+      setState("reviewing");
+      setMessage(lang === "zh" ? "正在记录核对结果…" : "Recording your review…");
+    } else {
+      setState(action === "cancel" ? "canceling" : "uploading");
+      setMessage(action === "cancel" ? copy.canceling : copy.verifying);
+    }
     try {
       let current: VideoUploadSession<UploadResponse>;
       if (form) {
@@ -699,6 +767,17 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
             controller.signal.throwIfAborted();
             current = await uploadRequest(sessionId, credential, controller.signal);
             if (current.state !== "canceled") setCancelError(error instanceof Error ? error.message : copy.error);
+          }
+        } else if (action === "review") {
+          try {
+            current = await uploadRequest(sessionId, credential, controller.signal, "POST", "/review-delivery",
+              { checkedPublication: true, archivedOriginals: true });
+          } catch (error) {
+            // A lost reply can follow a durable decision. Read it before
+            // inviting the operator to confirm the same release again.
+            if (!isRetryableVideoUploadError(error)) throw error;
+            current = await uploadRequest(sessionId, credential, controller.signal);
+            if (current.deliveryReview === "required") throw error;
           }
         } else if (action === "retry") {
           current = await uploadRequest(sessionId, credential, controller.signal, "POST", "/retry-processing");
@@ -743,11 +822,15 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   }
 
   const ended = session?.state === "failed" || session?.state === "interrupted";
+  const forgetLabel = !review && ended ? (session?.state === "failed" ? copy.restart : copy.resolved) : copy.forget;
+  const canCancelUpload = state === "queued" || (!busy && (session?.state === "receiving" ||
+    session?.canRetryProcessing || session?.state === "queued"));
+  const confirmingRemoval = canCancelUpload && directSession && confirmDirectCancel;
 
   function forgetUpload() {
     // This removes a device bookmark only; it must not delete sources or cancel a remote job.
     if (rememberedVideoUpload() === sessionId) rememberVideoUpload(null);
-    if (ended && sessionId) dismissAuthorTask(`video:${sessionId}`);
+    if (ended && sessionId && !review) dismissAuthorTask(`video:${sessionId}`);
     if (initialSessionId) window.history.replaceState(null, "", "/upload");
     setSessionId(null); setSession(null); sourcesRef.current = [];
     setResumeFiles([]); setTransfer(null); setState("idle"); setMessage(""); setResult(null); setProgress(0);
@@ -916,6 +999,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     form.append("storageTargetId", storageTarget);
     // Only the ID is resumable. Neither the worker address nor its credentials belong in the upload journal.
     if (workers.configured || workers.servers.length) form.append("processingServerId", processorId);
+    if (direct) form.append("uploadPath", "direct");
     form.append("sourceKind", sourceKind);
     if (sourceKind === "embedded" && video) {
       form.append("video", video);
@@ -1008,6 +1092,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         {session?.fields.storageTargetId ? <p className="field-note">{t.storageTarget} · {storageNames[lang][session.fields.storageTargetId as StorageTarget]}</p> : null}
         {session?.fields.processingServerId && session.fields.processingServerId !== "local" && <p className="field-note">
           {lang === "zh" ? "视频处理服务器" : "Video processing server"} · {workers.servers.find(item => item.id === session.fields.processingServerId)?.name || session.fields.processingServerId}
+          {directSession && (lang === "zh" ? " · 节点直收" : " · Direct upload")}
         </p>}
         {recoveryWorker && !busy && targets.length > 0 && <VideoWorkerPicker token={token} lang={lang} workers={workers}
           selected={recoveryWorker} onSettings={setWorkers} onBusy={setWorkerBusy} />}
@@ -1018,17 +1103,21 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         {session ? <>
           <p className="field-note">{copy.expires}: {new Date(session.expiresAt).toLocaleString(lang === "zh" ? "zh-CN" : "en-US")}</p>
           <ul className="upload-file-status">{session.files.map((file, index) => <li key={index}>
-            <span>{file.name}</span><span>{Math.floor(file.offset / file.size * 100)}%</span>
+            <span>{file.name}</span><span>{unknownProgress && file.field !== "cover" ? "—" : `${Math.floor(file.offset / file.size * 100)}%`}</span>
           </li>)}</ul>
         </> : null}
-        <div className="upload-progress" role="progressbar" aria-label={copy.confirmed}
-          aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
-          <span style={{ width: `${progress}%` }} />
-        </div>
-        <p className="field-note upload-transfer-details">{copy.confirmed}: {progress}%
-          {state === "uploading" && transfer?.bytesPerSecond ? <> · {copy.speed}: {(transfer.bytesPerSecond / 1024).toFixed(0)} KiB/s
-            · {copy.remaining}: {Math.ceil((transfer.total - transfer.confirmed) / transfer.bytesPerSecond / 60)} {copy.minutes}</> : null}
-        </p>
+        {unknownProgress ? <p role="status">{lang === "zh"
+          ? "暂时无法读取节点进度。检查连接后继续，浏览器会先核对已上传的分块。"
+          : "Worker progress unavailable. Check the connection and resume to verify the stored chunks."}</p> : <>
+          <div className="upload-progress" role="progressbar" aria-label={copy.confirmed}
+            aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}>
+            <span style={{ width: `${progress}%` }} />
+          </div>
+          <p className="field-note upload-transfer-details">{copy.confirmed}: {progress}%
+            {state === "uploading" && transfer?.bytesPerSecond ? <> · {copy.speed}: {(transfer.bytesPerSecond / 1024).toFixed(0)} KiB/s
+              · {copy.remaining}: {Math.ceil((transfer.total - transfer.confirmed) / transfer.bytesPerSecond / 60)} {copy.minutes}</> : null}
+          </p>
+        </>}
         {session?.state === "receiving" && !busy && !sourcesRef.current.length ? <>
           <p className="field-note">{copy.reselect}</p>
           <label>{copy.select}<input type="file" multiple onChange={event => setResumeFiles(files => [...files, ...Array.from(event.target.files || [])])} /></label>
@@ -1036,18 +1125,41 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
             onChange={event => setResumeFiles(files => [...files, ...Array.from(event.target.files || [])])} /></label>
           <p className="field-note">{copy.selected}: {resumeFiles.length}</p>
         </> : null}
+        {review === "required" && <DeliveryReview key={sessionId} lang={lang} projectId={session?.result?.project?.id}
+          disabled={busy || !canAuthorize(token)} release={() => void runUpload(undefined, "review")} />}
+        {review === "releasing" && <p role="status">{lang === "zh"
+          ? "已保存核对结果。主站会自动重试清理，节点确认后释放额度。"
+          : "Review saved. Cleanup retries automatically until the worker confirms release."}</p>}
+        {review === "released" && <p role="status">{lang === "zh"
+          ? "已完成核对并释放暂存。下方保留当时的发布结果。"
+          : "Review complete. Staging released. The original publication result is shown below."}</p>}
         <div className="upload-actions">
           {state === "uploading" ? <button type="button" onClick={() => requestRef.current?.abort()}>{copy.pause}</button> : null}
           {!busy && session?.canRetryProcessing ? <button type="button" disabled={workerBusy || !canAuthorize(token)}
             onClick={() => void runUpload(undefined, "retry")}>{lang === "zh" ? "重试远程处理（无需重新上传）" : "Retry processing without uploading again"}</button> : null}
-          {!busy && state !== "success" && !session?.canRetryProcessing ? <button type="button" disabled={!canAuthorize(token)}
+          {!busy && (review === "releasing" || (!review && state !== "success" && !session?.canRetryProcessing)) ? <button type="button" disabled={!canAuthorize(token)}
             onClick={() => void runUpload(undefined, session?.state === "receiving" ? "resume" : "recover")}>{session?.state === "receiving" ? copy.resume : copy.recover}</button> : null}
-          {(state === "queued" || (!busy && (session?.state === "receiving" || session?.canRetryProcessing || session?.state === "queued"))) ?
-            <button className="upload-secondary" type="button" disabled={!canAuthorize(token)} onClick={() => void runUpload(undefined, "cancel")}>{copy.cancel}</button> : null}
+          {canCancelUpload && !confirmingRemoval && <button className="upload-secondary" type="button" disabled={!canAuthorize(token)}
+            onClick={() => directSession ? setConfirmDirectCancel(true) : void runUpload(undefined, "cancel")}>{copy.cancel}</button>}
+          {confirmingRemoval && <>
+            <button type="button" disabled={!canAuthorize(token)} onClick={() => void runUpload(undefined, "cancel")}>
+              {lang === "zh" ? "确认取消并清理节点原片" : "Confirm cancellation and remove worker originals"}
+            </button>
+            <button className="upload-secondary" type="button" onClick={() => setConfirmDirectCancel(false)}>
+              {lang === "zh" ? "保留任务" : "Keep job"}
+            </button>
+          </>}
           {!busy && !session?.canRetryProcessing ? <button className={session?.state === "failed" ? undefined : "upload-secondary"} type="button" onClick={forgetUpload}>
-            {session?.state === "failed" ? copy.restart : session?.state === "interrupted" ? copy.resolved : copy.forget}</button> : null}
+            {forgetLabel}</button> : null}
         </div>
-        {!busy && !ended ? <p className="field-note">{copy.forgetNote}</p> : null}
+        {confirmingRemoval && <p role="alert">
+          {lang === "zh" ? "节点可能保存着唯一的服务器端原片。请确认本地仍有副本，取消后无法续传。" :
+            "The worker may hold the only server copy. Keep your local originals. Cancellation ends recovery."}
+        </p>}
+        {!busy && !ended && !review && <p className="field-note">{directSession && session?.state === "receiving"
+          ? (lang === "zh" ? "移除本机记录不会清理节点原片。请保留任务 ID，或明确取消上传。" :
+            "Removing the local record leaves files on the worker. Keep the task ID or cancel explicitly.")
+          : copy.forgetNote}</p>}
       </section> : null}
       <fieldset className="upload-form upload-fields" disabled={!hydrated || busy || editorLocked || Boolean(sessionId)} hidden={Boolean(sessionId)}>
       <section className="upload-panel">
@@ -1112,7 +1224,26 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
           {targetFailed ? <button type="button" onClick={() => setTargetRetry(count => count + 1)}>{t.retry}</button> : null}
         </div> : null}
         {!linked && targets.length > 0 && !sessionId && <VideoWorkerPicker token={token} lang={lang} workers={workers}
-          selected={processorId} onSelect={setSelectedWorker} onSettings={setWorkers} onBusy={setWorkerBusy} />}
+          selected={processorId} onSelect={id => {
+            // Token rotation reselects the same ID. Keep the author's route.
+            if (id !== processorId) setRelayWorker(undefined);
+            setSelectedWorker(id);
+          }}
+          onSettings={setWorkers} onBusy={setWorkerBusy} />}
+        {!linked && !sessionId && supportsDirect && <div className="upload-grid">
+          <label className="upload-wide">{lang === "zh" ? "素材上传路径" : "Media upload route"}
+            <select aria-label={lang === "zh" ? "素材上传路径" : "Media upload route"} value={direct ? "direct" : "relay"}
+              onChange={event => setRelayWorker(event.target.value === "relay" ? processorId : undefined)}>
+              <option value="direct">{lang === "zh" ? "节点直收" : "Direct to worker"}</option>
+              <option value="relay">{lang === "zh" ? "主服务器中转" : "Relay through primary"}</option>
+            </select>
+          </label>
+          <p className="upload-wide field-note">{direct
+            ? (lang === "zh" ? "原片直传节点，节点完成处理和内容校验后回传原片与成片。封面、存储和发布由主站负责。" :
+              "Upload originals to the worker for processing and content checks. The primary receives the originals and renditions, manages covers, stores and publishes.")
+            : (lang === "zh" ? "主站接收原片，再发送至节点处理。适用于浏览器无法直连节点时。" :
+              "The primary receives and forwards the files. Use this when your browser cannot reach the worker.")}</p>
+        </div>}
         <div className="upload-assets-grid">
           {linked ? (
             <div className={appendProject ? "upload-wide" : undefined}>
@@ -1419,6 +1550,24 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
               <span>{statusMessage}</span>
             </p>
           ) : <p>{statusMessage}</p>}
+          {delivery && <details className="upload-delivery">
+            <summary>{lang === "zh" ? "主站已验收节点交付包" : "Worker delivery verified by primary"}</summary>
+            <p>{lang === "zh"
+              ? `已核对 ${delivery.originals} 个原始文件、${delivery.outputs} 个输出文件，共 ${(delivery.bytes / 1024 ** 2).toFixed(2)} MiB。`
+              : `Checked ${delivery.originals} source files and ${delivery.outputs} output files, ${(delivery.bytes / 1024 ** 2).toFixed(2)} MiB total.`}</p>
+            {delivery.reusedBytes > 0 && <p>{lang === "zh" ? "相同内容免重复回传" : "Duplicate transfer avoided"} · {(delivery.reusedBytes / 1024 ** 2).toFixed(2)} MiB</p>}
+            {reports.map(report => report.content && <div key={report.name}>
+              <strong>{report.name}</strong>
+              {report.content.video.map((check, i) => <p key={i}>
+                {checkLabels[check.method]}
+                <span>{check.frames} {lang === "zh" ? "帧" : "frames"}</span>
+              </p>)}
+              {report.content.audio.length > 0 && <p>{lang === "zh" ? "音频内容检查" : "Audio checks"}
+                <span>{report.content.audio.length} {lang === "zh" ? "项" : ""}</span>
+              </p>}
+            </div>)}
+            <code>{lang === "zh" ? "文件清单" : "File manifest"} SHA-256 · {delivery.manifestSha256}</code>
+          </details>}
           {result?.sourceFormat ? <VideoFormatInfo source={result.sourceFormat} lang={lang}
             playback={state === "success" ? ({ hdr10: "HDR10", sdr: "SDR", hlg: "HLG", dolby_vision: "Dolby Vision" } as Record<string, string>)[result.master?.type || ""] || result.colorContract?.hlsVideoRange : null} /> : null}
           {/* Name the actual delivery format even when the uploaded archive contains Dolby metadata. */}

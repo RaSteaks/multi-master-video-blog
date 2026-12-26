@@ -13,13 +13,30 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from standards import HERE, ROOT, ROOMS, activate, camera_info, configure, depths, devices, graph, illuminate, projected_anchors
 
 RETAKE_SOURCE = ROOT / "docs/blog.pre-cinema-rebuild.blend"
+PHYSICS_SOURCE = ROOT / "docs/blog.pre-physics.blend"
+INTERIORS_SOURCE = ROOT / "docs/blog.pre-interiors.blend"
 
 
 def prepare(scene, room):
+    if Path(bpy.data.filepath) == INTERIORS_SOURCE:
+        # Reuse the surveyed rooms, including the packed artwork and the
+        # registered monitor. A draft must never mutate either source file.
+        importlib.import_module("rooms." + room).dress(scene)
+        scene["interiors"] = True
+        graph().update()
+        illuminate(scene, -1)
+        return
     if room == "lab":
         from rooms.lab import ROOM, build
         if ROOM not in scene.collection.children:
             build(scene)
+        return
+    if Path(bpy.data.filepath) == PHYSICS_SOURCE:
+        # Migrate only identified props. Rebuilding from the earliest
+        # source would discard the later optics archive and packed artwork.
+        importlib.import_module("rooms." + room).refit(scene)
+        graph().update()
+        illuminate(scene, -1)
         return
     retake = room in ("cinema", "journal") and Path(bpy.data.filepath) == RETAKE_SOURCE
     if "states" not in scene or retake:
@@ -32,6 +49,28 @@ def prepare(scene, room):
             if obj.hide_render and obj.type == 'MESH' and "anchor" not in obj:
                 obj.hide_set(True)
         illuminate(scene, -1)
+
+
+def save_refit(source):
+    if Path(bpy.data.filepath) != source:
+        raise ValueError(f"Use {source.name} as the input for this refit")
+    # Review the new set before promoting it. Saving under docs preserves
+    # the original relative asset paths, including any unpacked textures.
+    master = ROOT / ("docs/blog.interiors.blend" if source == INTERIORS_SOURCE else "docs/blog.blend")
+    import physics
+    manifest = json.loads((ROOT / "apps/web/public/home/scenes.json").read_text())
+    for room in ROOMS:
+        scene = activate(room)
+        prepare(scene, room)
+        record = manifest[room]
+        assert camera_info(scene) == record["camera"] and list(scene["states"]) == record["states"]
+        assert projected_anchors(scene) == record["anchors"] and depths(scene, room) == record["depth"]
+        physics.survey(room)
+    if physics.failures:
+        raise RuntimeError("Failed: " + ", ".join(physics.failures))
+    activate("gallery")
+    bpy.context.preferences.filepaths.save_version = 0
+    bpy.ops.wm.save_as_mainfile(filepath=str(master), compress=True, check_existing=False)
 
 
 def save_retake():
@@ -191,6 +230,9 @@ def render(args):
     if masks and (not args.only or "bounce" in args.only):
         for obj in foreground:
             obj.visible_camera = False
+        if room == "gallery" and scene.get("interiors"):
+            from rooms.gallery import bounce_receivers
+            bounce_receivers(scene)
         if room == "cinema":
             from rooms.cinema import bounce_receivers
             bounce_receivers(scene)
@@ -205,16 +247,22 @@ def render(args):
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--prepare", action="store_true")
+parser.add_argument("--physics", action="store_true", help="Refit the saved rooms from the pre-physics master")
+parser.add_argument("--interiors", action="store_true", help="Dress the surveyed rooms from the pre-interiors master")
 parser.add_argument("--retake", action="store_true", help="Rebuild 02 and 03 from the pre-cinema backup and save the master")
 parser.add_argument("--room", choices=ROOMS)
 parser.add_argument("--quality", choices=("draft", "final"), default="draft")
 parser.add_argument("--only", nargs="+", help="Render selected stems, retaining the existing room manifest")
 args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:])
+if (args.physics or args.interiors) and (args.only or args.prepare or args.retake or args.room or (args.physics and args.interiors)):
+    parser.error("Choose a single refit to save all rooms. Use --room separately to render.")
 if args.retake and (args.only or args.prepare or args.room):
     parser.error("--retake saves both rooms. Use --room separately to render.")
 if args.only and args.prepare:
     parser.error("--only requires --room")
-if args.retake:
+if args.physics or args.interiors:
+    save_refit(INTERIORS_SOURCE if args.interiors else PHYSICS_SOURCE)
+elif args.retake:
     save_retake()
 elif args.prepare and args.room == "lab":
     save_lab()

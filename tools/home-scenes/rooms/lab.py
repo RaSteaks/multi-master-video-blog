@@ -1,5 +1,5 @@
 """04. A field monitor on the DIT's desk. Local origin is the front glass centre."""
-from math import radians
+from math import cos, pi, radians, sin, tan
 
 import bpy
 from standards import (add, anchor, box, configure, cylinder, finish, graph, illuminate, light,
@@ -82,6 +82,58 @@ def cable(name, points, radius, mat):
     return add(name, curve, (0, 0, 0))
 
 
+def lead(name, socket, outlet, radius, mat, reaction, tension, bend, turn_y, exit_x):
+    """Integrate a loaded elastic rod backwards from its free contact point."""
+    from rooms.machining import rod
+    x, y, z = outlet
+    clamp = finish("弯头 · 护套", (.023, .026, .032), .51)
+    # The offset elbow lives on the desk plate. No changes to the GLB.
+    rod("线缆 · 接头", socket, (socket[0], y, socket[2]), .009, clamp)
+    rod("线缆 · 弯头", (socket[0], y, socket[2]), (x, y, socket[2]), .008, clamp)
+    rod("线缆 · 尾套", (x, y, socket[2]+.004), (x, y, z-.002), .006, clamp)
+
+    # Planar Euler elastica. At lift-off the tangent is horizontal and
+    # bending moment zero. Forces are divided by EI, w/EI = 250 m^-3.
+    # The short socket boot takes up the remaining pitch at the plug.
+    s = theta = curvature = run = height = 0
+    rise = z-TABLE-radius
+    arc = [(0, 0)]
+    ds = .002
+    while height < rise:
+        curvature += ds*((reaction-250*s)*cos(theta)-tension*sin(theta))
+        theta += ds*curvature
+        step = min(ds, (rise-height)/sin(theta))
+        run += step*cos(theta)
+        height += step*sin(theta)
+        s += ds
+        if step == ds or step > .001:
+            arc.append((run, height))
+        else:
+            arc[-1] = run, height
+        assert s < .5
+    flat = TABLE+radius
+    points = [(x, y-run+u, flat+h) for u, h in reversed(arc)]
+    assert turn_y < points[-1][1]
+    # A short straight landing keeps vertical and horizontal curvatures
+    # separate. Ease into the turn before sweeping towards the frame edge.
+    side = 1 if exit_x > 0 else -1
+    for i in range(49):
+        angle = i*(pi/2-.052)/48
+        points.append((x+side*bend*(1-cos(angle)), turn_y-bend*sin(angle), flat))
+    px, py, _ = points[-1]
+    points.append((exit_x, py-abs(exit_x-px)*tan(.052), flat))
+    curve = bpy.data.curves.new(name, 'CURVE')
+    curve.dimensions = '3D'
+    curve.bevel_depth = radius
+    curve.bevel_resolution = 6
+    curve.materials.append(mat)
+    spline = curve.splines.new('POLY')
+    spline.points.add(len(points)-1)
+    for point, xyz in zip(spline.points, points):
+        point.co = (*xyz, 1)
+    return add(name, curve, (0, 0, 0))
+
+
 def grain(name, rgb, rough, metallic, strength, scale):
     mat = finish(name, rgb, rough, metallic)
     tree = mat.node_tree
@@ -106,9 +158,12 @@ def furniture():
     desk = grain("亚光桌面", (.060, .072, .083), .51, .45, .35, 900)
     box("后墙", (0, .62, .22), (4, .03, 2.15), wall)
     box("工作台", (0, -.20, TABLE-.035), (3.5, 1.5, .07), desk, .005)
+    box("实验室 · 地面", (0, 0, -1.59), (5, 5, .08), wall)
+    for x in (-1.4, 1.4):
+        box("工作台 · 侧架", (x, -.2, -(.335+HEIGHT)/2), (.06, .93, HEIGHT-.335), steel)
     for i in range(50):
         x = -.45 + i * .025
-        box("消声格栅", (x, .571, .20), (.0175, .052, 1.65), felt, .002)
+        box("消声格栅", (x, .579, .20), (.0175, .052, 1.65), felt, .002)
     for x in (-.193, .193):
         box("监看器 · 脚", (x, .017, TABLE+.005), (.093, .159, .008), steel, .003)
         box("监看器 · 脚垫", (x, .017, TABLE+.001), (.082, .146, .002), rubber, .0008)
@@ -121,6 +176,9 @@ def furniture():
     lamp = finish("录机 · 数据灯", (.3, .09, .012), emission=(1, .28, .035))
     for i in range(2):
         z = TABLE+.02+i*.039
+        for x in (-.561, -.397):
+            for y in (-.039, .109):
+                cylinder("录机 · 脚垫", (x, y, TABLE+.0375*i), (x, y, z-.0175), .011, rubber, .00045)
         box("录机", (-.479, .035, z), (.208, .192, .035), alloy, .005)
         box("前面板", (-.479, -.061, z), (.198, .003, .028), panel, .0014)
         box("卡槽", (-.492, -.063, z+.003), (.106, .001, .005), rubber, .0004)
@@ -128,14 +186,12 @@ def furniture():
             box("散热孔", (-.417+j*.0043, -.063, z), (.002, .001, .013), rubber, .0004)
         for j in range(23):
             box("侧面风道", (-.3748, -.046+j*.005, z), (.001, .0023, .02), rubber, .0004)
-        title("CFexpress", (-.523, -.0636, z-.0065), .0047, steel)
+        title("CFexpress", (-.523, -.0626, z-.0065), .0047, steel)
         led = box("读写", (-.56, -.0635, z+.003), (.007, .0012, .0016), lamp, .0005)
         power(led, "录机", .12, 3.6)
-    z = TABLE+.0033
-    cable("SDI", [(-.27, .08, -.09), (-.31, .06, -.13), (-.335, .046, z), (-.292, -.012, z),
-                  (-.259, -.05, z), (-.279, -.102, z), (-.47, -.134, z), (-.72, -.177, z), (-1.05, -.188, z)], .0032, orange)
-    cable("电源线", [(.25, .07, -.09), (.336, .06, -.152), (.328, .056, z), (.28, -.044, z), (.39, -.13, z), (.95, -.17, z)], .0034, rubber)
-    cable("同步线", [(-.43, .15, -.207), (-.352, .084, z), (-.35, -.053, z), (-.38, -.084, z), (-1, -.11, z)], .0028, rubber)
+    lead("SDI", (-.27, .072, -.09), (-.306, .125, -.104), .0032, orange, 88, 45, .083, -.073, -1.05)
+    lead("电源线", (.25, .072, -.09), (.311, .121, -.104), .0034, rubber, 93, 45, .078, -.066, .95)
+    lead("同步线", (-.385, .131, -.207), (-.366, .150, -.216), .0028, rubber, 291, 0, .044, -.067, -1)
 
 
 def monitor(scene_distance):
@@ -184,7 +240,7 @@ def monitor(scene_distance):
     for i, rgb in enumerate(((.77, .77, .76), (.92, .64, .12), (.08, .6, .68), (.17, .64, .27),
                              (.64, .16, .42), (.75, .1, .06), (.08, .17, .65))):
         box("色标", (-.026+i*.0036, -.00465, z), (.00345, .001, .0062), finish("色块", rgb))
-    title("REFERENCE", (.022, -.00475, z), .006, ink)
+    title("REFERENCE", (.022, -.0042, z), .006, ink)
     for i, label in enumerate(("R", "G", "B", "Y")):
         x = .082 + i*.039
         cylinder("旋钮 · 底座", (x, -.004, z), (x, -.006, z), .0123, dark, .0008)
@@ -192,7 +248,7 @@ def monitor(scene_distance):
         cylinder("旋钮", (x, -.008, z), (x, -.018, z), .0096, trim, .001)
         cylinder("旋钮 · 端盖", (x, -.018, z), (x, -.0184, z), .008, shell, .00015)
         box("旋钮 · 白线", (x, -.01865, z+.0054), (.00095, .00055, .0045), ink)
-        title(label, (x-.015, -.005, z), .0048, ink)
+        title(label, (x-.015, -.0042, z), .0048, ink)
 
 
 def lighting():
@@ -260,3 +316,57 @@ def export_monitor(scene, out):
                               export_normals=False, export_materials='NONE', export_texcoords=False, export_yup=True)
     for obj in meshes:
         bpy.data.objects.remove(obj, do_unlink=True)
+
+
+def dress(scene):
+    from rooms.machining import disc, indicator
+
+    # Compact two-channel field meter on the upper recording deck. The
+    # feet clear the vents. No part follows the travelling monitor.
+    rubber = scene.objects["卡槽"].active_material
+    alloy = grain("监听表 · 氧化铝", (.105, .118, .137), .34, .72, .31, 1070)
+    nickel = finish("监听表 · 镍", (.4, .44, .49), .30, .83)
+    lens = finish("监听表 · 滤色片", (.008, .015, .016), .23)
+    top = max(o.location.z+o.dimensions.z/2 for o in scene.objects if o.name.partition('.')[0] == "录机")
+    for x in (-.548, -.410):
+        for y in (-.028, .08):
+            disc("监听表 · 机脚", (x, y, top), .009, .006, rubber, edge=.0009)
+    z = top+.026
+    box("监听表 · 机壳", (-.479, .027, z), (.184, .148, .04), alloy, .004)
+    # A short rear patch lead turns on a 22 mm radius between the two
+    # strain reliefs. Its plane is well to the left of the SDI elbow.
+    for y, h in ((.101, z), (.131, z-.044)):
+        disc("监听表 · 尾套", (-.535, y, h), .005, .154-y, rubber, (0, 1, 0), edge=.0007)
+    link = cable("监听表 · 跳线", [(-.535, .154+.022*sin(i*pi/8), z-.022+.022*cos(i*pi/8))
+                               for i in range(9)], .002, rubber)
+    for end in (link.data.splines[0].bezier_points[0], link.data.splines[0].bezier_points[-1]):
+        end.handle_left_type = end.handle_right_type = 'FREE'
+        end.handle_left.z = end.handle_right.z = end.co.z
+    box("监听表 · 面板", (-.479, -.048, z), (.177, .002, .033), rubber, .0009)
+    box("监听表 · 玻璃", (-.49, -.0495, z), (.093, .001, .021), lens, .00045)
+    axis = (0, -1, 0)
+    # Recess the headphone jack into a separate sleeve. The encoder's
+    # index belongs on the rotating cap, clear of the mounting bezel.
+    disc("监听表 · 插座", (-.552, -.049, z), .009, .004, nickel, axis, .004, .0007, 6)
+    disc("监听表 · 插孔", (-.552, -.053, z), .006, .002, alloy, axis, .0035, .0003)
+    disc("监听表 · 刻盘", (-.417, -.049, z), .014, .003, nickel, axis, edge=.0006)
+    disc("监听表 · 旋钮", (-.417, -.052, z), .012, .011, alloy, axis, edge=.0013)
+    box("监听表 · 游标", (-.417, -.0631, z+.007), (.0013, .0002, .006), nickel)
+    green = finish("监听表 · 信号", (.008, .095, .058), emission=(.02, 1, .53))
+    amber = finish("监听表 · 峰值", (.15, .038, .003), emission=(1, .37, .04))
+    for side, peak in ((1, 15), (-1, 12)):
+        for i in range(18):
+            mat = green if i < 12 else amber
+            if i >= peak:
+                mat = lens
+            segment = box("监听表 · 电平", (-.529+.0046*i, -.0501, z+side*.004),
+                          (.00335, .0002, .0043), mat, .00005)
+            if i < peak:
+                indicator(segment, "监听表", (0, 1.65))
+    # A narrow strip models the integrated flux from the active segments,
+    # with no additional virtual source reflected on the reference glass.
+    glow = light("监听表 · 回光", 'AREA', (-.493, -.051, z), (-.493, -.106, 1.285), (.08, 1, .61))
+    glow.data.shape = 'RECTANGLE'
+    glow.data.size, glow.data.size_y = .064, .009
+    glow.visible_glossy = False
+    power(glow, "监听表", 0, .007)

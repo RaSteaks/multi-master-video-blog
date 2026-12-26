@@ -1,4 +1,4 @@
-import { fade } from "./monitor-geometry";
+import { clamp, fade } from "./monitor-geometry";
 
 // Rectangles use their centre in CSS pixels, relative to the pinned stage.
 export type Aperture = { x: number; y: number; width: number; height: number };
@@ -62,6 +62,13 @@ export function matchCrop(image: Size, aperture: Size, fill: number) {
   const x = aperture.width / image.width, y = aperture.height / image.height;
   const scale = geometric(Math.min(x, y), Math.max(x, y), fill);
   return { x: scale / x, y: scale / y };
+}
+
+// The last still and the live site share one screen. A straight wipe, like
+// the display's own comparison mode, keeps them apart: one side of the line
+// is the lab, the other the desk. Snap to a pixel so the halves always meet.
+export function wipeEdge(width: number, t: number) {
+  return Math.round(width * clamp((t - .34) / .32));
 }
 
 export function paperPose(count: number, index: number, selected: number | null, narrow: boolean) {

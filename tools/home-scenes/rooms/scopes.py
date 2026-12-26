@@ -61,7 +61,25 @@ def displays():
         nodes[bottom+11:bottom+16, left+13:left+43] = (.451,.531,.594)
     nodes[101:183, 18:96] = (.32, .42, .48)
     nodes[110:172, 25:89] = log[20:268:4, ::8]
-    return {"WFM": waveform, "VEC": scope, "NODE": nodes, "LOG": log, "OUT": rgb}
+    # The five wide LCDs share a blue menu strip and four encoder readouts.
+    # Keep the scope thumbnails at their native aspect ratio inside the strip.
+    signals = {"LOG": log, "OUT": rgb}
+    for key, preview, values in (
+        ("WINDOW", log, (.21, .57, .32, .74)),
+        ("WFM", waveform, (.47, .52, .49, .55)),
+        ("VEC", scope, (.53, .41, .65, .59)),
+        ("NODE", nodes, (.67, .46, .56, .71)),
+        ("SIZING", rgb, (.45, .5, .53, .39)),
+    ):
+        panel = np.full((144, 522, 3), (.014, .064, .137))
+        panel[100:] = np.linspace((.023, .55, 1), (.012, .194, .684), 44)[:, None, :]
+        panel[2:98, :171] = preview[::3, ::3]
+        for i, value in enumerate(values):
+            left = 179+i*86
+            panel[21:31, left:left+76] = (.053, .214, .357)
+            panel[21:31, left:left+int(76*value)] = (.111, .784, 1)
+        signals[key] = panel
+    return signals
 
 
 def display(key, pixels, location, width, height):

@@ -450,7 +450,10 @@ readout controls and the em-relative station signs use the `support*` radii.
   the home screen reveals the gallery. Each following room stays pinned over its
   predecessor while the camera follows a work. The gallery mount, cinema screen,
   newspaper and monitor are the reference rectangles. Their images dissolve
-  in a common crop. With no cover the camera follows the physical surface.
+  in a common crop. The laboratory is the exception: a 3px #FFBC7A line wipes
+  it in from left to right while the camera is closest, over the still and the
+  desk alike, so a live site never ghosts through a photograph.
+  With no cover the camera follows the physical surface.
   Plate anchors and depth come from `public/home/scenes.json`. The film list
   leaves room for the grading console. The monitor opens onto the studio
   before the WebGL handoff. Only the room at rest accepts input.
@@ -463,6 +466,8 @@ readout controls and the em-relative station signs use the `support*` radii.
   article copy. The coverless layout uses a larger headline and a drop cap.
   A single issue opens directly. With several issues, choose one to fan out
   the pile and centre that issue, then open it from the sheet or 阅读全文.
+  A mouse over a rear issue draws it aside and raises it above the others
+  without choosing it. An issue that slides beneath a resting pointer stays back.
   Arrows and horizontal swipes change issues, Escape closes the fan. Back
   restores the chosen issue and reading position. On a phone the fourth
   masthead peeks above the others to leave all four targets reachable.

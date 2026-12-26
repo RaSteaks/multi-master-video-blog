@@ -233,7 +233,7 @@ function mountEnvironment(convertUnits) {
           input.select();
         });
         reveal.hidden = true;
-        label.after(element("p", "field-help", "保存前请将新令牌复制到安全位置。主站添加节点时需要此令牌。"));
+        label.after(element("p", "field-help", "保存后令牌将隐藏。托管节点启动后可生成一次性配对码，无需复制长期令牌。"));
         controls.append(generate, reveal);
       }
     } else if (choices) {
@@ -443,6 +443,8 @@ function mountEnvironment(convertUnits) {
     const target = event.target.closest("[data-configure]");
     if (!target || loading) return;
     const file = target.dataset.configure;
+    const requestedOrigin = target.dataset.origin;
+    const direct = target.dataset.direct;
     if (changes.size && data?.source.file !== file && !await confirmAction("切换文件会丢弃未保存的编辑。", "放弃改动")) return;
     center.open = true;
     if (data?.source.file !== file) {
@@ -450,20 +452,32 @@ function mountEnvironment(convertUnits) {
       await load();
     }
     if (data?.source.file !== file) return;
-    el("Search").value = file === "api" ? "VIDEO_WORKER_ORIGINS" : "";
+    const key = direct ? "VIDEO_WORKER_DIRECT_ORIGINS" : "VIDEO_WORKER_ORIGINS";
+    el("Search").value = file === "api" ? key : "";
     filter();
     await view("fields");
     // Pre-fill a draft only. Keep unrelated allowed addresses and require
     // the same preview, save and API restart as a manual setting change.
     const worker = state?.services.find(item => item.id === "worker");
-    const input = document.getElementById("field-VIDEO_WORKER_ORIGINS");
-    if (file === "api" && worker?.healthy && worker.origin?.startsWith("http://")
-        && input?.type === "text" && !input.disabled && !changes.has("VIDEO_WORKER_ORIGINS")) {
+    const input = document.getElementById("field-" + key);
+    const origin = requestedOrigin || (worker?.healthy && worker.origin?.startsWith("http://") ? worker.origin : "");
+    if (file === "api" && direct && input?.type === "text" && !input.disabled) {
+      const mappings = input.value.split(",").map(value => value.trim()).filter(value =>
+        value && URL.parse(value.split("=")[0].trim())?.origin !== direct);
+      const ingress = target.dataset.ingress;
+      if (ingress) mappings.push(direct === ingress ? direct : direct + "=" + ingress);
+      input.value = mappings.join(",");
+      input.dispatchEvent(new Event("input"));
+      note("已更新直收地址草稿。请核对所有映射，预览改动并保存应用，新上传会使用更新后的路径。");
+    } else if (file === "api" && origin && input?.type === "text" && !input.disabled &&
+        (requestedOrigin || !changes.has("VIDEO_WORKER_ORIGINS"))) {
       const addresses = input.value.split(",").map(address => address.trim()).filter(Boolean);
-      if (!addresses.includes(worker.origin)) {
-        input.value = [...addresses, worker.origin].join(",");
+      if (!addresses.some(value => URL.parse(value)?.origin === origin)) {
+        input.value = [...addresses, origin].join(",");
         input.dispatchEvent(new Event("input"));
-        note("已填入本机地址。请预览改动并保存应用，API 重启后可在节点卡片上配对。");
+        note("已填入节点地址。请预览改动并保存应用，API 重启后返回“视频节点连接”配对。");
+      } else if (requestedOrigin) {
+        note("地址已在配置中。如尚未生效，请保存改动并重启 API，再刷新连接。");
       }
     }
     center.scrollIntoView({ block: "start" });

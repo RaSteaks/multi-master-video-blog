@@ -2,7 +2,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const sharp = require("sharp");
-const { home, rooms, composite, fileFor } = require("./encode.cjs");
+const { home, rooms, composite, fileFor, plates } = require("./encode.cjs");
 
 const scenes = JSON.parse(fs.readFileSync(path.join(home, "scenes.json"), "utf8"));
 const out = path.join(__dirname, "review");
@@ -156,12 +156,86 @@ async function seamSheet() {
   console.log("journal-lab-seam", width, 824);
 }
 
+// Coordinates in the unscaled 2560 plate. Use identical codecs on both
+// sides, including the independent foreground and shaft alpha passes.
+const details = {
+  gallery: {
+    P5: [837, 292, 530, 220],
+    G1: [1490, 818, 248, 158], G2: [1110, 0, 338, 191], G3: [811, 311, 388, 287], G4: [2280, 195, 280, 947],
+  },
+  cinema: {
+    P2: [1840, 388, 422, 821], P7: [417, 245, 809, 438], P10: [653, 896, 696, 404],
+    C1: [1825, 384, 410, 785], C2: [0, 1090, 819, 350], C3: [0, 134, 417, 341],
+    C4: [908, 606, 747, 244], C5: [490, 271, 615, 359], C6: [1937, 404, 465, 412],
+    "C6-fuses": [0, 771, 293, 232], "C6-pivot": [325, 533, 317, 281], "C6-pen": [600, 839, 307, 188],
+    C7: [373, 291, 339, 478], "C-curtain": [2090, 151, 300, 983],
+  },
+  journal: {
+    P4: [60, 1024, 300, 300], P8: [0, 762, 442, 645],
+    J1: [2086, 210, 437, 382], J2: [2073, 128, 454, 842], J3: [0, 948, 446, 457],
+    J4: [2020, 875, 540, 565], J5: [2320, 378, 240, 581], J6: [0, 120, 410, 554],
+  },
+  lab: {
+    P1: [716, 859, 575, 387],
+    L1: [453, 927, 566, 295], L2: [426, 892, 765, 395], "L2-power": [1913, 897, 641, 409],
+    L3: [909, 136, 492, 298],
+  },
+  studio: {
+    P6: [1487, 0, 808, 541], P9: [611, 759, 551, 620],
+    S1: [1262, 660, 672, 239], S2: [1777, 563, 432, 321], S3: [622, 755, 512, 614],
+    "S3-desk": [1218, 710, 595, 247], S4: [891, 158, 544, 468], "S4-prints": [1264, 112, 740, 375],
+    S5: [1245, 404, 737, 441], S6: [587, 433, 625, 439], S7: [1500, 791, 777, 636],
+    "S7-lamp": [1995, 366, 565, 536], S8: [880, 101, 467, 522], S9: [791, 561, 430, 363],
+  },
+};
+
+async function physicsPairs(room, index) {
+  const scene = scenes[room];
+  const dir = path.join(out, "physics", "0" + index + "-" + room);
+  fs.mkdirSync(dir, { recursive: true });
+  const source = path.resolve(__dirname, "../../apps/web/public");
+  const format = "webp";
+  const state = scene.states.at(-1);
+  const [back, ...over] = plates(scene, state).map(key => path.join(source, scene.files[key][2560][format].path));
+  const before = await sharp(back).composite(over.map(input => ({ input }))).png().toBuffer();
+  const after = await composite(scene, state, 2560, format).png().toBuffer();
+  fs.writeFileSync(path.join(dir, "before.png"), before);
+  fs.writeFileSync(path.join(dir, "after.png"), after);
+
+  async function pair(id, [x, y, w, h], sources, labels) {
+    const panels = [];
+    for (const [i, image] of sources.entries()) {
+      const left = i * (2*w+6);
+      const crop = await sharp(image).extract({ left: x, top: y, width: w, height: h }).resize(2*w).png().toBuffer();
+      const title = id + "    /    " + labels[i] + "    /    2×";
+      panels.push({ input: text(title, 20, i ? "#f6c27c" : "#d0d6de", 2*w-30), top: 13, left: left+15 });
+      panels.push({ input: crop, left, top: 54 });
+    }
+    await sharp({ create: { width: w*4+6, height: h*2+54, channels: 3, background: backdrop } })
+      .composite(panels).png().toFile(path.join(dir, id + ".png"));
+  }
+  for (const [id, rect] of Object.entries(details[room])) {
+    await pair(id, rect, [before, after], ["BEFORE", "AFTER"]);
+  }
+  const trial = path.join(__dirname, "build/physics/insert");
+  if (room === "journal" && fs.existsSync(trial)) {
+    // Same settings and exposure on both sides of the paper insert trial.
+    await pair("P3", details.journal.J2, ["bare.png", "paper.png"].map(name => path.join(trial, name)),
+      ["BARE WOOD", "PAPER INSERT"]);
+  }
+}
+
 async function run() {
   fs.mkdirSync(out, { recursive: true });
-  const selected = process.argv.length > 2 ? process.argv.slice(2) : rooms;
+  const args = process.argv.slice(2);
+  const physics = args.includes("--physics");
+  if (physics && process.env.HOME_SCENES_STAGE !== "1") throw new Error("Use the staging tree for --physics");
+  const requested = args.filter(arg => arg !== "--physics");
+  const selected = requested.length ? requested : rooms;
   for (const room of selected) {
     if (!rooms.includes(room)) throw new Error("Unknown room " + room);
     await sheet(room, rooms.indexOf(room)+1);
+    if (physics) await physicsPairs(room, rooms.indexOf(room)+1);
   }
   if (selected.includes("journal") || selected.includes("lab")) await seamSheet();
 }

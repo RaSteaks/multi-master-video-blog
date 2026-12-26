@@ -9,6 +9,8 @@ export type VideoUploadSession<T = unknown> = {
   state: "receiving" | "queued" | "processing" | "completed" | "failed" | "interrupted" | "canceled";
   phase: string;
   canRetryProcessing?: boolean;
+  deliveryReview?: "required" | "releasing" | "released";
+  offsetsUnavailable?: boolean;
   expiresAt: number;
   chunkBytes: number;
   fields: Record<string, string>;
@@ -118,6 +120,47 @@ export function uploadDelay(ms: number, signal: AbortSignal) {
 export const isRetryableVideoUploadError = (error: unknown) => error instanceof VideoUploadError &&
   [0, 408, 409, 429, 500, 502, 503, 504].includes(error.status);
 
+type ChunkReceipt = { offset: number; chunks: string[]; chunkBytes: number };
+type DirectGrant = { url: string; token: string; challenge: string; expiresAt: number };
+type DirectChunk = { chunk: Blob; offset: number; checksum: string };
+
+// A worker gets only the short-lived write grant. Never forward the blog
+// session, CSRF header, upload token, referrer or a redirect to another host.
+function directRequest(grant: DirectGrant, index: number, signal: AbortSignal): Promise<ChunkReceipt>;
+function directRequest(grant: DirectGrant, index: number, signal: AbortSignal, part: DirectChunk): Promise<{ offset: number }>;
+async function directRequest(grant: DirectGrant, index: number, signal: AbortSignal, part?: DirectChunk) {
+  let response: Response;
+  try {
+    const headers = new Headers({ Authorization: "Bearer " + grant.token });
+    if (part) {
+      headers.set("Content-Type", "application/octet-stream");
+      headers.set("Upload-Offset", String(part.offset));
+      headers.set("Upload-Checksum", part.checksum);
+    }
+    response = await fetch(grant.url + "/" + index, {
+      method: part ? "PATCH" : "GET", headers, body: part?.chunk, credentials: "omit", redirect: "error",
+      referrerPolicy: "no-referrer", cache: "no-store", signal: withDeadline(signal, part ? 300_000 : 20_000),
+    });
+  } catch {
+    signal.throwIfAborted();
+    throw new VideoUploadError("无法直连处理节点，请检查上传地址、HTTPS 和网络。 / Direct upload unavailable.");
+  }
+  // A lost worker process also loses its short-lived grants. Renew via
+  // the primary, independent of the author's login state.
+  if (response.status === 401 || response.status === 403) throw new VideoUploadError("Renew upload grant", 409);
+  if (!response.ok) throw new VideoUploadError("Direct upload HTTP " + response.status, response.status);
+  const result: Partial<ChunkReceipt> & { challenge?: string } = await response.json().catch(() => ({}));
+  if (typeof result?.offset !== "number" || !Number.isSafeInteger(result.offset) || result.offset < 0) {
+    throw new VideoUploadError("Invalid worker receipt", 502);
+  }
+  if (part) return { offset: result.offset };
+  // Confirm the browser route terminates at the worker selected by the
+  // primary before uploading any source bytes, including after a renewal.
+  if (result.challenge !== grant.challenge) throw new VideoUploadError("直收地址与所选节点不匹配。 / Worker mismatch.", 422);
+  if (!Array.isArray(result.chunks) || typeof result.chunkBytes !== "number") throw new VideoUploadError("Invalid worker receipt", 502);
+  return { offset: result.offset, chunks: result.chunks, chunkBytes: result.chunkBytes };
+}
+
 function sendChunk(id: string, index: number, offset: number, chunk: Blob, checksum: string,
   token: string, signal: AbortSignal, onBytes: (bytes: number) => void) {
   return new Promise<void>((resolve, reject) => {
@@ -159,25 +202,43 @@ export async function transferVideoUpload<T>(initial: VideoUploadSession<T>, sou
   const session = initial;
   const total = session.files.reduce((sum, file) => sum + file.size, 0);
   let confirmed = session.files.reduce((sum, file) => sum + file.offset, 0);
+  const direct = session.fields.uploadPath === "direct";
+  const roots: string[] = [];
+  let grant: DirectGrant | undefined;
   for (let index = 0; index < session.files.length; index++) {
     const source = sources[index], file = session.files[index];
     if (!source) throw new VideoUploadError(`Missing original file: ${file.name}`, 400);
+    // Covers stay with the primary. The node numbers only media files.
+    const toNode = direct && file.field !== "cover";
+    const hashes: string[] = [];
     let verified = 0, attempts = 0, reconcile = true;
     while (true) {
       signal.throwIfAborted();
       try {
+        if (toNode && !grant) {
+          grant = await uploadRequest<DirectGrant>(session.id, token, signal, "POST", "/direct", {});
+          reconcile = true;
+        }
+        const destination = toNode ? grant : undefined;
         // Validate all confirmed prefix hashes on re-selection, including same-name changed files.
         if (reconcile) {
-          const receipt = await uploadRequest<{ offset: number; chunks: string[]; chunkBytes: number }>(
-            session.id, token, signal, "GET", `/files/${index}`);
+          const receipt = destination ? await directRequest(destination, roots.length, signal)
+            : await uploadRequest<ChunkReceipt>(session.id, token, signal, "GET", `/files/${index}`);
+          if (receipt.chunkBytes !== session.chunkBytes || receipt.offset > file.size ||
+              (receipt.offset !== file.size && receipt.offset % session.chunkBytes !== 0) ||
+              !Array.isArray(receipt.chunks) || receipt.chunks.length !== Math.ceil(receipt.offset / session.chunkBytes)) {
+            throw new VideoUploadError("Invalid confirmed file range", 422);
+          }
           if (receipt.offset < verified) throw new VideoUploadError("Server upload offset moved backwards", 409);
           while (verified < receipt.offset) {
             signal.throwIfAborted();
             onProgress({ confirmed, total, bytesPerSecond: 0, fileName: file.name, activity: "verifying" });
             const end = Math.min(verified + receipt.chunkBytes, source.size);
-            if (await sha256(source.slice(verified, end)) !== receipt.chunks[Math.floor(verified / receipt.chunkBytes)]) {
+            const digest = await sha256(source.slice(verified, end));
+            if (digest !== receipt.chunks[Math.floor(verified / receipt.chunkBytes)]) {
               throw new VideoUploadError(`文件内容已改变 / File contents changed: ${file.name}`, 422);
             }
+            if (toNode) hashes.push(digest);
             verified = end;
           }
           confirmed += receipt.offset - file.offset; file.offset = receipt.offset;
@@ -186,10 +247,16 @@ export async function transferVideoUpload<T>(initial: VideoUploadSession<T>, sou
         if (file.offset === file.size) break;
         const chunk = source.slice(file.offset, Math.min(file.size, file.offset + session.chunkBytes));
         const checksum = await sha256(chunk), started = performance.now();
-        await sendChunk(session.id, index, file.offset, chunk, checksum, token, signal, bytes => {
-          onProgress({ confirmed, total, bytesPerSecond: bytes / Math.max(0.1, (performance.now() - started) / 1000),
-            fileName: file.name, activity: "uploading" });
-        });
+        if (destination) {
+          const ack = await directRequest(destination, roots.length, signal, { offset: file.offset, chunk, checksum });
+          if (ack.offset !== file.offset + chunk.size) throw new VideoUploadError("Invalid chunk acknowledgement", 409);
+          hashes.push(checksum);
+        } else {
+          await sendChunk(session.id, index, file.offset, chunk, checksum, token, signal, bytes => {
+            onProgress({ confirmed, total, bytesPerSecond: bytes / Math.max(0.1, (performance.now() - started) / 1000),
+              fileName: file.name, activity: "uploading" });
+          });
+        }
         confirmed += chunk.size; file.offset += chunk.size; verified = file.offset; attempts = 0;
         onProgress({ confirmed, total, bytesPerSecond: chunk.size / Math.max(0.1, (performance.now() - started) / 1000),
           fileName: file.name, activity: "uploading" });
@@ -197,15 +264,17 @@ export async function transferVideoUpload<T>(initial: VideoUploadSession<T>, sou
         signal.throwIfAborted();
         if (!isRetryableVideoUploadError(error) || attempts++ >= 5) throw error;
         reconcile = true;
+        if (toNode) grant = undefined;
         onProgress({ confirmed, total, bytesPerSecond: 0, fileName: file.name, activity: "retrying" });
         await uploadDelay(Math.max((error as VideoUploadError).retryAfter,
           Math.min(30_000, 1000 * 2 ** (attempts - 1)) + Math.random() * 400), signal);
       }
     }
+    if (toNode) roots.push(await sha256(new Blob(hashes)));
   }
   // Completing a session is idempotent, including a lost 202 response.
   for (let attempt = 0; ; attempt++) {
-    try { return await uploadRequest<VideoUploadSession<T>>(session.id, token, signal, "POST", "/complete"); }
+    try { return await uploadRequest<VideoUploadSession<T>>(session.id, token, signal, "POST", "/complete", direct ? { roots } : undefined); }
     catch (error) {
       signal.throwIfAborted();
       if (!isRetryableVideoUploadError(error) || attempt >= 5) throw error;

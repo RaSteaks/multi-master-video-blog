@@ -7,6 +7,18 @@
   .laboratory { --rest: 130svh; --stay: 44svh; --leave: 100svh; }
 }
 
+/* The line between the two rooms while the lab is wiped in. */
+.laboratory [data-wipe]::after {
+  content: "";
+  position: absolute;
+  z-index: 3;
+  inset: 0 auto 0 -3px;
+  width: 3px;
+  background: #ffbc7a;
+  transform: translateX(var(--wipe));
+  pointer-events: none;
+}
+
 .bench {
   position: absolute;
   inset: 0;

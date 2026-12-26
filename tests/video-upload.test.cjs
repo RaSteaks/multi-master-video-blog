@@ -73,6 +73,20 @@ test("remote packages reject non-portable references before receiving bytes, wit
   assert.equal((await store.create(crypto.randomUUID(), input)).state, "receiving");
 });
 
+test("HLS admission preserves Unicode directory names and rejects aliases before receiving any bytes", async t => {
+  const { store } = await fixture(t);
+  const media = name => ({ ...manifest(name).files[0], field: "masterPackage" });
+  const fields = { sourceKind: "hls_package" };
+  const names = ["作品/母版/master.m3u8", "作品/母版/720p/media.m3u8", "作品/母版/720p/片 1.m4s"];
+  for (const bad of ["作品/母版/720p", "作品/母版/720p/MEDIA.m3u8", "作品/母版/720P/key.bin",
+    "作品/母版/CON.mp4", "作品/母版/../segment.ts"]) {
+    await assert.rejects(store.create(crypto.randomUUID(), { fields, files: [...names, bad].map(media) }), { statusCode: 400 });
+  }
+  assert.equal(store.snapshot().sessions, 0);
+  const session = await store.create(crypto.randomUUID(), { fields, files: names.map(media) });
+  assert.deepEqual(session.files.map(item => item.name), names);
+});
+
 test("checksums, exact chunk boundaries and duplicate offsets cannot corrupt confirmed bytes", async t => {
   const { store, config } = await fixture(t);
   const id = crypto.randomUUID(); await store.create(id, manifest());
@@ -124,6 +138,18 @@ test("restart resumes confirmed chunks and removes an uncommitted tail before ap
   await f.store.append(id, 0, request(bytes.subarray(4, 8), 4));
   await f.store.append(id, 0, request(bytes.subarray(8), 8));
   assert.deepEqual(await fs.readFile(path.join(f.config.root, id, "0.bin")), bytes);
+});
+
+test("a missing confirmed prefix cannot be silently zero-filled while resuming", async t => {
+  const f = await fixture(t);
+  const id = crypto.randomUUID();
+  await f.store.create(id, manifest());
+  await f.store.append(id, 0, request(bytes.subarray(0, 4), 0));
+  const file = path.join(f.config.root, id, "0.bin");
+  await fs.truncate(file, 2);
+  await assert.rejects(f.store.append(id, 0, request(bytes.subarray(4, 8), 4)), /prefix is missing/);
+  assert.equal(f.store.receipts(id, 0).offset, 4);
+  assert.deepEqual(await fs.readFile(file), bytes.subarray(0, 2));
 });
 
 test("queued jobs survive restart; repeated completion does not repeat publishing", async t => {
@@ -539,4 +565,203 @@ test("separate worker queues overlap but keep each project and each processor se
   } finally { clearTimeout(timeout); gate.resolve(); await running; }
   await f.store.drain();
   assert.deepEqual(entered.slice().sort(), ["a1", "a2", "b1", "b2", "home"]);
+});
+
+test("direct upload pins its route, keeps covers local and retries a lost ACK without replaying publication", async t => {
+  const id = crypto.randomUUID(), processor = crypto.randomUUID();
+  const token = crypto.randomUUID();
+  const receipt = crypto.randomUUID();
+  const input = manifest();
+  Object.assign(input.fields, { processingServerId: processor, uploadPath: "direct" });
+  input.files.unshift({ field: "cover", size: 4, fingerprint: hash("jpeg"), name: "cover.jpg" });
+  let publishes = 0, releases = 0, ready = false;
+  const f = await fixture(t, {
+    canProcess: () => ready,
+    directUploads: {
+      grant: async () => ({ token }), offsets: async () => [4],
+      async seal(session, roots) { assert.deepEqual(roots, [hash("video")]); },
+      async release(session) {
+        releases++;
+        assert.equal(session.direct.receipt, receipt);
+        assert.equal(session.state, "completed");
+        const stored = JSON.parse(await fs.readFile(path.join(f.config.root, id, "session.json"), "utf8"));
+        assert.equal(stored.result.project.id, 27);
+        if (releases === 1) throw new Error("test: acknowledgement lost");
+      }
+    },
+    async processUpload(parsed, checkpoint) {
+      assert.deepEqual(parsed.direct.roots, [hash("video")]);
+      assert.equal(parsed.direct.originals.length, 1);
+      assert.equal(parsed.direct.originals[0].field, "video");
+      assert.equal(await fs.readFile(parsed.files.cover.tempPath, "utf8"), "jpeg");
+      await assert.rejects(fs.stat(parsed.file.tempPath), { code: "ENOENT" });
+      await checkpoint("remote_processing");
+      await checkpoint("verifying_delivery", undefined, undefined, receipt);
+      await checkpoint("publishing");
+      publishes++;
+      return { storage: "local", project: { id: 27 } };
+    }
+  });
+  await f.store.create(id, input);
+  const grant = await f.store.directGrant(id, "https://blog.example");
+  assert.ok(grant.token === token);
+  assert.ok(!(await fs.readFile(path.join(f.config.root, id, "session.json"), "utf8")).includes(token));
+  await assert.rejects(f.store.create(id, manifest()), { statusCode: 409 });
+  await assert.rejects(f.store.append(id, 1, request(bytes.subarray(0, 4), 0)), { statusCode: 409 });
+  assert.equal((await f.store.progress(id)).files[1].offset, 4);
+  await assert.rejects(f.store.complete(id, [hash("video")]), { statusCode: 409 });
+  await f.store.append(id, 0, request(Buffer.from("jpeg"), 0));
+  await assert.rejects(f.store.complete(id, []), { statusCode: 400 });
+  await f.store.complete(id, [hash("video")]);
+  await f.restart();
+  ready = true;
+  await f.store.drain();
+  assert.equal(f.store.status(id).state, "completed");
+  assert.equal(f.store.workerInUse(processor), true);
+  assert.equal(publishes, 1);
+  assert.equal(releases, 1);
+  await f.restart();
+  for (let i = 0; i < 70 && f.store.workerInUse(processor); i++) await new Promise(resolve => setTimeout(resolve, 100));
+  assert.equal(f.store.workerInUse(processor), false);
+  assert.equal(releases, 2);
+  assert.equal(publishes, 1);
+  assert.throws(() => f.store.receipts(id, 1), { statusCode: 409 });
+  assert.deepEqual(f.store.receipts(id, 0).chunks, [hash("jpeg")]);
+  assert.equal((await f.store.complete(id)).result.project.id, 27);
+  await assert.rejects(f.store.retryProcessing(id), { statusCode: 409 });
+});
+
+test("unconfirmed direct cancellations and publication ambiguity preserve the node's only copy", async t => {
+  const id = crypto.randomUUID(), processor = crypto.randomUUID();
+  const input = manifest();
+  Object.assign(input.fields, { processingServerId: processor, uploadPath: "direct" });
+  let time = 0, ready = false, cancellations = 0, releases = 0;
+  const f = await fixture(t, {
+    canProcess: () => ready, now: () => time, ttlMs: 10,
+    directUploads: {
+      async cancel() { cancellations++; throw new Error("node offline"); },
+      async release() { releases++; },
+      async seal() {}
+    },
+    async processUpload(parsed, checkpoint) {
+      await checkpoint("verifying_delivery", undefined, undefined, crypto.randomUUID());
+      await checkpoint("publishing");
+      throw new Error("uncertain CMS write");
+    }
+  });
+  await f.store.create(id, input);
+  await assert.rejects(f.store.cancel(id), /offline/);
+  await f.store.complete(id, [hash("video")]);
+  ready = true;
+  await f.store.drain();
+  time = 100;
+  await f.restart();
+  assert.equal(f.store.status(id).state, "interrupted");
+  await assert.rejects(f.store.cancel(id), { statusCode: 409 });
+  await assert.rejects(f.store.retryProcessing(id), { statusCode: 409 });
+  assert.equal(f.store.workerInUse(processor), true);
+  assert.deepEqual([cancellations, releases], [1, 0]);
+  assert.equal(f.store.status(id).deliveryReview, "required");
+  await assert.rejects(f.store.reviewDelivery(id, { checkedPublication: true }), { statusCode: 400 });
+  assert.equal(releases, 0);
+  const resolution = await f.store.reviewDelivery(id, { checkedPublication: true, archivedOriginals: true });
+  assert.equal(resolution.state, "interrupted");
+  assert.equal(resolution.deliveryReview, "released");
+  assert.equal(f.store.workerInUse(processor), false);
+  assert.equal(f.store.taskSummaries().length, 0);
+  await f.restart();
+  assert.equal((await f.store.reviewDelivery(id, {})).deliveryReview, "released");
+  await assert.rejects(f.store.retryProcessing(id), { statusCode: 409 });
+  assert.equal(releases, 1);
+});
+
+test("partial OSS publication queues confirmed cleanup separately and survives a lost manual release ACK", async t => {
+  const id = crypto.randomUUID(), processor = crypto.randomUUID(), receipt = crypto.randomUUID();
+  const input = manifest();
+  Object.assign(input.fields, { processingServerId: processor, uploadPath: "direct", storageTargetId: "oss" });
+  const publications = [[{ relative: "clip/source.mov", sha256: hash("video"), size: 5 }]];
+  let ready = false, time = 0, published = 0, releases = 0, queued = 0;
+  const f = await fixture(t, {
+    maxSessions: 1, now: () => time, ttlMs: 10, canProcess: () => ready,
+    directUploads: {
+      async seal() {},
+      async release(session) {
+        assert.equal(session.direct.receipt, receipt);
+        assert.equal(session.reviewedAt, 100);
+        if (++releases === 1) throw new Error("simulated lost acknowledgement");
+      }
+    },
+    async completeStorage(stored, job) {
+      queued++;
+      assert.equal(job, id);
+      assert.deepEqual(stored, publications);
+      return false;
+    },
+    async processUpload(parsed, checkpoint) {
+      published++;
+      await fs.mkdir(parsed.direct.directory);
+      await fs.writeFile(path.join(parsed.direct.directory, "0"), "video");
+      await checkpoint("verifying_delivery", undefined, undefined, receipt);
+      await checkpoint("publishing");
+      const result = { storage: "oss", project: { id: 4 }, sourcesRetained: true, companionSdr: { status: "failed" } };
+      await checkpoint("stored", result, publications);
+      return result;
+    }
+  });
+  const confirmed = { checkedPublication: true, archivedOriginals: true };
+  await f.store.create(id, input);
+  await assert.rejects(f.store.reviewDelivery(id, confirmed), { statusCode: 409 });
+  await f.store.complete(id, [hash("video")]);
+  ready = true;
+  await f.store.drain();
+  assert.equal(f.store.taskSummaries()[0].state, "delivery_review");
+  assert.equal(queued, 1);
+  assert.equal(releases, 0);
+  time = 100;
+  await f.restart();
+  assert.equal(f.store.status(id).deliveryReview, "required");
+  await assert.rejects(f.store.create(crypto.randomUUID(), input), { statusCode: 503 });
+  await assert.rejects(f.store.reviewDelivery(id, { archivedOriginals: true }), { statusCode: 400 });
+  assert.equal((await f.store.reviewDelivery(id, confirmed)).deliveryReview, "releasing");
+  const original = path.join(f.config.root, id, "delivery/0");
+  assert.equal(await fs.readFile(original, "utf8"), "video");
+  await f.restart();
+  for (let i = 0; i < 75 && f.store.workerInUse(processor); i++) await new Promise(resolve => setTimeout(resolve, 100));
+  const reviewed = f.store.status(id);
+  assert.equal(reviewed.deliveryReview, "released");
+  assert.equal(reviewed.result.companionSdr.status, "failed");
+  assert.equal(reviewed.result.sourcesRetained, false);
+  assert.equal(f.store.workerInUse(processor), false);
+  assert.deepEqual([published, queued, releases], [1, 1, 2]);
+  await assert.rejects(fs.stat(original), { code: "ENOENT" });
+  assert.equal((await f.store.create(crypto.randomUUID(), input)).state, "receiving");
+});
+
+test("the primary retires only empty, expired direct reservations confirmed by the node", async t => {
+  const empty = crypto.randomUUID(), partial = crypto.randomUUID(), offline = crypto.randomUUID();
+  const input = manifest();
+  Object.assign(input.fields, { processingServerId: crypto.randomUUID(), uploadPath: "direct" });
+  let time = 0;
+  const f = await fixture(t, {
+    now: () => time, ttlMs: 100,
+    directUploads: {
+      async expireEmpty(session) {
+        if (session.id === offline) throw new Error("worker temporarily unavailable");
+        return session.id === empty;
+      },
+      async offsets(session) {
+        if (session.id === offline) throw Object.assign(new Error("offline"), { statusCode: 502 });
+        return [4];
+      }
+    }
+  });
+  for (const id of [empty, partial, offline]) await f.store.create(id, input);
+  time = 101;
+  for (let i = 0; i < 75 && f.store.status(offline).expiresAt <= time; i++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.throws(() => f.store.status(empty), { statusCode: 404 });
+  assert.equal(f.store.status(partial).state, "receiving");
+  assert.equal((await f.store.progress(partial)).files[0].offset, 4);
+  assert.equal((await f.store.progress(offline)).offsetsUnavailable, true);
 });

@@ -7,6 +7,7 @@ import {
 } from "react";
 import { HOME_LIMITS } from "../../../../shared/home-curation.cjs";
 import type { ContactFrame } from "@/lib/contact-sheet";
+import { cssRgb, reflectedSrgb } from "@/lib/color-math";
 import { paperPose } from "@/lib/match-cut";
 import { portfolioImage } from "@/lib/home-portfolio";
 import { readPortfolioFeed } from "@/lib/portfolio-playback";
@@ -57,33 +58,27 @@ export function WorkControls({ index, count, unit, move, children }: {
   </div>;
 }
 
-export function ambient(image: HTMLImageElement) {
-  // Downsample the SDR proxy once. The rendered alpha mask confines reflected light to the room.
-  const buffer = document.createElement("canvas");
-  buffer.width = buffer.height = 16;
-  const ctx = buffer.getContext("2d", { willReadFrequently: true });
-  if (!ctx || !image.naturalWidth) return "";
-  ctx.drawImage(image, 0, 0, 16, 16);
-  const pixels = ctx.getImageData(0, 0, 16, 16).data;
-  const sums = [0, 0, 0];
-  let weight = 0;
-  for (let i = 0; i < pixels.length; i += 4) {
-    const r = pixels[i], g = pixels[i + 1], b = pixels[i + 2];
-    const w = (12 + Math.max(r, g, b) - Math.min(r, g, b)) * pixels[i + 3];
-    weight += w;
-    sums[0] += r * w;
-    sums[1] += g * w;
-    sums[2] += b * w;
-  }
-  return weight ? `rgb(${sums.map(value => Math.round(value / weight)).join(" ")})` : "";
-}
-
-async function reflectPhoto(image: HTMLImageElement, setTone: (color: string) => void) {
-  // The responsive img may load before WebKit has pixels for drawImage.
-  // A switch or resize can replace the source while decode is in flight.
+// Decode before sampling. A change of selection or responsive source
+// while WebKit is decoding must not tint the next work.
+async function reflectArtwork(image: HTMLImageElement, opening: number[], url: string,
+  setTone: (tone: { url: string; color: string }) => void) {
   const src = image.currentSrc;
   const decoded = await image.decode().then(() => true, () => false);
-  if (image.isConnected && image.currentSrc === src) setTone(decoded ? ambient(image) : "");
+  if (!image.isConnected || image.currentSrc !== src) return;
+  const buffer = document.createElement("canvas");
+  buffer.width = buffer.height = 32;
+  const ctx = buffer.getContext("2d", { willReadFrequently: true });
+  if (!ctx || !decoded || !image.naturalWidth) return;
+  // Take sparse samples before averaging. Browser image smoothing would
+  // blend encoded channels before we can integrate them in linear light.
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(image, 0, 0, buffer.width, buffer.height);
+  const pixels = ctx.getImageData(0, 0, buffer.width, buffer.height).data;
+  // The aperture is normalized to a 16:9 plate. object-fit: contain leaves
+  // the rest of the screen or mount unlit by the selected artwork.
+  const ratio = (image.naturalWidth / image.naturalHeight) / (opening[2] * 16 / (opening[3] * 9));
+  const color = cssRgb(reflectedSrgb(pixels, Math.min(ratio, 1 / ratio)));
+  setTone({ url, color });
 }
 
 export function useWorkGestures(count: number, move: (step: number) => void) {
@@ -140,7 +135,7 @@ export function Gallery({ albums, fallback = true }: { albums: ContactFrame[]; f
   const [selection, select] = useState("");
   const [zoomed, zoom] = useState(false);
   const [picks, setPicks] = useState<Photo[] | null>(null);
-  const [tone, setTone] = useState("");
+  const [tone, setTone] = useState({ url: "", color: "" });
   const focusCenter = useRef(false);
 
   useEffect(() => {
@@ -212,7 +207,7 @@ export function Gallery({ albums, fallback = true }: { albums: ContactFrame[]; f
   const controls = { index: selected, count: photos.length, unit: "张照片", move };
   return <>
     <div ref={room} className={styles.wall} {...gestures}>
-      <ExhibitionScene room="gallery" tone={tone}>
+      <ExhibitionScene room="gallery" tone={tone.url === current?.cover ? tone.color : ""}>
         {!current && <span data-mount="" style={anchor(scenes.gallery.anchors.frame0)} />}
         {current && ([-1, 0, 1] as const).map(step => {
           const box = anchor(scenes.gallery.anchors[`frame${step}`]);
@@ -228,7 +223,7 @@ export function Gallery({ albums, fallback = true }: { albums: ContactFrame[]; f
             <img key={photo.cover} src={photo.cover} alt={photo.title} draggable={false} decoding="async"
               srcSet={step ? undefined : `${photo.cover} ${photo.key.startsWith("album-") ? 960 : 1200}w, ${photo.large} 2560w`}
               sizes={step ? undefined : "max(29vw, min(35vw, 51svh))"}
-              onLoad={step === 0 ? event => void reflectPhoto(event.currentTarget, setTone) : undefined} />
+              onLoad={step === 0 ? event => void reflectArtwork(event.currentTarget, scenes.gallery.anchors.frame0, photo.cover, setTone) : undefined} />
           </button>;
         })}
       </ExhibitionScene>
@@ -248,39 +243,52 @@ export function Gallery({ albums, fallback = true }: { albums: ContactFrame[]; f
   </>;
 }
 
+// Keep the full-size transform on a transparent wrapper so both axles
+// share the projector's principal point. Only the two ellipses need pixels.
+const reelPlates = scenes.cinema.anchors.reels.map(([x, y, rx, ry]) => ({
+  width: Math.ceil(2 * rx * scenes.cinema.size[0]),
+  height: Math.ceil(2 * ry * scenes.cinema.size[1]),
+  style: anchor([x - rx, y - ry, 2 * rx, 2 * ry]),
+}));
+
 function Reels() {
-  const ref = useRef<HTMLCanvasElement>(null);
-  const [width, height] = scenes.cinema.size;
+  const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    const canvas = ref.current!;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-    const room = canvas.closest("section")!;
-    // Draw in the uncropped projection. Erase only the two wheel ellipses'
-    // bounding boxes. The spokes stop exactly when the scroll stops.
+    const node = ref.current!;
+    const room = node.closest("section")!;
+    const contexts = Array.from(node.querySelectorAll("canvas"), canvas => canvas.getContext("2d"));
+    let previous: number | undefined;
     function paint(event?: Event) {
-      if (!ctx) return;
       const angle = event instanceof CustomEvent ? event.detail : 0;
-      for (const [cx, cy, rx, ry] of scenes.cinema.anchors.reels) {
+      if (angle === previous) return;
+      previous = angle;
+      for (const ctx of contexts) {
+        if (!ctx) continue;
+        const { width, height } = ctx.canvas;
+        ctx.clearRect(0, 0, width, height);
         ctx.save();
-        ctx.translate(cx * width, cy * height);
-        ctx.scale(rx * width, ry * height);
-        ctx.clearRect(-1, -1, 2, 2);
+        ctx.translate(width / 2, height / 2);
+        ctx.scale(width / 2, height / 2);
         ctx.rotate(angle);
         ctx.lineWidth = .068;
         ctx.strokeStyle = "#998771";
+        ctx.beginPath();
         for (let j = 0; j < 6; j++) {
           ctx.rotate(Math.PI / 3);
-          ctx.beginPath(); ctx.moveTo(.21, 0); ctx.lineTo(.93, 0); ctx.stroke();
+          ctx.moveTo(.21, 0);
+          ctx.lineTo(.93, 0);
         }
+        ctx.stroke();
         ctx.restore();
       }
     }
     paint();
     room.addEventListener("reels", paint);
     return () => room.removeEventListener("reels", paint);
-  }, [width, height]);
-  return <canvas ref={ref} width={width} height={height} aria-hidden="true" />;
+  }, []);
+  return <div className={styles.foreground} ref={ref} aria-hidden="true">
+    {reelPlates.map((plate, i) => <canvas key={i} {...plate} />)}
+  </div>;
 }
 
 export function useWorkSelection(items: Pick<Work, "href">[]) {
@@ -341,7 +349,7 @@ export function ScreeningRoom({ videos }: { videos: (Work & { formats: string })
         <div className={styles.screenAction} style={box}>
           {video && <IntentLink href={video.href} aria-label={"观看 " + video.title}>
             {video.cover && <Image key={video.cover} data-vt="cover" src={video.cover} fill alt={video.title} unoptimized
-              onLoad={event => setTone({ url: video.cover!, color: ambient(event.currentTarget) })} />}
+              onLoad={event => void reflectArtwork(event.currentTarget, scenes.cinema.anchors.screen, video.cover!, setTone)} />}
           </IntentLink>}
         </div>
       </ExhibitionScene>
@@ -370,6 +378,80 @@ export function ScreeningRoom({ videos }: { videos: (Work & { formats: string })
 
 type Issue = Work & { date: string | null; minutes: number; excerpt: string; body: string };
 
+// Bring the sheet under a mouse or pen to the top of the pile. Only a real
+// movement raises it, never a sheet that scrolls or slides in underneath.
+function useRaisedPaper(desk: RefObject<HTMLElement | null>, front: number) {
+  const [raised, setRaised] = useState<number | null>(null);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  const rest = useRef<{ x: number; y: number } | null>(null);
+  const settling = useRef(0);
+  const parked = useRef<number | null>(null);
+
+  function paperOf(target: EventTarget | null) {
+    const paper = target instanceof Element ? target.closest<HTMLElement>("[data-paper]") : null;
+    return paper && desk.current?.contains(paper) ? Number(paper.dataset.paper) : null;
+  }
+  function paperAt(at: { x: number; y: number } | null) {
+    return at && paperOf(document.elementFromPoint(at.x, at.y));
+  }
+  function raise(under: number | null) {
+    if (settling.current) return;
+    if (under !== null && under === parked.current) return;
+    parked.current = null;
+    setRaised(under);
+  }
+  const onMove = useEffectEvent((event: globalThis.PointerEvent) => {
+    if (event.pointerType === "touch") return;
+    const { clientX: x, clientY: y } = event;
+    // Browsers may repeat the last position after a scroll or a layout change.
+    if (pointer.current?.x === x && pointer.current.y === y) return;
+    pointer.current = { x, y };
+    const under = paperOf(event.target);
+    // Going out to the open desk and back is a fresh approach. A few pixels
+    // over a gap between moving sheets are not.
+    if (under === null && rest.current && Math.hypot(x - rest.current.x, y - rest.current.y) > 24) rest.current = null;
+    if (!event.buttons) raise(under);
+  });
+  // Follow the pointer across the page, so a choice made from the keyboard
+  // knows where it rests even when the desk scrolled in beneath it.
+  useEffect(() => {
+    const page = document.documentElement;
+    function leave() {
+      pointer.current = rest.current = null;
+      parked.current = null;
+      setRaised(null);
+    }
+    document.addEventListener("pointermove", onMove, { passive: true });
+    page.addEventListener("pointerleave", leave);
+    return () => {
+      document.removeEventListener("pointermove", onMove);
+      page.removeEventListener("pointerleave", leave);
+      clearTimeout(settling.current);
+      settling.current = 0;
+    };
+  }, []);
+
+  return {
+    raised: raised === front ? null : raised,
+    lower: () => setRaised(null),
+    // A choice makes the sheets trade places. Once they land, the one that slid
+    // beneath the resting pointer stays back until the pointer leaves it. A
+    // pointer that has since moved on to another sheet raises that one.
+    settle() {
+      rest.current = pointer.current;
+      clearTimeout(settling.current);
+      parked.current = null;
+      setRaised(null);
+      settling.current = window.setTimeout(() => {
+        settling.current = 0;
+        parked.current = paperAt(rest.current);
+        rest.current = null;
+        raise(paperAt(pointer.current));
+      }, 750);
+    },
+  };
+}
+
 export function ReadingDesk({ posts }: { posts: Issue[] }) {
   const desk = useRef<HTMLDivElement>(null);
   const [choice, setChoice] = useState<string | null>(null);
@@ -377,6 +459,7 @@ export function ReadingDesk({ posts }: { posts: Issue[] }) {
   const index = Math.max(0, posts.findIndex(post => post.href === choice));
   const selected = posts.length === 1 || posts[index]?.href === choice ? index : null;
   const current = posts[index];
+  const { raised, lower, settle } = useRaisedPaper(desk, index);
 
   useLayoutEffect(() => {
     const saved = history.state?.homeExhibit;
@@ -387,6 +470,7 @@ export function ReadingDesk({ posts }: { posts: Issue[] }) {
 
   function choose(next: number | null) {
     focusPaper.current = true;
+    settle();
     setChoice(next === null ? null : posts[next].href);
   }
   function move(step: number) {
@@ -404,7 +488,8 @@ export function ReadingDesk({ posts }: { posts: Issue[] }) {
     <ExhibitionScene room="journal">
       <div ref={desk} className={styles.desk} style={anchor(scenes.journal.anchors.paper)}
         data-desk={selected === null ? "stack" : "fan"}
-        onDragStart={event => event.preventDefault()} {...gestures}>
+        onDragStart={event => event.preventDefault()} {...gestures} onPointerLeave={lower}
+        onFocus={event => { if (event.target.matches(":focus-visible")) lower(); }}>
         {posts.map((post, i) => {
           const pose = paperPose(posts.length, i, selected, false);
           const mobile = paperPose(posts.length, i, selected, true);
@@ -418,7 +503,10 @@ export function ReadingDesk({ posts }: { posts: Issue[] }) {
             return `translate(${x}, ${p.y * 100}%) rotate(${p.angle}deg)`;
           }
           const active = selected === i;
-          return <article key={post.href} className={styles.paper} data-paper={i} data-selected={active} data-front={index === i} data-right={pose.x > 0}
+          // The outer box stays put while its sheet slides aside, so it takes
+          // the click (the button's own, from a keyboard, bubbles here too).
+          return <article key={post.href} onClick={active ? undefined : () => choose(i)} className={styles.paper} data-paper={i} data-selected={active} data-front={index === i} data-right={pose.x > 0}
+            data-raised={raised === i || undefined}
             style={{ "--pose": transform(pose), "--mobile-pose": transform(mobile), "--order": pose.order } as CSSProperties}>
             <div className={styles.sheet}>
               <div className={styles.print} data-illustrated={Boolean(post.cover)}>
@@ -431,7 +519,7 @@ export function ReadingDesk({ posts }: { posts: Issue[] }) {
               </div>
               {active
                 ? <IntentLink href={post.href} aria-current="true" aria-label={"阅读 " + post.title} />
-                : <button type="button" aria-label={"切换到 " + post.title} onClick={() => choose(i)} />}
+                : <button type="button" aria-label={"切换到 " + post.title} />}
             </div>
           </article>;
         })}

@@ -41,6 +41,59 @@ node "$TOOLS/review.cjs"
 - 只验收已有成品时，可直接从 `verify.cjs` 开始。它会逐张解码，检查字节数、尺寸、通道、蒙版、前景轮廓、曝光顺序、接缝色、锚点和预算，并检查监看器的机身、提手和控制区尺寸。回读后的模型写到 `build/monitor-decoded.glb`，供 Blender 3.6 导入。
 - `proof.py` 重新读取保存的五间房，核对机位、灯光组、投影和状态间的物体变换，再导回解码后的监看器核对屏幕四角。`review.cjs` 从实际发布的 AVIF 生成拼图，含相邻状态的 50% 混合、分层、标记和居中 cover 裁切。实验室校样展示 16∶9 底片与透明机身。手机实际围绕屏幕中心重新裁切，网页对位通过 `node tests/home-exhibition-browser.cjs` 验证。
 
+AVIF 保持三档质量和色度抽样，用 `effort: 7` 换取更小的分发文件。2560 档印样台保留 `effort: 5`，避免左右标题区变亮。WebP 的编码参数保持原样。回光蒙版在场景中测量。网页端对作品按线性光、透明度与画幅面积取样。
+
+### 从受力检查版复现当前五间房
+
+当前场景以本地的 `docs/blog.pre-interiors.blend` 为底稿。它是下节物理细节版换入后的主文件。各房间 `dress(scene)` 增加构件、表面与灯光，保留相机、锚点和实验室机身。单房试片直接以底稿为输入。正式建模用 `--interiors`，通过检查后写到 `docs/blog.interiors.blend`。重复生成会覆盖该派生文件，手改前请另存。
+
+```sh
+set -e
+SOURCE=docs/blog.pre-interiors.blend
+MODEL=docs/blog.interiors.blend
+"$BLENDER" -b --factory-startup -t 10 "$SOURCE" --python-exit-code 1 --python "$TOOLS/render.py" -- --room gallery --quality draft
+"$BLENDER" -b --factory-startup -t 10 "$SOURCE" --python-exit-code 1 --python "$TOOLS/render.py" -- --interiors
+"$BLENDER" -b --factory-startup -t 10 "$MODEL" --python-exit-code 1 --python "$TOOLS/physics.py"
+```
+
+用下节的暂存流程出片，将渲染、回读与验算命令中的 `docs/blog.blend` 换成 `"$MODEL"`。暂存验收通过并核对新旧构图后再换入主文件与网页资源。已有新版主文件时直接按文首流程渲染，不要重复叠加布景。手工回退时同时恢复五间房的底片和清单。
+
+### 物理细节版（五间房，上一版）
+
+本次基线是含新版调色台的 `docs/blog.pre-physics.blend`。该文件与改动前主文件已逐字节核对，保存时不轮换 `blog.blend1`。从它读取 01、02、03、05 后只替换指定部件，保留原有集合、控制台图像和透镜。04 从原有光学台按 `rooms/lab.py` 建工作台，原场景归档。下文的 `--prepare` 和 `--retake` 面向较早版本，不能用来复现这次主文件。
+
+以下命令在仓库根目录执行，沿用上面的 `BLENDER` 和 `TOOLS`。单房加 `--room` 只在内存改动。单独的 `--physics` 在确认受力和机位后会**覆盖主文件**，以后如有手工改动，先另存新文件。不要覆盖历史备份。
+
+```sh
+set -e
+SOURCE=docs/blog.pre-physics.blend
+"$BLENDER" -b --factory-startup -t 10 "$SOURCE" --python-exit-code 1 --python "$TOOLS/render.py" -- --room gallery --quality draft
+"$BLENDER" -b --factory-startup -t 10 "$SOURCE" --python-exit-code 1 --python "$TOOLS/render.py" -- --physics
+"$BLENDER" -b --factory-startup -t 10 docs/blog.blend --python-exit-code 1 --python "$TOOLS/physics.py"
+```
+
+`physics.py` 只读检查保存的网格与曲线。单房可在末尾加 `-- cinema` 等房间名。它用求值后表面相交或 0.5 mm 内的邻近关系查找支撑，检查画框共面、印刷和显示层、线径与弯曲半径、相纸穿插、64 个真孔、太阳遮挡及按设定质量计算的静态倾角。画外窗棂和遮光件仅免检支撑，仍参与遮挡。空气、浮尘和测量锚点不承重。网页动态轮辐按同轴轮缘和轴心连通。把输入换成 `docs/blog.pre-physics.blend` 可复现失败；该文件没有监看工作台，基线检查还需保留改动前的 `build/lab-monitor.blend`。两次日志在 `build/physics/blog.pre-physics-physics.log` 与 `build/physics/blog-physics.log`。
+
+暂存目录是从当前 `apps/web/public/home` 复制的完整副本，旧目录保留为 `build/staging/home.before-physics`。从头复现时先单独保存已有暂存目录，确保 `build/staging/home` 不存在，再运行 `cp -Rp apps/web/public/home "$TOOLS/build/staging/home"`。以下命令假定暂存副本已经就位，只重拍和验收，不交换目录。
+
+```sh
+set -e
+export HOME_SCENES_STAGE=1
+for room in gallery cinema journal lab studio
+do
+  "$BLENDER" -b --factory-startup -t 10 docs/blog.blend --python-exit-code 1 --python "$TOOLS/render.py" -- \
+    --room "$room" --quality final > "$TOOLS/build/$room-final.log" 2>&1
+done
+node "$TOOLS/encode.cjs"
+node "$TOOLS/verify.cjs" --physics
+"$BLENDER" -b --factory-startup -t 10 docs/blog.blend --python-exit-code 1 --python "$TOOLS/proof.py"
+"$BLENDER" -b --factory-startup -t 10 docs/blog.blend --python-exit-code 1 --python "$TOOLS/physics.py"
+node "$TOOLS/review.cjs" --physics
+unset HOME_SCENES_STAGE
+```
+
+`verify.cjs --physics` 额外与发布目录比较清单、接缝色、监看器二进制及印样台两侧页眉亮度。请在交换前运行。`review.cjs --physics` 用两边的 2560 WebP 合成同曝光整图及标号的 2 倍局部对照，放在 `review/physics/`。若保留 `build/physics/insert/{bare,paper}.png` 这两张同曝光试片，还会输出 P3 的无衬、窄纸衬对照。常规校样仍来自 AVIF。物理假设、实测数值和取舍见[场景物理细节优化](../../docs/home-scene-physics.md)。
+
 ### 只重拍已有图层
 
 已有完整成品且机位、锚点和分层不变时，可按下例复现 B2。正式重拍使用 `--only` 时会核对该房间的 `scene.json` 并更新 `seconds.json` 中相应条目。局部编码按清单内的 `房间/文件键` 指定图层，保留其余资源及 GLB。选中印样台或实验室时，审阅脚本还会生成接缝对比图 `review/journal-lab-seam.jpg`，中间两块颜色分别取印样台下缘和实验室上缘。
@@ -84,7 +137,7 @@ do
 done
 ```
 
-放映厅的 35 mm 主机位不变。`rooms/cinema.py` 从同一块 16∶9 银幕的四个顶点构造封闭的体散射四棱锥。`projector.py` 用同一条轴线定位灯箱、片门和物镜，胶片沿导轮外切线行进，每个片孔间距 4.75 mm。`console.py` 将 32° 操作面与 68° 示波屏独立安装。`scopes.py` 用 Blender 自带的 NumPy 合成黄昏画面，从该画面计算 RGB 波形密度与色差分布，另绘节点图。图像打包进主文件。机身、调色台、织物和其余放映厅材质均为程序化生成。印样台沿用备份中的胡桃木和山海小样，灯池对准底片中心，中央 70% 宽度内只允许平铺的低矮道具。
+放映厅的 35 mm 主机位不变。`rooms/cinema.py` 从同一块 16∶9 银幕的四个顶点构造封闭的体散射四棱锥。`projector.py` 用同一条轴线定位灯箱、片门和物镜，胶片沿导轮外切线行进，每个片孔间距 4.75 mm。`console.py` 参考 DaVinci Resolve Advanced Panel 的三段布局，为原机位将操作面抬至 24°，两翼各内收 10°，五块参数屏所在的显控面板倾角为 68°。控制区的中心射线检查覆盖四颗轨迹球、划像 T 杆、搜索轮和七块屏幕。`scopes.py` 用 Blender 自带的 NumPy 合成黄昏画面，从该画面计算 RGB 波形密度与色差分布，另绘节点图。图像打包进主文件。机身、调色台、织物和其余放映厅材质均为程序化生成。印样台沿用备份中的胡桃木和山海小样，灯池对准底片中心，中央 70% 宽度内只允许平铺的低矮道具。
 
 #### 同组替换
 
@@ -137,7 +190,7 @@ node "$TOOLS/verify.cjs"
 
 ### 单独重建 04 监看工作台
 
-普通渲染从已布光的 `docs/blog.blend` 读取其他房间，在内存中按 `rooms/lab.py` 创建工作台。单独运行 `--prepare --room lab` 时，新场景保存到 `build/lab-monitor.blend`，原光学台归入隐藏集合。主文件和已有备份都保留。需要手工调整时，先把这个生成文件另存，再把下面的输入改成自己的副本，避免重新生成时丢失调整。
+新版主文件已保存工作台。旧版主文件缺少工作台时，普通渲染在内存中按 `rooms/lab.py` 创建它。单独运行 `--prepare --room lab` 时，新场景保存到 `build/lab-monitor.blend`，原光学台归入隐藏集合。主文件和已有备份都保留。需要手工调整时，先把这个生成文件另存，再把下面的输入改成自己的副本，避免重新生成时丢失调整。
 
 ```sh
 "$BLENDER" -b --factory-startup -t 10 docs/blog.blend --python-exit-code 1 --python "$TOOLS/render.py" -- --prepare --room lab

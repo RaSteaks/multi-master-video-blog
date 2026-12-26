@@ -1,4 +1,25 @@
-# Inside the worker's HTTPS server block. Do not proxy this path to the public blog API.
+# Inside the worker's HTTPS server block. Replace the example networks with
+# the author's trusted LAN/VPN and the primary's address, respectively.
+# Only browser chunk operations and CORS preflight use this narrower location.
+location ^~ /v1/ingest/ {
+    allow 192.0.2.0/24;
+    deny all;
+    limit_except GET PATCH OPTIONS { deny all; }
+    client_max_body_size 1m;
+    client_body_timeout 300s;
+    proxy_http_version 1.1;
+    proxy_set_header Connection "";
+    proxy_set_header Origin $http_origin;
+    proxy_set_header Authorization $http_authorization;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
+    proxy_pass http://127.0.0.1:8061;
+}
+
+# Control, grant issuance and retrieval remain restricted to the primary.
+# Do not forward this path to the public blog API.
 location ^~ /v1/ {
     # Restrict to the primary's actual address or the private network.
     allow 192.0.2.10;

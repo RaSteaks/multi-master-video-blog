@@ -97,7 +97,7 @@ async function encode(room, stem, kind) {
   const channels = instruments ? quality.instruments : standard;
   // Chroma subsampling on the narrow signal plates otherwise shifts the
   // shared dark blue seam. Test the decoded result, including WebP fallback.
-  const labQuality = { night: [84, 84, 84], signal: [91, 91, 83] };
+  const labQuality = { night: [84, 87, 84], signal: [91, 91, 83] };
   const files = {};
   for (const [index, width] of widths.entries()) {
     const base = path.join(home, room, stem + "-" + width);
@@ -107,8 +107,11 @@ async function encode(room, stem, kind) {
     const mask = kind === "bounce";
     const kernel = morning ? sharp.kernel.mitchell : sharp.kernel.lanczos3;
     const resized = mask ? await whiteMask(image, width) : image.clone().resize({ width, kernel });
+    // Spend more time on offline AV1 mode selection at the same quality.
+    // The 2560 journal grade is pinned: effort 7 lifts both headline bands.
+    const effort = room === "journal" && width === 2560 ? 5 : 7;
     await Promise.all([
-      resized.clone().avif({ quality: channels.avif[index], effort: 5, chromaSubsampling: instruments ? "4:4:4" : "4:2:0" }).toFile(output + ".avif"),
+      resized.clone().avif({ quality: channels.avif[index], effort, chromaSubsampling: instruments ? "4:4:4" : "4:2:0" }).toFile(output + ".avif"),
       resized.clone().webp({ quality: labQuality[stem]?.[index] ?? channels.webp[index], alphaQuality: mask ? 70 : 90,
         exact: mask, effort: 5 }).toFile(output + ".webp"),
     ]);

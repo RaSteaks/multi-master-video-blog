@@ -52,7 +52,7 @@ export function UploadPageClient({ initialProjectId, initialSessionId, initialEd
       </div>
 
       <UploadVideoForm projectMode={mode} onMode={setMode} lang={lang}
-        initialProjectId={initialProjectId} initialSessionId={initialSessionId} />
+        initialProjectId={initialProjectId} initialSessionId={initialSessionId} initialEdit={initialEdit} />
     </main>
   );
 }

@@ -3,6 +3,7 @@ const path = require("node:path");
 const { spawn, execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { setTimeout: delay } = require("node:timers/promises");
+const { JOB_ID } = require("../apps/api/src/video-worker-protocol.cjs");
 const { workerControl } = require("../apps/api/src/video-worker-control.cjs");
 const { catalog, validate } = require("./manager-env-schema.cjs");
 const { windowsStartup } = require("./manager-startup.cjs");
@@ -89,7 +90,7 @@ function createWorkerManager({ root, platform, files, processEnv, readUnit, wait
       return { ...service, running, healthy: Boolean(live?.ready), pids: live ? [live.pid] : [],
         port, healthUrl: live ? origin + "/v1/health" : "等待启动", unitState: unit?.ActiveState,
         error: !live && running ? "未收到节点就绪信号，请检查日志。" : null, startup,
-        active: live?.active ?? 0, capacity: live?.capacity, tasks: live?.tasks || [],
+        lastContact: live?.lastContact, active: live?.active ?? 0, capacity: live?.capacity, tasks: live?.tasks || [],
         capabilities: live?.capabilities || lastProbe, origin: live ? origin : null };
     } catch (error) {
       return { ...service, running: false, healthy: false, unitState: "unknown", error: error.message, startup, capabilities: lastProbe };
@@ -126,6 +127,12 @@ function createWorkerManager({ root, platform, files, processEnv, readUnit, wait
     // requests. A stopped worker can be configured without touching the site.
     if (restarting) {
       const config = await settings();
+      // A save-only edit may predate an upload to the still-running node.
+      // Same-volume restarts can recover the inbox and remain supported.
+      if (live?.storageRoot && path.relative(live.storageRoot, config.VIDEO_WORKER_ROOT) &&
+          live.tasks.some(task => task.direct)) {
+        throw conflict("当前工作目录仍有未释放的直收任务。请恢复原目录或在主站先完成交付核对。");
+      }
       for (const key of ["FFMPEG_PATH", "FFPROBE_PATH", "VIDEO_WORKER_TLS_KEY", "VIDEO_WORKER_TLS_CERT"]) {
         if (!config[key]) continue;
         try { await fs.promises.access(config[key], key.startsWith("FF") ? fs.constants.X_OK : fs.constants.R_OK); }
@@ -183,35 +190,98 @@ function createWorkerManager({ root, platform, files, processEnv, readUnit, wait
     throw conflict("Video Worker 启动未通过检查，请查看节点日志与端口配置。");
   }
 
-  async function pair(apiHealthUrl, request = fetch) {
+  async function invite() {
+    const result = await workerControl(root, "invite");
+    if (!result) throw conflict("请先启动本机托管的视频节点。");
+    return { code: result.code, expiresAt: result.expiresAt };
+  }
+
+  async function localCredentials(expectedOrigin) {
     const current = await status();
     if (!current.healthy || !current.origin?.startsWith("http://")) {
-      throw conflict("请先启动同机回环节点。HTTPS 节点请在上传页按证书域名配对。");
+      throw conflict("请先启动同机回环节点。HTTPS 节点请按证书域名配对。");
     }
     const config = await settings();
-    if (current.port !== Number(config.VIDEO_WORKER_PORT || 8061)) throw conflict("端口已更改，请先重启节点。");
+    if ((expectedOrigin && expectedOrigin !== current.origin) || current.port !== Number(config.VIDEO_WORKER_PORT || 8061)) {
+      throw conflict("节点地址已变更，请先重启节点并刷新。");
+    }
+    return { name: "本机视频节点 " + current.port, origin: current.origin, token: config.VIDEO_WORKER_TOKEN };
+  }
+
+  async function connection(apiHealthUrl, input, request = fetch) {
+    // Manager only speaks to its own API. The API owns the live allowlist,
+    // outbound TLS connection and registry, including any credential exchange.
+    let method, route, body;
+    const action = input?.action;
+    if (action === "list") {
+      method = "GET";
+      route = "connections";
+    } else if (action === "local") {
+      method = "PUT";
+      route = "loopback";
+      body = { ...await localCredentials(input.origin), setDefault: input.setDefault === true };
+    } else if (action === "connect") {
+      method = "PUT";
+      route = "connect";
+      body = { name: input.name, origin: input.origin, code: input.code, token: input.token, setDefault: input.setDefault === true };
+    } else if (action === "default" && (input.id === "local" || JOB_ID.test(input.id))) {
+      method = "PUT";
+      route = "default";
+      body = { id: input.id };
+    } else if (action === "check" && JOB_ID.test(input.id)) {
+      method = "POST";
+      route = input.id + "/check";
+      body = {};
+    } else if (action === "remove" && JOB_ID.test(input.id)) {
+      method = "DELETE";
+      route = input.id;
+    } else throw conflict("请选择有效的节点操作。");
+
+    const url = new URL("/uploads/video-workers/" + route, apiHealthUrl);
+    if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") throw conflict("只允许连接本机 Upload API。");
     const api = await files.open("api");
     const upload = (!api.source.systemd && processEnv.UPLOAD_API_TOKEN) || api.parsed?.values.get("UPLOAD_API_TOKEN");
     if (!upload) throw conflict("无法读取本站上传令牌，请核对 Upload API 配置。");
-    // Both addresses come from server-owned state. No browser-supplied host,
-    // redirect or response body can receive either saved credential.
-    const url = new URL("/uploads/video-workers/loopback", apiHealthUrl);
-    if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") throw conflict("只允许连接本机 Upload API。");
-    const response = await request(url, {
-      method: "PUT", redirect: "error", signal: AbortSignal.timeout(12000),
-      headers: { Authorization: "Bearer " + upload, "Content-Type": "application/json" },
-      body: JSON.stringify({ name: "本机视频节点 " + current.port, origin: current.origin,
-        token: config.VIDEO_WORKER_TOKEN, setDefault: true })
-    }).catch(() => { throw conflict("无法连接本站 Upload API，请检查服务状态。"); });
-    if (response.ok) {
-      const result = await response.json();
-      if (result?.id && result.defaultId === result.id) return { message: "已配对本机节点并设为默认，新上传的视频将交给它处理。" };
-    } else await response.body?.cancel();
-    if (response.status === 403) throw conflict("请先点「主站连接设置」加入本机地址并保存应用，再配对。");
-    throw conflict("配对未确认，请核对 API 版本、上传令牌和正在运行的节点。HTTP " + response.status);
+    let response, result;
+    try {
+      response = await request(url, {
+        method, redirect: "error", signal: AbortSignal.timeout(18000),
+        headers: { Authorization: "Bearer " + upload, "Content-Type": "application/json" },
+        body: body && JSON.stringify(body)
+      });
+      result = await response.json();
+    } catch {
+      throw conflict("未收到本站 Upload API 的有效响应，请检查服务状态并刷新连接列表。");
+    }
+    if (!response.ok) {
+      if (response.status === 401) throw conflict("本站上传令牌与运行中的 Upload API 不一致，请检查配置。");
+      if (response.status === 403) throw conflict("此地址尚未生效。请先在主站连接设置中加入允许地址，保存并应用后再配对。");
+      if (response.status === 404) throw conflict("未找到节点或接口，请刷新列表并确认主站与节点版本。");
+      // The API translates worker failures into public diagnostics. Never
+      // include a raw HTTP payload or a submitted credential in the journal.
+      if ([400, 409, 422, 502].includes(response.status) && typeof result?.error === "string" &&
+          ![upload, body?.token, body?.code].some(secret => secret && result.error.includes(secret))) {
+        throw conflict(result.error.slice(0, 250));
+      }
+      throw conflict("节点操作未确认，请检查 Upload API。HTTP " + response.status);
+    }
+    if (action === "list") {
+      if (!Array.isArray(result?.origins) || !Array.isArray(result.servers)) throw conflict("请先升级本站 Upload API。");
+      return { origins: result.origins, defaultId: result.defaultId,
+        servers: result.servers.map(({ id, origin, name, enabled, uploadOrigin }) => ({ id, origin, name, enabled, uploadOrigin })) };
+    }
+    if (action === "default" && result?.defaultId === input.id) return { message: "已切换默认处理服务器。已排队的任务保持原分配。" };
+    if (action === "remove" && result?.servers?.every(server => server.id !== input.id)) return { message: "已移除节点，仍保留允许地址。" };
+    if (["connect", "local", "check"].includes(action) && JOB_ID.test(result?.id) && result.capabilities &&
+        (action !== "check" || result.id === input.id) && (!body.setDefault || result.defaultId === result.id)) {
+      const { active, capacity, maxBytes, vulkan, zscale, latencyMs, direct } = result.capabilities;
+      return { message: action === "check" ? "连接正常。" : "已验证并配对节点。" + (body.setDefault ? "新上传默认使用此节点。" : ""),
+        id: result.id, capabilities: { active, capacity, maxBytes, vulkan, zscale, latencyMs, direct } };
+    }
+    throw conflict("未确认节点操作结果，请刷新连接列表后再试。");
   }
 
-  return { service, status, start, stop, assertIdle, probe, setStartup, startupStatus, pair };
+  return { service, status, start, stop, assertIdle, probe, setStartup, startupStatus, invite, connection };
 }
 
 module.exports = { createWorkerManager };

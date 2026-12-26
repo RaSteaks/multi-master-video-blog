@@ -83,7 +83,45 @@ function anchors(room, scene) {
   }
 }
 
+// For a coordinated physics retake, compare against the actual serving
+// tree. A fresh baseline after publication would conceal registration drift.
+async function checkPhysics() {
+  assert.equal(process.env.HOME_SCENES_STAGE, "1", "Use the staging tree for --physics");
+  const source = path.resolve(__dirname, "../../apps/web/public/home");
+  const before = JSON.parse(fs.readFileSync(path.join(source, "scenes.json"), "utf8"));
+  const fixed = value => JSON.parse(JSON.stringify(value, (key, entry) => key === "bytes" ? 0 : entry));
+  for (const room of rooms) {
+    const scene = scenes[room];
+    assert.deepEqual(fixed({ ...scene, seam: before[room].seam }), fixed(before[room]), room + " registration");
+    for (const key of ["top", "bottom"]) {
+      const expected = Buffer.from(before[room].seam[key].slice(1), "hex");
+      const result = Buffer.from(scene.seam[key].slice(1), "hex");
+      assert(result.length === 3 && result.every((v, i) => Math.abs(v - expected[i]) <= 2), room + " " + key);
+    }
+    console.log(room, "seams", before[room].seam, scene.seam);
+  }
+  assert.deepEqual(fs.readFileSync(path.join(home, "lab/monitor.glb")), fs.readFileSync(path.join(source, "lab/monitor.glb")));
+  // Compare the same decoded headline bands, without the interactive DOM.
+  for (const format of ["avif", "webp"]) {
+    for (const state of scenes.journal.states) {
+      const file = path.join("journal", state + "-2560." + format);
+      for (const left of [0, 1930]) {
+        const levels = [];
+        for (const root of [source, home]) {
+          const data = await sharp(path.join(root, file)).extract({ left, top: 0, width: 630, height: 190 }).raw().toBuffer();
+          let sum = 0;
+          for (let i = 0; i < data.length; i += 3) sum += .2126*data[i] + .7152*data[i+1] + .0722*data[i+2];
+          levels.push(sum / (630*190));
+        }
+        console.log(file, "header", left, levels.map(v => v.toFixed(2)));
+        assert(levels[1] <= levels[0], file + " brighter header");
+      }
+    }
+  }
+}
+
 async function check() {
+  if (process.argv.includes("--physics")) await checkPhysics();
   assert.deepEqual(Object.keys(scenes), rooms);
   const fixed = fs.statSync(manifest).size + scenes.lab.model.bytes;
   const totals = { avif: {}, webp: {} };

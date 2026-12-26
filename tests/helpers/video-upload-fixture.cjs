@@ -11,7 +11,7 @@ const root = path.resolve(__dirname, "../..");
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 /** Real API/Next/FFmpeg with an in-memory CMS and private disposable media. */
-async function startFixture({ oss = false, worker = false, managedOrigins = "" } = {}) {
+async function startFixture({ oss = false, worker = false, managedOrigins = "", direct = false } = {}) {
   const name = managedOrigins ? "manager-worker/api" : worker ? "video-worker" : oss ? "video-upload-oss" : "video-upload";
   const output = path.join(root, "test-results", name);
   await fsp.mkdir(output, { recursive: true });
@@ -59,6 +59,10 @@ async function startFixture({ oss = false, worker = false, managedOrigins = "" }
       let data = "";
       for await (const chunk of req) data += chunk;
       const body = data ? JSON.parse(data) : {};
+      if (stats.rejectNextSdr && collection === "video_masters" && req.method === "POST" && body.type === "sdr") {
+        stats.rejectNextSdr = false;
+        return json(res, { errors: [{ message: "Isolated secondary registration failure" }] }, 422);
+      }
       const row = req.method === "POST" ? { id: rows.length + 1 } : rows.find(item => String(item.id) === id);
       if (collection === "video_projects" && body.masters) {
         const versions = collections.video_masters;
@@ -110,6 +114,7 @@ async function startFixture({ oss = false, worker = false, managedOrigins = "" }
     if (oss) cloud = await startS3Fixture();
     await listen(cms, 18055);
     const apiEnv = { HOST: "127.0.0.1", PORT: "18060", DIRECTUS_URL: "http://127.0.0.1:18055",
+      VIDEO_WORKER_DIRECT_ORIGINS: direct ? "http://127.0.0.1:18068=http://127.0.0.1:18069" : "",
       DIRECTUS_EMAIL: "fixture@example.invalid", DIRECTUS_PASSWORD: "fixture-only", UPLOAD_API_TOKEN: token,
       // A non-default limit catches clients that only validate against the 12 MiB fallback.
       MAX_ARTICLE_IMAGE_BYTES: String(1024 ** 2),
@@ -134,6 +139,34 @@ async function startFixture({ oss = false, worker = false, managedOrigins = "" }
       await ready(workerOrigin + "/v1/health", { Authorization: "Bearer " + credential });
     }
     if (worker) await startWorker();
+    if (direct) {
+      // Separate browser-facing ingress from the private worker control
+      // address. The primary proxy at 18061 must never see these bodies.
+      stats.direct = [];
+      const ingress = http.createServer((req, res) => {
+        if (!req.url.startsWith("/v1/ingest/")) return res.writeHead(404).end();
+        const upload = req.method === "PATCH";
+        const attempt = upload && { offset: Number(req.headers["upload-offset"]),
+          cookie: Boolean(req.headers.cookie), contentLength: Number(req.headers["content-length"]),
+          leaked: [workerToken, token].some(secret => req.headers.authorization?.includes(secret)) };
+        if (attempt) stats.direct.push(attempt);
+        const upstream = http.request({ hostname: "127.0.0.1", port: 18068, path: req.url, method: req.method,
+          headers: req.headers }, response => {
+          if (attempt) attempt.status = response.statusCode;
+          if (upload && stats.dropDirect && response.statusCode === 200) {
+            stats.dropDirect = false;
+            response.resume();
+            res.destroy();
+            return;
+          }
+          res.writeHead(response.statusCode, response.headers);
+          response.pipe(res);
+        });
+        upstream.on("error", () => res.destroy());
+        req.pipe(upstream);
+      });
+      await listen(ingress, 18069);
+    }
     // No media executable is available on the primary in the two-server fixture.
     start("fixture-api", ["apps/api/src/server.cjs"], worker || managedOrigins ? { ...apiEnv, VIDEO_WORKER_ORIGINS: managedOrigins || workerOrigin,
       TRUST_PROXY: "true", FFMPEG_PATH: path.join(temp, "no-local-ffmpeg"), FFPROBE_PATH: path.join(temp, "no-local-ffprobe") } : apiEnv);

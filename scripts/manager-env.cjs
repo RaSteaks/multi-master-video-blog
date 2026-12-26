@@ -1,4 +1,7 @@
 const crypto = require("node:crypto");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { JOB_ID } = require("../apps/api/src/video-worker-protocol.cjs");
 const { catalog, impact, profileDefaults, validate } = require("./manager-env-schema.cjs");
 const { conflict, diffEnv, invalid, parseEnvFile, rewriteEnv, versionPattern } = require("./manager-env-store.cjs");
 
@@ -155,7 +158,21 @@ function createEnvManager({ files, processEnv, activity = mediaActivity, checkBu
     // Don't rewrite the node's credentials or attempt recovery while it
     // is processing a job. An initially stopped node must stay stopped
     // if the first launch fails and its configuration is rolled back.
-    const restartWorker = file === "worker" && apply && await workerIdle?.();
+    const previousRoot = file === "worker" && parsed.values.get("VIDEO_WORKER_ROOT");
+    const moving = previousRoot && path.isAbsolute(previousRoot) && keys.includes("VIDEO_WORKER_ROOT") &&
+      path.relative(previousRoot, effective.get("VIDEO_WORKER_ROOT")) !== "";
+    const restartWorker = file === "worker" && (apply || (saving && moving)) && await workerIdle?.();
+    if (moving) {
+      // Sealed and ready inboxes consume no compute slot. Check the old
+      // volume too, including save-only edits while the service is stopped.
+      const inbox = await fs.readdir(path.join(previousRoot, "direct"), { withFileTypes: true }).catch(error => {
+        if (error.code === "ENOENT") return [];
+        throw conflict("无法核对原工作目录的直收任务，请检查磁盘和读取权限。");
+      });
+      if (restartWorker?.tasks?.some(task => task.direct) || inbox.some(item => item.isDirectory() && JOB_ID.test(item.name))) {
+        throw conflict("原工作目录仍有未释放的直收任务。请在主站完成交付核对或取消未完成的上传，再切换工作目录。");
+      }
+    }
     let jobs, api, token;
     const busy = counts => !counts || counts.active || counts.pending || counts.writes;
     if (!manual && action.services.includes("api") && (!saving || apply)) {

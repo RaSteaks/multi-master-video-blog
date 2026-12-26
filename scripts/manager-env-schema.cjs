@@ -1,6 +1,6 @@
 const path = require("node:path");
 const { resolveResourceProfile } = require("../config/resource-profile.cjs");
-const { videoWorkerOrigins } = require("../config/video-workers.cjs");
+const { videoWorkerOrigins, directUploadOrigins } = require("../config/video-workers.cjs");
 const { validToken } = require("../apps/api/src/video-worker-protocol.cjs");
 const { isIP } = require("node:net");
 const { contentStorageConfig } = require("../config/storage.cjs");
@@ -113,7 +113,7 @@ for (const [file, prefix] of [["cms", "STORAGE_OSS_"], ["api", "VIDEO_OSS_"]]) {
 }
 group(["worker"], "视频处理节点 / Video Worker", [
   ["VIDEO_WORKER_TOKEN", "secret", "", "节点专用令牌 / Worker token", required],
-  ["VIDEO_WORKER_ROOT", "path", "", "独立临时目录（绝对路径） / Private work directory", required],
+  ["VIDEO_WORKER_ROOT", "path", "", "持久化原片与工作目录（绝对路径） / Private persistent directory", required],
   ["FFMPEG_PATH", "path", "", "FFmpeg 可执行文件 / FFmpeg path", required],
   ["FFPROBE_PATH", "path", "", "FFprobe 可执行文件 / FFprobe path", required],
   ["VIDEO_WORKER_HOST", "string", "127.0.0.1", "监听地址 / Bind address"],
@@ -132,6 +132,7 @@ group(["worker"], "处理限制 / Worker limits", [
 ]);
 group(["api"], "视频处理服务器 / Video workers", [
   ["VIDEO_WORKER_ORIGINS", "string", "", "允许的处理服务器地址，逗号分隔 / Allowed worker origins"],
+  ["VIDEO_WORKER_DIRECT_ORIGINS", "string", "", "节点直收，控制地址=浏览器地址，逗号分隔 / Direct upload origins"],
   ["VIDEO_REMOTE_CONCURRENCY", "integer", 2, "主站同时处理的远程任务 / Concurrent remote jobs", { max: 32 }],
   ["VIDEO_WORKER_TIMEOUT_MS", "duration", 21600000, "远程处理总时限 / Worker timeout", { min: 1000, max: 2147483647 }],
   ["VIDEO_WORKER_MAX_OUTPUT_BYTES", "bytes", 24 * GiB, "单任务回传上限 / Worker output per job"]
@@ -357,6 +358,9 @@ function validate(file, values, keys, shared = {}) {
     }
     if (key === "VIDEO_WORKER_ORIGINS") {
       try { videoWorkerOrigins(value); } catch (error) { throw invalid(error.message); }
+    }
+    if (key === "VIDEO_WORKER_DIRECT_ORIGINS") {
+      try { directUploadOrigins(value); } catch (error) { throw invalid(error.message); }
     }
     if (key === "VIDEO_NAS_ROOT" && !path.isAbsolute(value)) throw invalid(key + " 必须为绝对路径。");
     if (key === "MANAGER_BASE_PATH" && !/^\/[a-zA-Z0-9_/-]*$/.test(value)) throw invalid(key + " 必须为站内路径。");

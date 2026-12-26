@@ -71,7 +71,7 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 | 页面工具、沉浸播放、HDR/SDR 切换 | `phase6-browser.cjs`（需 FFmpeg） |
 | 首页生产缓存、失效重验证与非安全来源剪贴板 | `phase6-cache.cjs`（包含生产构建） |
 | Manager 登录、配置、仓库、任务与更新 | `manager-login-browser.cjs`、`manager-config-browser.cjs`、`manager-repo-browser.cjs`、`manager-tasks-browser.cjs`、`manager-update-browser.cjs` |
-| Manager 节点与双模式 | `manager-worker-browser.cjs`，默认无头 WebKit，设置 `MANAGER_BROWSER=firefox` 改用无头 Firefox。需要与下方节点测试相同的 FFmpeg、FFprobe、Vulkan 和 P8.4 样片。实际启动节点和 API，模拟 Windows 任务计划与其余主站服务。报告在 `test-results/manager-worker/` |
+| Manager 节点与双模式 | `manager-worker-browser.cjs`，默认无头 WebKit，设置 `MANAGER_BROWSER=firefox` 改用无头 Firefox。需要与下方节点测试相同的 FFmpeg、FFprobe、Vulkan 和 P8.4 样片。实际启动节点和 API，经独立回环端口验证配对码、测试连接、直收地址草稿、移除和默认分配。模拟 Windows 任务计划与其余主站服务。报告在 `test-results/manager-worker/` |
 | 本地 OSS 协议与内容存储 | `content-storage-integration.cjs`，也可用 `npm run test:content-storage` |
 
 `phase6-browser.cjs` 从 P8.4 样片生成真实 HLS，通过 `/media/` 解码完整播放清单和分片，并核对清单、初始化段和 Range 响应。
@@ -94,7 +94,8 @@ SHA-256 为 `41cc5f00b7318627f83a67ef8be08aca65a26e6d39d265a6079717e520d6e096`�
 - `npm run test:cms-security` 使用临时 SQLite 和真实 Directus，覆盖新旧 CMS 的 Bilibili 保存、首个版本被拒时的回滚、换源、默认版本、封面图库和权限。
   运行 `HOLD_FIXTURE=1 npm run test:cms-security`，等测试站点就绪后在另一终端运行 `node tests/security-browser.cjs`，
   可用无头 WebKit 检查长文件名布局、换图、图库翻页、鉴权失败后清除预览、保存后匹配封面和相簿管理。浏览器测试会在临时库写入草稿，每次使用新建的测试库。
-- `node tests/video-worker-browser.cjs` 使用单独的主站和处理服务，主站没有可用的 FFmpeg。覆盖登记和移除、离线排队、取消被拒后继续查询、特殊文件名、断线免重传、NAS、HLS、HLG、Dolby Vision P8.4 以及 RGB IMF。需要配置匹配的 `FFMPEG_PATH` 与 `FFPROBE_PATH`、可运行的 Vulkan/libplacebo 以及 `apps/api/test/fixtures/README.md` 中的 P8.4 样片。使用无头 WebKit 和 Firefox，在视频上传测试端口之外还使用 18068。另设 `VIDEO_TEST_OSS=true` 可运行本地模拟 OSS。报告与截图保存在 `test-results/video-worker/`。
+- `node tests/video-worker-browser.cjs` 使用单独的主站和处理服务，主站没有可用的 FFmpeg。覆盖登记和移除、离线排队、取消被拒后继续查询、特殊文件名、断线免重传、NAS、HLS、HLG、Dolby Vision P8.4 以及 RGB IMF。需要配置匹配的 `FFMPEG_PATH` 与 `FFPROBE_PATH`、可运行的 Vulkan/libplacebo 以及 `apps/api/test/fixtures/README.md` 中的 P8.4 样片。使用无头 WebKit 和 Firefox，通过 18068 访问处理服务，18069 单独模拟浏览器直收入口。直收覆盖丢失分块回执、页面与节点重启、离线进度、主站不接收媒体 PATCH、多层加密 HLS 路径与文件复用、双音轨、RGB IMF、反序双母版、部分发布后的双重确认和回执丢失。令牌更新应保留手选的素材路径。另设 `VIDEO_TEST_OSS=true` 可运行本地模拟 OSS。报告与截图保存在 `test-results/video-worker/`。
+- `tests/video-upload.test.cjs` 验证主站接收日志、空任务回收、发布中断、人工核对、OSS 收据与节点回执分别重试。`apps/api/test/video-workers.test.cjs` 通过真实 FFmpeg 和本机服务验证替换分片、丢失旋转、中途音频时码跳变、音轨交换、可变帧率、并发预留、日志故障、缓存重建及字节区间续传。`apps/api/test/video-sdr-lifecycle.test.cjs` 验证带外置音轨的 HLS。`scripts/test-manager-env.cjs` 核对工作目录切换时运行中和停机状态的未交付任务保护。以上用例由 `npm test` 运行。
 - `node tests/video-upload-browser.cjs` 使用 1 MiB 的测试封面上限，验证超限拦截、创建任务被拒后保留表单、弱网恢复、反向关联为空时的版本读取、资料编辑、Bilibili 换源、指定文件替换和默认版本切换。
 - `node scripts/test-liquid-fluid-webgl.cjs`：隔离 Firefox WebGL 检查，对照工作区与 HEAD；
   结果保存在命令输出标明的临时目录。

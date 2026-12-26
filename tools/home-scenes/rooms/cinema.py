@@ -245,3 +245,108 @@ def bounce_receivers(scene):
             shader(mat).inputs['Specular'].default_value = 0
             receivers[value] = mat
         obj.active_material = receivers[value]
+
+
+def refit(scene):
+    from rooms.machining import grains, retire, rod, velvet
+    from rooms.lab import cable
+
+    objects = scene.objects
+    black = objects["幕框 · 黑绒遮幅"].active_material
+    felt = objects["放映厅 · 侧墙"].active_material
+    for sign in (-1, 1):
+        # The middle panels and inlays originally sat in open expansion
+        # joints. A recessed substrate carries the fittings, including sconces.
+        box("侧墙 · 龙骨衬板", (sign*4.104, -2.65, 2.1), (.032, 9.75, 4.2), black)
+        for i in range(9):
+            box("侧墙 · 嵌条底座", (sign*4.017, 2.149-i*1.065, 2.1), (.158, .010, 4.2), black)
+        for y in (1.63, -.53, -2.69):
+            for z in (1.891, 2.261):
+                box("壁灯 · 折耳", (sign*3.79, y, z), (.049, .03, .014), felt, .002)
+        for z in (1.27, 3.25):
+            box("幕框 · 墙座", (sign*1.52, 1.94975, z), (.092, .2745, .074), black, .004)
+        box("放映厅 · 压条座", (sign*2.082, 2.067, 2.05), (.015, .041, 4.1), black)
+    # The cloth is stretched over a thin carrier right behind the aperture.
+    box("银幕 · 衬板", (0, 1.6946, SCREEN.z), (WIDTH, .003, HEIGHT), black)
+    washer = objects["幕下 · 洗墙"]
+    washer.location.y = 1.89
+    washer.rotation_euler = (Vector((0, 2.17, .59))-washer.location).to_track_quat('-Z', 'Y').to_euler()
+    for obj in list(objects):
+        if obj.hide_render:
+            continue
+        if obj.name.startswith("侧幕 · 摺绒"):
+            sign = 1 if obj.data.vertices[0].co.x > 0 else -1
+            retire(obj)
+            velvet("侧幕 · 摺绒", obj.active_material, 2.14, 1.708, 1.713, 3.93, 9, .106, sign)
+            box("侧幕 · 帘轨", (sign*2.994, 1.708, 3.921), (1.722, .155, .041), black, .005)
+        if not obj.name.startswith("监听 · 壁架"):
+            continue
+        retire(obj)
+        root = obj.parent
+        root.name = "监听 · 立架"
+        steel = obj.active_material
+        existing = set(scene.collection.objects)
+        box("监听 · 配重", (0, 0, -1.69), (.550, .534, .024), steel, .008)
+        disc("监听 · 立柱", (0, 0, -1.678), .058, 1.189, steel, edge=.003)
+        disc("监听 · 柱脚", (0, 0, -1.678), .098, .035, black, edge=.004)
+        box("监听 · 托板", (0, 0, -.476), (.475, .405, .026), black, .006)
+        cable("监听 · 音箱线", [(0, .212, -.31), (.041, .248, -.45), (.041, .24, -.537),
+                          (0, .067, -.714), (0, .061, -1.441), (0, .124, -1.624), (0, .226, -1.678)], .006, black)
+        for side in (-1, 1):
+            box("监听 · 网框", (side*.234, -.277, 0), (.011, .015, .841), black, .003)
+            box("监听 · 网框", (0, -.277, side*.415), (.459, .015, .011), black, .003)
+            for z in (-.379, .379):
+                rod("监听 · 插脚", (side*.234, -.277, z), (side*.234, -.228, z), .005, steel)
+        for child in set(scene.collection.objects)-existing:
+            child.parent = root
+
+    console.contacts(scene)
+    projector.refit(scene)
+    lens = objects["放映 · 四棱锥"].data.vertices[0].co
+    old = objects["放映 · 浮尘"]
+    retire(old)
+    rng = Random(35)
+    centres = []
+    for _ in range(1650):
+        t = rng.uniform(.085, .996)
+        target = SCREEN+Vector((rng.uniform(-.485, .485)*WIDTH, 0, rng.uniform(-.485, .485)*HEIGHT))
+        centres.append((lens.lerp(target, t), rng.uniform(.00026, .00089)))
+    dust = grains("放映 · 浮尘", centres, finish("放映 · 浅色纤维", (.41, .46, .52), .93))
+    dust["beam"] = dust.hide_render = True
+
+
+def dress(scene):
+    from math import radians
+
+    # Deep, staggered slats break up the long flat returns on either side
+    # of the screen. Keep the front of each sconce and its cable chase clear.
+    ash = grain("侧墙 · 烟熏白蜡木", (.134, .056, .024), .49, .08, .37, 390)
+    gold = scene.objects["放映厅 · 黄铜线"].active_material
+    black = scene.objects["放映厅 · 踢脚"].active_material
+    honey = finish("走道 · 磨砂琥珀", (.28, .126, .023), .46, emission=(1, .39, .109))
+    for sign in (-1, 1):
+        for i in range(13):
+            depth = .023 + (i*i % 7)*.009
+            box("侧墙 · 扩散条", (sign*(3.93-depth/2), .102+i*.075, 1.626),
+                (depth, .049, 1.583), ash, .005)
+        # Mount each footlight in the existing skirting, below the brass
+        # inlay. Its hood cuts the direct line of sight to the light source.
+        for y in (1.16, -.35, -1.86):
+            box("走道 · 灯座", (sign*3.8775, y, .124), (.016, .324, .075), black, .004)
+            box("走道 · 眉檐", (sign*3.857, y, .153), (.041, .324, .012), gold, .002)
+            indicator(box("走道 · 灯片", (sign*3.868, y, .136), (.003, .274, .018), honey, .001),
+                      "走道", (.012, .44, 1.35))
+            lamp = light("走道 · 下照", 'AREA', (sign*3.853, y, .124), (sign*3.67, y, 0), (1, .39, .109))
+            lamp.data.shape = 'RECTANGLE'
+            lamp.data.size, lamp.data.size_y = .269, .015
+            lamp.data.spread = radians(87)
+            power(lamp, "走道", .001, .23, .95)
+
+    # Raking light from the existing slots reveals the rounded pile without
+    # making the silver screen or the projector rim a second light source.
+    for obj in scene.objects:
+        if obj.name.startswith("顶灯 · 侧幕"):
+            obj.data.size_y = .11
+            power(obj, "幕墙", .057, 3.2, 13)
+        elif obj.name.startswith("监听 · 侧光"):
+            power(obj, "幕墙", .022, 3.4, 9)
