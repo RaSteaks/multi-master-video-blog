@@ -181,6 +181,7 @@ async function changeRole(payload) {
 
 const envManager = createEnvManager({
   files: envFiles,
+  platform: process.platform,
   workerIdle: () => workerManager.assertIdle(),
   async checkWorkerSettings(values) {
     const port = Number(values.get("VIDEO_WORKER_PORT") || 8061);
@@ -323,6 +324,10 @@ function sendJson(res, status, payload) {
 }
 
 function sendHtml(res, body) {
+  // Function.toString() preserves CRLF in a Windows checkout. HTML parsers
+  // normalize line endings before checking the inline configuration and
+  // pairing scripts, so hash and send the same text the browser will see.
+  body = body.replace(/\r\n?/g, "\n");
   // Authorize only the exact server-rendered script. Injected scripts, eval,
   // third-party connections and framing are not needed by this local console.
   const scriptHashes = [...body.matchAll(/<script>([\s\S]*?)<\/script>/g)]
@@ -2735,6 +2740,13 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
       return;
     }
 
+    if (req.method === "GET" && pathname === "/api/env/worker-tools") {
+      requireService("worker");
+      requireService("api");
+      sendJson(res, 200, { ok: true, paths: await envManager.workerToolPaths() });
+      return;
+    }
+
     if (req.method === "GET" && ["/api/env", "/api/env/history"].includes(pathname)) {
       const file = url.searchParams.get("file");
       requireConfigRole(file);
@@ -3703,7 +3715,7 @@ function html(csrfToken = "") {
     </div>
 
     ${workerSection(serverRole)}
-    ${envSection(serverRole)}
+    ${envSection(serverRole, process.platform)}
     <section class="settings" aria-labelledby="settingsTitle">
       <div class="section-head">
         <h2 id="settingsTitle">Settings</h2>
@@ -4308,7 +4320,7 @@ function html(csrfToken = "") {
 
     function issueText(item) {
       if (item.healthy) return "";
-      if (item.id === "worker") return item.error || "节点未运行。首次使用请先配置工作目录、令牌和媒体工具。";
+      if (item.id === "worker") return item.error || "节点未运行。首次使用请点「快速配置」，生成节点令牌并填写工作目录和媒体工具路径。";
       if (item.kind === "systemd") return item.error || (item.running
         ? "Health check failed" + (item.status ? " (HTTP " + item.status + ")" : "") + "."
         : item.serviceName + ": " + item.unitState);
@@ -4374,7 +4386,7 @@ function html(csrfToken = "") {
       const hint = item.lastContact ? "最近一次主站请求 " + new Date(item.lastContact).toLocaleString() :
         "本次启动后尚未收到已验证的主站请求。";
       return '<div class="worker-tools" lang="zh-CN">'
-        + '<button class="button" type="button" data-configure="worker">节点配置</button>'
+        + '<button class="button' + (item.running ? "" : " primary") + '" type="button" data-configure="worker" aria-haspopup="dialog">快速配置</button>'
         + '<button class="button" type="button" data-open-links>快速连接</button>' + local + pair
         + '<button class="button" type="button" data-worker="probe">检测 GPU</button>'
         + '<button class="button" type="button" data-worker="startup">' + action + '</button></div>'

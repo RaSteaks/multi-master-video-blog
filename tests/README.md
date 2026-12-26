@@ -71,7 +71,7 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 | 页面工具、沉浸播放、HDR/SDR 切换 | `phase6-browser.cjs`（需 FFmpeg） |
 | 首页生产缓存、失效重验证与非安全来源剪贴板 | `phase6-cache.cjs`（包含生产构建） |
 | Manager 登录、配置、仓库、任务与更新 | `manager-login-browser.cjs`、`manager-config-browser.cjs`、`manager-repo-browser.cjs`、`manager-tasks-browser.cjs`、`manager-update-browser.cjs` |
-| Manager 节点与双模式 | `manager-worker-browser.cjs`，默认无头 WebKit，设置 `MANAGER_BROWSER=firefox` 改用无头 Firefox。需要与下方节点测试相同的 FFmpeg、FFprobe、Vulkan 和 P8.4 样片。实际启动节点和 API，经独立回环端口验证配对码、测试连接、直收地址草稿、移除和默认分配。模拟 Windows 任务计划与其余主站服务。报告在 `test-results/manager-worker/` |
+| Manager 节点与双模式 | `manager-worker-browser.cjs`，默认无头 WebKit，设置 `MANAGER_BROWSER=firefox` 改用无头 Firefox。需要与下方节点测试相同的 FFmpeg、FFprobe、Vulkan 和 P8.4 样片。在 Windows 换行条件下验证快速配置、工具路径补全、令牌隐藏、草稿切换、取消延迟预览，以及保存后读取失败的重试。实际启动节点和 API，经独立回环端口验证配对码、测试连接、直收地址草稿、移除和默认分配。模拟 Windows 任务计划与其余主站服务。报告在 `test-results/manager-worker/` |
 | 本地 OSS 协议与内容存储 | `content-storage-integration.cjs`，也可用 `npm run test:content-storage` |
 
 `phase6-browser.cjs` 从 P8.4 样片生成真实 HLS，通过 `/media/` 解码完整播放清单和分片，并核对清单、初始化段和 Range 响应。

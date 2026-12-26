@@ -46,7 +46,9 @@ async function main() {
       pid: process.pid, port: 9, key: crypto.randomBytes(32).toString("hex")
     }), { mode: 0o600 });
     const apiEnv = path.join(root, "apps/api/.env");
-    await fs.writeFile(apiEnv, "VIDEO_WORKER_ORIGINS=https://previous.example.test\n");
+    const siteConfig = "VIDEO_WORKER_ORIGINS=https://previous.example.test\r\n"
+      + "FFMPEG_PATH=D:/ffmpeg/bin/ffmpeg.exe\r\nFFPROBE_PATH=D:/ffmpeg/bin/ffprobe.exe\r\n";
+    await fs.writeFile(apiEnv, siteConfig.replace("D:/ffmpeg/bin/ffmpeg.exe", "./tools/ffmpeg.exe"));
     const env = Object.fromEntries(["PATH", "HOME", "SYSTEMROOT", "WINDIR", "TMP", "TEMP", "TMPDIR",
       "DYLD_FALLBACK_LIBRARY_PATH", "VK_ICD_FILENAMES", "VK_DRIVER_FILES"]
       .filter(key => process.env[key]).map(key => [key, process.env[key]]));
@@ -61,6 +63,10 @@ async function main() {
     } });
     fixture.context.process.uptime = process.uptime;
     fixture.context.process.execPath = process.execPath;
+    // Model the CRLF that Function.toString() can preserve on Windows.
+    // Have the browser enforce the real response's CSP on the parsed scripts.
+    const render = fixture.context.html;
+    fixture.context.html = (...args) => render(...args).replace(/\r?\n/g, "\r\n");
     vm.runInContext([
       "allStatus=module.exports.allStatus;handleAction=module.exports.handleAction;handleStackAction=module.exports.handleStackAction;",
       "managerRuntime=async()=>({});",
@@ -95,6 +101,7 @@ async function main() {
     await page.locator("#password").press("Enter");
     await page.waitForSelector("#cards [data-card]");
     assert.equal(await page.locator("[data-card]").count(), 4);
+    assert.equal((await page.request.get(url + "/api/env/worker-tools")).status(), 409);
     await role("combined");
     assert.equal(await page.locator("[data-card]").count(), 5);
     await checkPlan("Pull and update API + Web + Worker");
@@ -107,6 +114,63 @@ async function main() {
     }
     assert.deepEqual([...scheduled], ["manager"]);
     pass("Windows server and Manager boot tasks are independent of the media node");
+    const card = page.locator('[data-card="worker"]');
+    const configure = card.getByRole("button", { name: "快速配置" });
+    const setup = page.getByRole("dialog", { name: "节点快速配置" });
+    const key = page.locator("#field-VIDEO_WORKER_TOKEN");
+    const reload = setup.getByRole("button", { name: "重新读取" });
+    await card.getByRole("button", { name: "检测 GPU" }).click();
+    await page.locator("#operationSteps").filter({ hasText: /VIDEO_WORKER_TOKEN.*快速配置/ }).waitFor();
+    await configure.click();
+    await key.waitFor();
+    await page.emulateMedia({ colorScheme: "dark" });
+    await page.waitForFunction(() => {
+      const label = getComputedStyle(document.querySelector("#envSetup label")).color;
+      return matchMedia("(prefers-color-scheme: dark)").matches && label === getComputedStyle(document.querySelector("#envSetupTitle")).color
+        && Number(label.match(/\d+/)[0]) > 170;
+    });
+    await setup.screenshot({ path: path.join(output, "quick-setup.png") });
+    await setup.getByRole("button", { name: "从主站补全工具路径" }).click();
+    await setup.getByText(/手动填写 FFmpeg 的绝对路径/).waitFor();
+    assert.equal(await setup.getByLabel("FFmpeg 可执行文件").inputValue(), "");
+    assert.equal(await setup.getByLabel("FFprobe 可执行文件").inputValue(), "D:/ffmpeg/bin/ffprobe.exe");
+    await setup.getByRole("button", { name: "撤销全部" }).click();
+    await fs.writeFile(apiEnv, siteConfig);
+    await setup.getByLabel("FFmpeg 可执行文件").fill("D:/Studio/ffmpeg.exe");
+    await setup.getByRole("button", { name: "从主站补全工具路径" }).click();
+    await setup.getByText(/已从主站补全 1 项/).waitFor();
+    assert.equal(await setup.getByLabel("FFmpeg 可执行文件").inputValue(), "D:/Studio/ffmpeg.exe");
+    assert.equal(await setup.getByLabel("FFprobe 可执行文件").inputValue(), "D:/ffmpeg/bin/ffprobe.exe");
+    await setup.getByRole("button", { name: "预览改动" }).click();
+    await setup.getByText(/VIDEO_WORKER_TOKEN.*快速配置/).waitFor();
+    await page.setViewportSize({ width: 375, height: 812 });
+    assert.ok(await setup.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    await setup.screenshot({ path: path.join(output, "quick-setup-mobile.png") });
+    await setup.getByRole("button", { name: "完整配置与历史" }).click();
+    const center = page.locator("#envCenter");
+    await center.getByLabel("FFprobe 可执行文件").waitFor();
+    assert.equal(await center.getByLabel("FFprobe 可执行文件").inputValue(), "D:/ffmpeg/bin/ffprobe.exe");
+    await center.getByRole("button", { name: "生成令牌" }).click();
+    const draft = await key.inputValue();
+    await center.getByRole("button", { name: "显示新令牌" }).click();
+    assert.equal(await key.getAttribute("type"), "text");
+    await center.locator(":scope > summary").click();
+    await page.waitForFunction(() => document.querySelector("#field-VIDEO_WORKER_TOKEN").type === "password");
+    await center.locator(":scope > summary").click();
+    await center.getByRole("button", { name: "显示新令牌" }).click();
+    await configure.click();
+    await setup.waitFor();
+    assert.equal(await key.getAttribute("type"), "password");
+    await reload.click();
+    await page.locator("#actionDialog").press("Escape");
+    assert.ok(await key.inputValue() === draft);
+    await setup.getByRole("button", { name: "完整配置与历史" }).click();
+    await center.getByRole("button", { name: "撤销全部" }).click();
+    await assert.rejects(fs.access(config), { code: "ENOENT" });
+    await page.setViewportSize({ width: 1360, height: 970 });
+    await page.emulateMedia({ colorScheme: "light" });
+    pass("CRLF scripts support quick setup, skipping relative tools and preserving typed paths");
+    pass("Closing the configuration center and opening setup mask the shared token. Cancelling a reload keeps the draft");
     await page.getByRole("button", { name: "主站连接设置" }).click();
     await page.locator("#field-VIDEO_WORKER_ORIGINS").waitFor();
     await role("worker");
@@ -115,9 +179,8 @@ async function main() {
     assert.equal(await page.locator("[data-card]").count(), 1);
     assert.equal(await page.getByRole("heading", { name: "Database" }).count(), 0);
     assert.equal(await page.locator("#envFile option").count(), 2);
+    assert.equal((await page.request.get(url + "/api/env/worker-tools")).status(), 409);
     pass("Four, five and one service, active-role configuration and no database access on the worker");
-    const card = page.locator('[data-card="worker"]');
-    const configure = card.getByRole("button", { name: "节点配置" });
     const start = card.locator('[data-action="start"]');
     const stop = card.locator('[data-action="stop"]');
     const restart = card.locator('[data-action="restart"]');
@@ -126,25 +189,88 @@ async function main() {
       await page.locator('[data-card="worker"].ok [data-action="restart"]:enabled').waitFor({ timeout: 45000 });
     };
     await configure.click();
-    const key = page.locator("#field-VIDEO_WORKER_TOKEN");
+    await key.waitFor();
+    assert.equal(await setup.getByRole("button", { name: "从主站补全工具路径" }).count(), 0);
     await page.getByRole("button", { name: "生成令牌", exact: true }).click();
+    assert.match(await key.inputValue(), /^[0-9a-f]{64}$/);
+    await setup.getByRole("button", { name: "显示新令牌" }).click();
+    await setup.getByRole("button", { name: "关闭" }).click();
+    await page.locator("#envCenter #envEditor").waitFor({ state: "attached" });
+    assert.equal(await key.getAttribute("type"), "password");
+    await configure.click();
+    await setup.waitFor();
     assert.match(await key.inputValue(), /^[0-9a-f]{64}$/);
     await key.fill(secret);
     const port = await freePort();
+    await setup.locator("summary").filter({ hasText: "监听地址" }).click();
     await page.locator("#field-VIDEO_WORKER_PORT").fill(String(port));
     await page.locator("#field-VIDEO_WORKER_ROOT").fill(path.join(root, "worker data"));
     await page.locator("#field-FFMPEG_PATH").fill(process.env.FFMPEG_PATH);
     await page.locator("#field-FFPROBE_PATH").fill(process.env.FFPROBE_PATH);
+    // Delay a valid preview until the operator has already left the dialog.
+    const gate = Promise.withResolvers();
+    const pending = page.waitForRequest(request => request.url().endsWith("/api/env/preview"));
+    await page.route("**/api/env/preview", async route => {
+      const response = await route.fetch();
+      await gate.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    try {
+      await page.locator("#envPreview").click();
+      await pending;
+      await setup.getByRole("button", { name: "关闭" }).click();
+      await page.locator("#envCenter #envEditor").waitFor({ state: "attached" });
+    } finally { gate.resolve(); }
+    await page.locator("#envReload:enabled").waitFor({ state: "attached" });
+    assert.ok(await page.locator("#envDialog").isHidden());
+    await assert.rejects(fs.access(config), { code: "ENOENT" });
+    await configure.click();
+    await setup.waitFor();
+    assert.ok(await key.inputValue() === secret);
+    pass("Leaving quick setup cancels a pending preview without losing edits or writing a file");
     await page.locator("#envPreview").click();
     await page.locator("#envDialog").waitFor();
     assert.ok(!(await page.locator("#envDiff").innerText()).includes(secret));
+    let writes = 0;
+    const countSave = request => { if (request.url().endsWith("/api/env/save")) writes++; };
+    page.on("request", countSave);
+    const failRead = route => route.fulfill({ status: 503, json: { error: "临时读取故障" } });
+    // Fail the post-apply read and the automatic retry on first reopen.
+    await page.route("**/api/env?file=worker", failRead, { times: 2 });
     await page.locator("#envApply").click();
+    await setup.waitFor({ state: "hidden" });
     await startReady();
     const first = await workerControl(root);
     assert.equal(first.port, port);
     assert.notEqual(first.pid, process.pid);
     assert.equal((await fetch("http://127.0.0.1:" + port + "/v1/health")).status, 401);
     assert.equal((await fs.stat(config)).isFile(), true);
+    await page.locator("#envMessage").filter({ hasText: "临时读取故障" }).waitFor({ state: "attached" });
+    await configure.click();
+    await setup.getByText(/重新读取.*临时读取故障/).waitFor();
+    await setup.screenshot({ path: path.join(output, "quick-setup-retry.png") });
+    await reload.click();
+    await setup.getByLabel("工作目录").waitFor();
+    assert.equal(await setup.getByLabel("工作目录").inputValue(), path.join(root, "worker data"));
+    assert.ok(await key.isHidden());
+    assert.equal(await key.inputValue(), "");
+    assert.equal(await setup.getByRole("button", { name: "预览改动" }).isDisabled(), true);
+    assert.equal(writes, 1);
+    // A save without restart must also recover on reopen using only GET.
+    await setup.locator("summary").filter({ hasText: "监听地址" }).click();
+    await page.locator("#field-VIDEO_WORKER_HOST").fill("127.0.0.1");
+    await page.locator("#envPreview").click();
+    await page.route("**/api/env?file=worker", failRead, { times: 1 });
+    await page.locator("#envSave").click();
+    await page.locator("#envMessage").filter({ hasText: "临时读取故障" }).waitFor({ state: "attached" });
+    await configure.click();
+    await setup.getByLabel("工作目录").waitFor();
+    assert.equal(await page.locator("#field-VIDEO_WORKER_HOST").inputValue(), "127.0.0.1");
+    assert.equal(writes, 2);
+    page.off("request", countSave);
+    assert.equal((await workerControl(root)).pid, first.pid);
+    pass("Apply and save-only recover failed configuration reads without repeating writes or restarts");
+    await setup.getByRole("button", { name: "关闭" }).click();
     await card.getByRole("button", { name: "检测 GPU" }).click();
     await summary.filter({ hasText: "Vulkan + libplacebo 测试通过" }).waitFor();
     await startReady();

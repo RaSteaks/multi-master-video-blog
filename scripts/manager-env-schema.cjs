@@ -113,9 +113,11 @@ for (const [file, prefix] of [["cms", "STORAGE_OSS_"], ["api", "VIDEO_OSS_"]]) {
 }
 group(["worker"], "视频处理节点 / Video Worker", [
   ["VIDEO_WORKER_TOKEN", "secret", "", "节点专用令牌 / Worker token", required],
-  ["VIDEO_WORKER_ROOT", "path", "", "持久化原片与工作目录（绝对路径） / Private persistent directory", required],
+  ["VIDEO_WORKER_ROOT", "path", "", "工作目录（绝对路径） / Worker directory", required],
   ["FFMPEG_PATH", "path", "", "FFmpeg 可执行文件 / FFmpeg path", required],
-  ["FFPROBE_PATH", "path", "", "FFprobe 可执行文件 / FFprobe path", required],
+  ["FFPROBE_PATH", "path", "", "FFprobe 可执行文件 / FFprobe path", required]
+]);
+group(["worker"], "监听地址与 HTTPS / Network", [
   ["VIDEO_WORKER_HOST", "string", "127.0.0.1", "监听地址 / Bind address"],
   ["VIDEO_WORKER_PORT", "integer", 8061, "节点端口 / Worker port", port],
   ["VIDEO_WORKER_TLS_CERT", "path", "", "HTTPS 证书路径 / TLS certificate"],
@@ -342,6 +344,10 @@ function validate(file, values, keys, shared = {}) {
     const value = values.get(key);
     if (!field) continue;
     if (!value?.trim()) {
+      if (file === "worker" && !field.clearable) {
+        const action = key === "VIDEO_WORKER_TOKEN" ? "生成或填写节点专用令牌" : "填写对应的绝对路径";
+        throw invalid(key + " 不能留空。请在 Video Worker → 快速配置中" + action + "。");
+      }
       if (!field.clearable || value || (file === "manager" && value !== undefined && key !== "MANAGER_BASE_PATH")) {
         throw invalid(key + " 不能留空，请填写有效值或移除此项。");
       }

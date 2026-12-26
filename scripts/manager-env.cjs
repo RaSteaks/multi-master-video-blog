@@ -77,7 +77,7 @@ async function mediaActivity(token, request = fetch) {
   } catch { return null; } // Unavailable is never equivalent to idle.
 }
 
-function createEnvManager({ files, processEnv, activity = mediaActivity, checkBuild, restart, appLaunchBlockReason,
+function createEnvManager({ files, processEnv, platform = process.platform, activity = mediaActivity, checkBuild, restart, appLaunchBlockReason,
   workerIdle, checkWorkerSettings }) {
   async function read(file) {
     const current = await files.open(file);
@@ -93,6 +93,42 @@ function createEnvManager({ files, processEnv, activity = mediaActivity, checkBu
   async function view(file) {
     const current = await read(file);
     return describe(current.source, current.parsed, processEnv, current.shared);
+  }
+
+  async function workerToolPaths() {
+    // Reuse the redacted API view. Only suggest paths for the operator to
+    // review, never execute a command or resolve it relative to Manager's cwd.
+    const api = await view("api");
+    if (api.source.blocked) throw conflict(api.source.blocked);
+    const windows = platform === "win32";
+    const paths = windows ? path.win32 : path.posix;
+    const result = {};
+    for (const [key, command] of [["FFMPEG_PATH", "ffmpeg"], ["FFPROBE_PATH", "ffprobe"]]) {
+      const field = api.fields.find(item => item.key === key);
+      if (!field?.value || field.inherited) continue;
+      if (paths.isAbsolute(field.value)) {
+        result[key] = field.value;
+        continue;
+      }
+      const executable = windows ? command + ".exe" : command;
+      const value = windows ? field.value.toLowerCase() : field.value;
+      if (value !== command && value !== executable) continue;
+      for (const entry of (processEnv.PATH || "").split(paths.delimiter)) {
+        const dir = windows ? entry.replace(/^"(.*)"$/, "$1") : entry;
+        if (!paths.isAbsolute(dir)) continue;
+        const candidate = paths.join(dir, executable);
+        try {
+          if (!(await fs.stat(candidate)).isFile()) continue;
+          await fs.access(candidate, fs.constants.X_OK);
+        } catch {
+          // A missing or inaccessible PATH entry doesn't rule out later ones.
+          continue;
+        }
+        result[key] = candidate;
+        break;
+      }
+    }
+    return result;
   }
 
   async function history(file) {
@@ -235,7 +271,7 @@ function createEnvManager({ files, processEnv, activity = mediaActivity, checkBu
     return { preview, commit };
   }
 
-  return { view, history, prepare };
+  return { view, workerToolPaths, history, prepare };
 }
 
 module.exports = { createEnvManager, mediaActivity };

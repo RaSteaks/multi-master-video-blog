@@ -2,7 +2,7 @@ const { convertUnits } = require("./manager-env-schema.cjs");
 
 function envStyles() {
   return `
-    #envCenter [hidden], #envDialog [hidden] { display: none; }
+    #envCenter [hidden], #envSetup [hidden], #envDialog [hidden] { display: none; }
     #envCenter { min-width: 0; overflow-wrap: anywhere; }
     #envCenter summary { cursor: pointer; font-weight: 600; }
     #envCenter > summary { display: list-item; padding: 15px 16px; font-size: 16px; }
@@ -21,7 +21,7 @@ function envStyles() {
     .env-group summary span { color: var(--muted); margin-left: 8px; font-size: 12px; }
     .env-row, .env-version { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: center; gap: 10px 20px; padding: 11px 16px; border-top: 1px solid var(--line); }
     .env-row[data-changed=true] { box-shadow: inset 3px 0 var(--accent); background: var(--surface-2); }
-    .env-row label { display: block; font-weight: 500; }
+    .env-row label { display: block; color: var(--text); font-weight: 500; }
     .env-row .mono { font-size: 12px; color: var(--muted); }
     .env-controls .cred-input { flex: 1 1 112px; width: 0; }
     .env-controls .env-unit { flex: 0 0 84px; }
@@ -41,6 +41,21 @@ function envStyles() {
     #envDiff ins { color: var(--ok); }
     #envDialog .dlg-ops { flex-wrap: wrap; margin-top: 14px; }
     #envForceLabel { display: block; margin: 10px 0; color: var(--warn); }
+    #envSetup { width: min(680px, calc(100vw - 24px)); max-height: calc(100dvh - 32px); overflow-wrap: anywhere; }
+    #envSetup header { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 16px 16px 0; }
+    #envSetup .setup-help { padding: 6px 16px 14px; color: var(--muted); font-size: 13px; }
+    #envSetup #envPath, #envSetup #envSource, #envSetup .env-group:first-child > summary { display: none; }
+    #envSetup .env-info { padding: 0 16px; }
+    #envSetup .env-info .notice { margin: 0 0 12px; }
+    #envSetup .env-group:first-child { border: 0; }
+    #envSetup .env-group summary { cursor: pointer; font-weight: 600; }
+    #envSetup .env-group:first-child .env-row { grid-template-columns: minmax(0, 1fr); gap: 6px; }
+    #envSetup .env-group:first-child .mono { display: none; }
+    #envSetup .env-row label { font-weight: 600; }
+    #envSetup .env-group:first-child .cred-input { min-width: min(220px, 100%); }
+    #envSetup .env-controls [data-error]:empty { display: none; }
+    #envSetup .env-footer { border-radius: 0; }
+    #envSetup .setup-tools { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 14px; }
     @media (max-width: 740px) {
       #envCenter > summary span { display: block; margin: 4px 0 0 16px; }
       .env-row, .env-version { grid-template-columns: minmax(0, 1fr); }
@@ -49,7 +64,7 @@ function envStyles() {
       #envSearch { max-width: none; flex-basis: 100%; order: 1; }
       #envCount { flex: 1 0 100%; }
       .env-footer .button { flex: 1; }
-      #envCenter .cred-input { font-size: 16px; }
+      #envCenter .cred-input, #envSetup .cred-input { font-size: 16px; }
       .env-controls .env-unit { flex-basis: 76px; }
       .env-controls { gap: 6px; }
       #envDialog { padding: 16px; }
@@ -57,7 +72,7 @@ function envStyles() {
   `;
 }
 
-function envSection(role = "primary") {
+function envSection(role = "primary", platform = process.platform) {
   return `
     <details id="envCenter" class="panel">
       <summary>Configuration / 配置<span>环境变量、应用范围和历史版本</span></summary>
@@ -75,20 +90,31 @@ function envSection(role = "primary") {
           <button type="button" class="button" data-env-view="history" aria-pressed="false">历史</button>
         </div>
       </div>
-      <div class="env-info">
-        <p id="envPath"></p><p id="envSource" class="field-help"></p>
-        <p id="envBlock" class="notice" data-tone="warn" hidden></p>
-        <p id="envMessage" class="notice" role="status" hidden></p>
-      </div>
-      <div id="envFields"></div>
-      <pre id="envRaw" aria-label="已保存的原文（只读，已隐藏密钥和注释）" hidden></pre>
-      <div id="envHistory" hidden></div>
-      <div class="env-footer">
-        <span id="envCount" aria-live="polite">未保存 0 项</span>
-        <button class="button" id="envDiscard" disabled>撤销全部</button>
-        <button class="button primary" id="envPreview" disabled>预览改动</button>
+      <div id="envEditor">
+        <div class="env-info">
+          <p id="envPath"></p><p id="envSource" class="field-help"></p>
+          <p id="envBlock" class="notice" data-tone="warn" hidden></p>
+          <p id="envMessage" class="notice" role="status" data-tone="warn">配置组件未加载，请刷新页面并确认 Manager 已更新并重启。</p>
+        </div>
+        <div id="envFields"></div>
+        <pre id="envRaw" aria-label="已保存的原文（只读，已隐藏密钥和注释）" hidden></pre>
+        <div id="envHistory" hidden></div>
+        <div class="env-footer">
+          <span id="envCount" aria-live="polite">未保存 0 项</span>
+          <button class="button" id="envDiscard" disabled>撤销全部</button>
+          <button class="button primary" id="envPreview" disabled>预览改动</button>
+        </div>
       </div>
     </details>
+    ${role === "primary" ? "" : `<dialog id="envSetup" class="action-dialog" lang="zh-CN" aria-labelledby="envSetupTitle" data-windows="${platform === "win32"}">
+      <header><h2 id="envSetupTitle">节点快速配置</h2><button class="button" id="envClose">关闭</button></header>
+      <p class="setup-help">使用节点服务器上的绝对路径。工作目录须与主站媒体目录分开。保存并应用会启动或重启节点。</p>
+      <div class="setup-tools">
+        ${role === "combined" ? '<button class="button" id="envTools">从主站补全工具路径</button>' : ""}
+        <button class="button" id="envSetupReload">重新读取</button>
+        <button class="button" id="envFull">完整配置与历史</button>
+      </div>
+    </dialog>`}
     <dialog id="envDialog" class="action-dialog" aria-labelledby="envDialogTitle">
       <h2 id="envDialogTitle">预览配置改动</h2>
       <p id="envImpact"></p><div id="envDiff"></div>
@@ -107,15 +133,22 @@ function envSection(role = "primary") {
 // after authentication and inserted with textContent or DOM properties.
 function mountEnvironment(convertUnits) {
   const el = id => document.getElementById("env" + id);
-  const center = el("Center"), dialog = el("Dialog"), fields = el("Fields");
+  const center = el("Center"), dialog = el("Dialog"), fields = el("Fields"), setup = el("Setup");
+  const windows = setup?.dataset.windows === "true";
+  const workerPaths = {
+    VIDEO_WORKER_ROOT: windows ? "D:/VideoWorkerData" : "/var/lib/video-blog-worker",
+    FFMPEG_PATH: windows ? "D:/ffmpeg/bin/ffmpeg.exe" : "/usr/bin/ffmpeg",
+    FFPROBE_PATH: windows ? "D:/ffmpeg/bin/ffprobe.exe" : "/usr/bin/ffprobe"
+  };
   const views = center.querySelectorAll("[data-env-view]");
   const changes = new Map(), errors = new Set();
-  let data, reviewed, pendingId;
+  let data, reviewed, pendingId, setupRequests;
   let loading = false;
   function note(message = "", tone = "warn") {
     el("Message").textContent = message;
     el("Message").hidden = !message;
     el("Message").dataset.tone = tone;
+    if (message && setup?.open) setup.scrollTop = 0;
   }
   function sync() {
     el("Count").textContent = "未保存 " + changes.size + " 项";
@@ -124,6 +157,8 @@ function mountEnvironment(convertUnits) {
     el("Reload").disabled = loading;
     el("File").disabled = loading;
     el("Search").disabled = loading || !data;
+    if (setup) el("SetupReload").disabled = loading;
+    if (el("Tools")) el("Tools").disabled = loading || !data || Boolean(data.source.blocked);
     for (const button of views) button.disabled = loading || !data;
     fields.inert = loading;
     el("History").inert = loading;
@@ -134,9 +169,9 @@ function mountEnvironment(convertUnits) {
     event.preventDefault();
     event.returnValue = "";
   }
-  async function request(route, body) {
+  async function request(route, body, signal) {
     const options = body ? { method: "POST", headers: MUTATION_HEADERS, body: JSON.stringify(body) } : { cache: "no-store" };
-    const response = await managerFetch(apiPath("/api/env" + route), options);
+    const response = await managerFetch(apiPath("/api/env" + route), { ...options, signal });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "请求失败，请重新读取。");
     return result;
@@ -152,6 +187,12 @@ function mountEnvironment(convertUnits) {
     node.type = "button";
     node.onclick = action;
     return node;
+  }
+  function hideWorkerToken() {
+    const reveal = el("Reveal");
+    if (!reveal) return;
+    document.getElementById("field-VIDEO_WORKER_TOKEN").type = "password";
+    reveal.textContent = "显示新令牌";
   }
   function rowFor(field) {
     const row = element("div", "env-row");
@@ -208,18 +249,18 @@ function mountEnvironment(convertUnits) {
     if (field.secret) {
       input.type = "password";
       input.placeholder = "输入新值";
-      input.hidden = true;
+      const workerToken = field.file === "worker" && field.key === "VIDEO_WORKER_TOKEN" && !blocked;
+      input.hidden = !workerToken || field.secret.set;
       const replace = button("替换", () => {
         replace.hidden = true;
         input.hidden = false;
         input.focus();
       });
       replace.disabled = blocked;
-      controls.append(element("span", "cred-state", field.secret.hint), replace);
-      if (field.key === "VIDEO_WORKER_TOKEN" && !blocked) {
+      if (input.hidden) controls.append(element("span", "cred-state", field.secret.hint), replace);
+      if (workerToken) {
+        input.placeholder = "粘贴专用令牌，或点击生成";
         const generate = button("生成令牌", () => {
-          replace.hidden = true;
-          input.hidden = false;
           input.value = Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, "0")).join("");
           input.type = "password";
           reveal.hidden = false;
@@ -227,13 +268,18 @@ function mountEnvironment(convertUnits) {
           update();
           input.focus();
         });
+        generate.hidden = field.secret.set;
+        replace.addEventListener("click", () => { generate.hidden = false; });
         const reveal = button("显示新令牌", () => {
           input.type = input.type === "password" ? "text" : "password";
           reveal.textContent = input.type === "password" ? "显示新令牌" : "隐藏令牌";
           input.select();
         });
+        reveal.id = "envReveal";
         reveal.hidden = true;
-        label.after(element("p", "field-help", "保存后令牌将隐藏。托管节点启动后可生成一次性配对码，无需复制长期令牌。"));
+        label.after(element("p", "field-help", field.secret.set
+          ? "已配置，留空保留原令牌。更换后所有主站都需要重新配对。"
+          : "请使用独立令牌。节点启动后可用一次性配对码连接主站，无需复制令牌。"));
         controls.append(generate, reveal);
       }
     } else if (choices) {
@@ -245,6 +291,7 @@ function mountEnvironment(convertUnits) {
       if (field.min !== undefined) input.inputMode = field.units ? "decimal" : "numeric";
       input.value = original;
       input.placeholder = field.default === "" ? "未设置" : "默认 " + field.default;
+      if (field.file === "worker" && workerPaths[field.key]) input.placeholder = "例如 " + workerPaths[field.key];
     }
     controls.append(input);
     input.oninput = update;
@@ -330,6 +377,7 @@ function mountEnvironment(convertUnits) {
     }
   }
   async function view(name) {
+    hideWorkerToken();
     for (const button of views) {
       const active = name === button.dataset.envView;
       button.classList.toggle("active", active);
@@ -358,6 +406,17 @@ function mountEnvironment(convertUnits) {
     } catch (error) { note(error.message, "bad"); }
     finally { loading = false; sync(); }
   }
+  // An accepted save invalidates the revision even if the follow-up GET
+  // fails. Never reuse that revision with an empty editor or retry a write.
+  function clearEditor() {
+    data = undefined;
+    fields.replaceChildren();
+    changes.clear();
+    errors.clear();
+    el("History").replaceChildren();
+    el("Raw").textContent = el("Path").textContent = el("Source").textContent = "";
+    el("Block").hidden = true;
+  }
   async function load(message, tone) {
     loading = true;
     sync();
@@ -376,17 +435,21 @@ function mountEnvironment(convertUnits) {
       note(message, tone);
     } catch (error) {
       if (data) el("File").value = data.source.file;
-      note((message || "") + " 读取失败，请重试。" + error.message, "bad");
+      note((message || "") + " 读取失败，请点击「重新读取」。" + error.message, "bad");
+      if (!data && el("File").value === "worker" && !setup.open) notify("读取节点配置失败，请重新打开「快速配置」核对。");
     } finally { loading = false; sync(); }
   }
   async function preview(version) {
+    hideWorkerToken();
     if (version && changes.size && !await confirmAction("恢复此版本后将丢弃尚未保存的编辑。", "预览恢复")) return;
     const payload = { file: data.source.file, etag: data.etag, ...(version ? { version } : { changes: Object.fromEntries(changes) }) };
+    const signal = setupRequests?.signal;
     loading = true;
     sync();
     note();
     try {
-      const { preview } = await request("/preview", payload);
+      const { preview } = await request("/preview", payload, signal);
+      if (signal && !setup.open) return;
       reviewed = payload;
       el("DialogTitle").textContent = version ? "恢复历史版本" : "预览配置改动";
       const jobs = preview.jobs;
@@ -412,7 +475,9 @@ function mountEnvironment(convertUnits) {
       el("Apply").disabled = !el("ForceLabel").hidden;
       el("DialogError").textContent = "";
       dialog.showModal();
-    } catch (error) { note(error.message, "bad"); }
+    } catch (error) {
+      if (!signal?.aborted) note(error.message, "bad");
+    }
     finally { loading = false; sync(); }
   }
   async function save(apply) {
@@ -422,8 +487,11 @@ function mountEnvironment(convertUnits) {
     try {
       const result = await request("/save", { ...reviewed, apply, force: apply && el("Force").checked });
       dialog.close();
-      fields.replaceChildren();
-      changes.clear();
+      clearEditor();
+      if (setup?.open) {
+        setup.close();
+        notify(apply ? "正在应用节点配置，请查看当前任务。" : "已保存节点配置，启动或重启节点后生效。");
+      }
       if (result.operation) {
         pendingId = result.operation.id;
         note("配置正在应用，进度和恢复结果会显示在当前任务中。");
@@ -438,7 +506,57 @@ function mountEnvironment(convertUnits) {
       sync();
     }
   }
-  center.ontoggle = () => { if (center.open && !data && !loading) load(); };
+  function showCenter() {
+    center.open = true;
+    center.scrollIntoView({ block: "start" });
+    el("File").focus({ preventScroll: true });
+  }
+  if (setup) {
+    el("Close").onclick = () => setup.close();
+    el("Full").onclick = () => setup.close("full");
+    setup.onclose = () => {
+      // Only the preview and tool suggestions belong to this dialog. The
+      // shared editor's reads and confirmed saves must survive the handoff.
+      setupRequests.abort();
+      setupRequests = undefined;
+      hideWorkerToken();
+      center.append(el("Editor"));
+      if (setup.returnValue === "full") showCenter();
+      else if (changes.size) notify("尚未保存，重新打开快速配置可继续填写。");
+    };
+  }
+  if (el("Tools")) el("Tools").onclick = async () => {
+    const signal = setupRequests.signal;
+    loading = true;
+    sync();
+    try {
+      const { paths } = await request("/worker-tools", undefined, signal);
+      if (!setup.open) return;
+      let filled = 0;
+      const missing = [];
+      for (const [key, name] of [["FFMPEG_PATH", "FFmpeg"], ["FFPROBE_PATH", "FFprobe"]]) {
+        const input = document.getElementById("field-" + key);
+        if (!input || input.disabled || input.type !== "text" || input.value) continue;
+        if (!paths[key]) {
+          missing.push(name);
+          continue;
+        }
+        input.value = paths[key];
+        input.dispatchEvent(new Event("input"));
+        filled++;
+      }
+      const result = filled ? "已从主站补全 " + filled + " 项。" : "";
+      if (missing.length) note(result + "请手动填写 " + missing.join("、") + " 的绝对路径。");
+      else note(result || "没有需要补全的空项。", "ok");
+    } catch (error) {
+      if (!signal.aborted) note("无法读取主站工具路径。" + error.message, "bad");
+    }
+    finally { loading = false; sync(); }
+  };
+  center.ontoggle = () => {
+    if (!center.open) hideWorkerToken();
+    else if (!data && !loading) load();
+  };
   document.addEventListener("click", async event => {
     const target = event.target.closest("[data-configure]");
     if (!target || loading) return;
@@ -446,16 +564,29 @@ function mountEnvironment(convertUnits) {
     const requestedOrigin = target.dataset.origin;
     const direct = target.dataset.direct;
     if (changes.size && data?.source.file !== file && !await confirmAction("切换文件会丢弃未保存的编辑。", "放弃改动")) return;
-    center.open = true;
     if (data?.source.file !== file) {
       el("File").value = file;
-      await load();
+      if (file === "worker") clearEditor();
+      else {
+        await load();
+        if (data?.source.file !== file) return showCenter();
+      }
     }
-    if (data?.source.file !== file) return;
     const key = direct ? "VIDEO_WORKER_DIRECT_ORIGINS" : "VIDEO_WORKER_ORIGINS";
     el("Search").value = file === "api" ? key : "";
     filter();
     await view("fields");
+    if (file === "worker") {
+      // Move the live editor, keeping a single draft, revision and preview.
+      // Service cards are replaced by polling and cannot own form inputs.
+      setup.append(el("Editor"));
+      setupRequests = new AbortController();
+      setup.returnValue = "";
+      setup.showModal();
+      setup.scrollTop = 0;
+      if (!data) await load();
+      return;
+    }
     // Pre-fill a draft only. Keep unrelated allowed addresses and require
     // the same preview, save and API restart as a manual setting change.
     const worker = state?.services.find(item => item.id === "worker");
@@ -480,17 +611,19 @@ function mountEnvironment(convertUnits) {
         note("地址已在配置中。如尚未生效，请保存改动并重启 API，再刷新连接。");
       }
     }
-    center.scrollIntoView({ block: "start" });
-    el("File").focus({ preventScroll: true });
+    showCenter();
   });
   el("Search").oninput = filter;
-  el("File").onchange = el("Reload").onclick = async () => {
+  async function reload() {
+    hideWorkerToken();
     if (changes.size && !await confirmAction("尚有未保存的改动，确定放弃并重新读取？", "放弃改动")) {
       el("File").value = data.source.file;
       return;
     }
     await load();
-  };
+  }
+  el("File").onchange = el("Reload").onclick = reload;
+  if (setup) el("SetupReload").onclick = reload;
   for (const button of views) button.onclick = () => view(button.dataset.envView);
   el("Discard").onclick = renderFields;
   el("Preview").onclick = () => preview();
@@ -500,6 +633,7 @@ function mountEnvironment(convertUnits) {
   el("Apply").onclick = () => save(true);
   dialog.oncancel = event => { if (loading) event.preventDefault(); };
   dialog.onclose = () => { reviewed = undefined; };
+  note();
   return operation => {
     if (pendingId !== operation.id || operation.state === "running") return;
     pendingId = undefined;

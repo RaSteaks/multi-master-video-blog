@@ -141,6 +141,30 @@ async function fixture(t, options = {}) {
   return { root, filename, files, manager };
 }
 
+test("worker tool suggestions use absolute API paths or executable commands on the Manager PATH", async t => {
+  const processEnv = {};
+  const { root, filename, manager } = await fixture(t, { processEnv });
+  const dir = path.join(root, "media tools");
+  await fs.mkdir(dir);
+  const ffmpeg = path.join(dir, process.platform === "win32" ? "ffmpeg.exe" : "ffmpeg");
+  const ffprobe = path.join(dir, process.platform === "win32" ? "ffprobe.exe" : "ffprobe");
+  await fs.writeFile(ffmpeg, "", { mode: 0o700 });
+  await fs.mkdir(ffprobe);
+  processEnv.PATH = ["relative", path.join(root, "missing"), dir].join(path.delimiter);
+  await fs.writeFile(filename, "FFMPEG_PATH=ffmpeg\nFFPROBE_PATH=ffprobe\n");
+  assert.deepEqual(await manager.workerToolPaths(), { FFMPEG_PATH: ffmpeg });
+  await fs.rmdir(ffprobe);
+  await fs.writeFile(ffprobe, "", { mode: 0o700 });
+  assert.deepEqual(await manager.workerToolPaths(), { FFMPEG_PATH: ffmpeg, FFPROBE_PATH: ffprobe });
+  processEnv.PATH = "";
+  assert.deepEqual(await manager.workerToolPaths(), {});
+  await fs.writeFile(filename, "FFMPEG_PATH=./tools/ffmpeg\nFFPROBE_PATH=" + ffprobe + "\n");
+  assert.deepEqual(await manager.workerToolPaths(), { FFPROBE_PATH: ffprobe });
+  processEnv.FFPROBE_PATH = "inherited";
+  await fs.writeFile(filename, "FFMPEG_PATH=/private/ffmpeg?key=hidden\nFFPROBE_PATH=" + ffprobe + "\n");
+  assert.deepEqual(await manager.workerToolPaths(), {});
+});
+
 test("worker settings validate TLS and paths, hide credentials and preserve the previous file on failure", async t => {
   let busy = true;
   const restarts = [];
