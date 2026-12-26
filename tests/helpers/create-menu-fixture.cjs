@@ -108,6 +108,7 @@ async function startFixture({ root = repoRoot, name = "create-menu", cmsPort = 1
           if (key === "_or") return value.some(part => matches(row, part));
           if (key === "_and") return value.every(part => matches(row, part));
           if (key === "_eq") return String(row) === String(value);
+          if (key === "_neq") return String(row) !== String(value);
           if (key === "_lt") return row != null && comparable(row) < comparable(value);
           if (key === "_gt") return row != null && comparable(row) > comparable(value);
           if (key === "_lte") return row != null && comparable(row) <= comparable(value);
@@ -172,7 +173,8 @@ async function startFixture({ root = repoRoot, name = "create-menu", cmsPort = 1
           selected = selected.slice(offset, offset + Number(url.searchParams.get("limit") || 100));
         } else if (!id && url.searchParams.get("sort") === "-created_at,-id") {
           selected.sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")) || b.id - a.id);
-          selected = selected.slice(0, Number(url.searchParams.get("limit") || 100));
+          const offset = Number(url.searchParams.get("offset") || 0);
+          selected = selected.slice(offset, offset + Number(url.searchParams.get("limit") || 100));
         } else if (!id && (collection === "external_projects" || url.searchParams.get("fields") === "id,created_at")) {
           selected.sort(url.searchParams.get("sort") === "id"
             ? (a, b) => a.id - b.id

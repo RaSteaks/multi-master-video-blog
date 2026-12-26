@@ -9,7 +9,10 @@ describe("viewing and author navigation boundaries", () => {
   });
   it("reads seconds while rejecting malformed and non-finite times", () => {
     expect(playbackLinkTime("123.5")).toBe(123.5);
-    for (const time of [null, "", "-2", "Infinity", "NaN", "1:30", "1e3", "9".repeat(400)]) expect(playbackLinkTime(time)).toBe(0);
+    expect(playbackLinkTime("0")).toBe(0);
+    for (const time of [null, undefined, ["1", "2"], "", "-2", "Infinity", "NaN", "1:30", "1e3", "9".repeat(400)]) {
+      expect(playbackLinkTime(time)).toBeUndefined();
+    }
   });
   it("allows local return URLs without accepting URL-normalized external destinations", () => {
     expect(authorReturnPath("/posts/../albums?dialog=upload#photos")).toBe("/albums?dialog=upload#photos");

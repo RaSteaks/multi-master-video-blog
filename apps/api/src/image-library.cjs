@@ -22,13 +22,15 @@ function createImageLibrary({ request, uploadFile, fetchOriginal, publicAssetIds
   const bySize = createKeyedQueue();
   const holders = new Map();
 
-  async function lookup(token, file, readDigest, { uploadKind, signal, acceptMatch }) {
+  async function lookup(token, file, readDigest, { uploadKind, signal, acceptMatch, videoCovers }) {
     const query = new URLSearchParams({
       "filter[filesize][_eq]": String(file.size), "filter[type][_eq]": file.mimeType,
       fields: "id,description,article_upload,image_fingerprint,uploaded_on,modified_on,filename_disk",
       sort: "uploaded_on,id", limit: "50"
     });
-    if (storageLocations) query.set("filter[storage][_in]", storageLocations.join(","));
+    // Read-only video previews can span local and OSS covers. Publishing through
+    // articles or albums still reuses originals only in the configured locations.
+    if (storageLocations && !videoCovers) query.set("filter[storage][_in]", storageLocations.join(","));
     let incoming;
     for (let offset = 0; ; offset += 50) {
       query.set("offset", String(offset));
@@ -39,7 +41,7 @@ function createImageLibrary({ request, uploadFile, fetchOriginal, publicAssetIds
         // Older CMS selections and film scans can lack a pipeline tag. Adopt
         // those only from actual file relations, never from a hand-typed URL.
         const managed = isArticleUpload(candidate) || uploadTag.test(candidate.description) || candidate.image_fingerprint;
-        if (!managed && !(await hasUploadOwner(token, candidate.id, signal))) continue;
+        if (!managed && !(await hasUploadOwner(token, candidate.id, signal, videoCovers))) continue;
         // A size-only probe can rule out a match. A candidate only means the
         // browser must supply a full digest before we can confirm existence.
         if (!readDigest) return candidate;
@@ -77,10 +79,10 @@ function createImageLibrary({ request, uploadFile, fetchOriginal, publicAssetIds
     }
   }
 
-  async function check(token, file, signal, canPreview) {
+  async function check(token, file, signal, canPreview, { videoCovers = false } = {}) {
     const readDigest = file.sha256 === undefined ? undefined : () => file.sha256;
     let found = false;
-    const match = await lookup(token, file, readDigest, { signal, acceptMatch: canPreview && (id => {
+    const match = await lookup(token, file, readDigest, { signal, videoCovers, acceptMatch: canPreview && (id => {
       // A private duplicate confirms existence. Keep looking for a copy this author may see.
       found = true;
       return canPreview(id);
@@ -89,11 +91,12 @@ function createImageLibrary({ request, uploadFile, fetchOriginal, publicAssetIds
     return match && canPreview ? { exists: true, previewId: match.id } : { exists: found || Boolean(match) };
   }
 
-  function browse(token, cursor, types, access, signal) {
-    return browseImageGallery({ request, token, types, storageLocations, publicAssetIds, access, cursor, signal });
+  function browse(token, cursor, types, access, signal, { videoCovers = false } = {}) {
+    return browseImageGallery({ request, token, types, storageLocations: videoCovers ? undefined : storageLocations,
+      publicAssetIds, access, cursor, signal, videoCovers });
   }
 
-  async function hasUploadOwner(token, id, signal) {
+  async function hasUploadOwner(token, id, signal, videoCovers) {
     const eq = { _eq: id };
     const owners = [
       ["album_photos", { _or: [{ sdr_image: eq }, { hdr_image: eq }] }],
@@ -101,6 +104,7 @@ function createImageLibrary({ request, uploadFile, fetchOriginal, publicAssetIds
       ["albums", { cover_image: eq }],
       ["posts", { _or: [{ cover_image: eq }, { backgroundimage: eq }] }]
     ];
+    if (videoCovers) owners.unshift(["video_projects", { cover_image: eq }]);
     for (const [collection, filter] of owners) {
       const params = new URLSearchParams({ filter: JSON.stringify(filter), fields: "id", limit: "1" });
       try {

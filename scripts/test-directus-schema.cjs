@@ -54,6 +54,7 @@ const expectedTables = {
     "label",
     "type",
     "hls_url",
+    "storage_target",
     "file_url",
     "codec",
     "resolution_width",

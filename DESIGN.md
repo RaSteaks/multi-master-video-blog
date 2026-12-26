@@ -121,7 +121,7 @@ and monospace faces; the stacks name PingFang SC, Hiragino Sans GB, Microsoft Ya
 and Noto Sans CJK SC so Chinese resolves the same way on every platform. Chinese
 labels describe actions; HEX, dates, counts and numeric readouts use the monospace
 family with tabular figures. Do not introduce fonts for individual settings; the
-one exception is the author-only `/write` editorial desk (below).
+exceptions are printed matter on the home desk and the author-only `/write` editor (below).
 
 Chinese text is never set below 12px (0.75rem) on public pages, and display
 headings keep near-zero tracking (-0.01em), because CJK glyphs fill their em square.
@@ -446,6 +446,32 @@ readout controls and the em-relative station signs use the `support*` radii.
   inside the opening; albums and laboratory sites dissolve in place. It may wait up
   to 3s for real pixels, then switches directly as any late navigation does.
 
+- `HomeExhibition` continues beneath the contact strip. The bottom edge of
+  the home screen reveals the gallery. Each following room stays pinned over its
+  predecessor while the camera follows a work. The gallery mount, cinema screen,
+  newspaper and monitor are the reference rectangles. Their images dissolve
+  in a common crop. The laboratory is the exception: a 3px #FFBC7A line wipes
+  it in from left to right while the camera is closest, over the still and the
+  desk alike, so a live site never ghosts through a photograph.
+  With no cover the camera follows the physical surface.
+  Plate anchors and depth come from `public/home/scenes.json`. The film list
+  leaves room for the grading console. The monitor opens onto the studio
+  before the WebGL handoff. Only the room at rest accepts input.
+  Adjacent index and paging actions travel through one cut. Longer jumps
+  dim the viewport during the move. A wheel, key or touch cancels travel.
+  Reduced motion shows fully lit rooms in document order without snapping.
+- The journal keeps its heading and archive link on the desk. Up to four
+  issues overlap on ivory newsprint (#ECE5D4) with a centred Songti masthead,
+  double rule, dark ink (#25211B), a photographic print and columns of real
+  article copy. The coverless layout uses a larger headline and a drop cap.
+  A single issue opens directly. With several issues, choose one to fan out
+  the pile and centre that issue, then open it from the sheet or 阅读全文.
+  A mouse over a rear issue draws it aside and raises it above the others
+  without choosing it. An issue that slides beneath a resting pointer stays back.
+  Arrows and horizontal swipes change issues, Escape closes the fan. Back
+  restores the chosen issue and reading position. On a phone the fourth
+  masthead peeks above the others to leave all four targets reachable.
+
 - The loading line ramps from pure black at the left to pure white at its leading
   end, and on finishing reaches the right edge before it fades. SDR is a CSS gradient. `@media (dynamic-range: high)` layers a cICP-tagged
   BT.2100 HLG PNG (`scripts/generate-hlg-ramp.cjs`), whose peak signal follows the
@@ -726,7 +752,7 @@ readout controls and the em-relative station signs use the `support*` radii.
   environment variable name.
 - `/write` keeps its own editorial desk on purpose: a serif display face (Iowan Old
   Style, Noto Serif SC, Songti SC), numbered panels and a decorative ring. This is an
-  author-only exception to the single type system; public pages never borrow it.
+  author-only composition. The public journal uses the serif stack for the printed page.
 - On phones (640px and below), the site name and utility buttons share the first
   header row. The five text links share the full second row, with 44px touch
   targets and horizontal scrolling available when enlarged text needs more room.

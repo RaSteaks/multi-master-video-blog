@@ -18,11 +18,282 @@ Nginx should expose the API through:
 
 Do not expose `8060` directly to the public internet.
 
+## Video versions and storage targets
+
+For an existing installation run `node scripts/setup-directus-schema.cjs --video-versions-only`
+against the intended CMS before updating the API and Web services. Full schema setup and
+`--upgrade-only` also apply this change. It adds `video_masters.storage_target`, makes
+`hls_url` nullable for embeds and adds the Bilibili processing mode. The upgrade checks
+the field again after changing it, verifies the project relation and restores a
+missing inverse field for nested writes. Existing HLS URLs and default versions
+remain unchanged. If a different inverse name is configured, review it before
+upgrading. Enable the existing Directus revalidation flows for immediate public
+updates, or allow the configured Web cache interval to elapse.
+
+The routes below accept the same upload credentials or author session as
+resumable uploads. Paths are relative to the public `/api` prefix.
+
+- `GET /uploads/image-library` returns up to eight authorized image IDs and a
+  `nextCursor`. Pass that value as `cursor` to continue. The gallery includes video
+  project covers alongside readable album and article images. A missing original
+  affects only its own thumbnail.
+- `POST /uploads/image-check` checks a local cover using its `size`, `mimeType` and
+  SHA-256 hex digest (`sha256`). With `preview: true`, a readable match includes a
+  `previewId` for the authenticated thumbnail. The check is read-only. Saving a new
+  video project still uploads the selected cover using the video storage policy.
+- `POST /uploads/video-links` accepts multipart `url`, `label`, `isDefault`, optional
+  `notes`, and either `projectId` or new-project metadata including `title`, `slug`,
+  `published` and an optional `cover`. A matching slug appends to the existing project.
+  A duplicate label returns 409. The API stores a canonical Bilibili BV page in
+  `file_url` with optional `cid` or `p` and start time `t`. It never downloads the video.
+  Only the official player is embedded. Private/unavailable videos and platform restrictions
+  can still prevent playback. A valid link has no HLS or FFprobe verification claim.
+  The API writes `hls_url: null`. If a legacy Directus schema explicitly rejects
+  that null value, the API retries the rejected operation once with an empty string.
+  Creating a project and its first link is a single Directus nested write. The API
+  reads back the version by `project_id` and checks the canonical URL, playback
+  eligibility and default state before returning 201 with `project.masters` and
+  `master`. A missing confirmation returns an error. Reload the project before
+  retrying because a lost response can hide a committed write.
+- `GET /uploads/video-targets` returns configured IDs in default-first order and
+  `maxCoverBytes` (the `MAX_ARTICLE_IMAGE_BYTES` setting, default 12 MiB). Both file
+  uploads and Bilibili links use this limit when a cover is selected. Local disk
+  is always available. The existing OSS configuration enables `oss` as the default.
+  Set `VIDEO_NAS_ROOT` in the API environment to add `nas`. The endpoint never returns
+  mount paths or storage credentials. When remote processing is configured it
+  also returns `workers` with `servers` (ID, name, enabled state and optional `direct`), `defaultId`
+  and `configured`. Older clients can keep using `targets`.
+- `PUT /uploads/video-sessions/:id` and legacy `POST /uploads/videos` accept the optional
+  field `storageTargetId`. New resumable sessions persist the selection. The original,
+  HLS, verification report and paired or generated SDR use the selected target. Covers
+  and the CMS metadata archive still use the shared content storage policy.
+
+For NAS storage, mount the share on the API host and create a dedicated subdirectory
+on the share, e.g. `/mnt/studio/video-blog`. Give the API user read/write access and
+set `VIDEO_NAS_ROOT=/mnt/studio/video-blog`. Keep it separate from public media,
+film scans and upload staging. Use a subdirectory absent from the unmounted host
+filesystem. Do not place other files or symlinks in this directory. With Docker,
+bind-mount this directory into the API container only and set the container path in
+the API environment. Restart the API after configuration changes.
+
+The API owns publication. With local processing or relay uploads the API receives
+the original first. With direct ingest the worker receives it first and delivers
+the verified archive and outputs to the API. The API places verified NAS outputs in the
+mounted directory. URLs under `/media/_nas/<slug>/...` keep the same CMS access checks
+and byte-range support. Keep the mount available for existing playback. Successful NAS
+publication releases the receive spool. A missing NAS is never redirected to OSS.
+
+## Remote video processing
+
+See [worker installation, networking and recovery](../deployment/video-worker/README.md).
+Storage and compute are independent. The API operator authorizes a comma-separated
+list of HTTPS origins or loopback tunnels in `VIDEO_WORKER_ORIGINS`. Restart the
+API after changing this allowlist. With no configured nodes the default is local.
+
+The following routes accept the same credentials and session CSRF controls as
+uploads. Browser paths have the `/api` prefix. Use JSON for registration and changes.
+
+- `GET /uploads/video-workers` lists authorized origins, paired IDs and labels.
+- `POST /uploads/video-workers` accepts `{name, origin, token, setDefault}`.
+  The API verifies the authenticated protocol and capabilities before storing
+  the pairing in its private upload directory. No endpoint returns a saved token.
+- `PUT /uploads/video-workers/loopback` lets a combined Manager pair an allowed
+  HTTP loopback worker. Testing the new credential, retaining the existing ID
+  and setting the requested default share one registry write. The authenticated
+  Manager obtains the destination and credential from its managed process and
+  service configuration. A submitted local address can only confirm that target.
+- `POST /uploads/video-workers/:id/check` returns the primary-to-worker health
+  request time in `latencyMs`, `active`, `capacity`, `maxBytes` and filter capabilities.
+  The startup test exercises Vulkan with libplacebo. It does not measure GPU throughput.
+- `PUT /uploads/video-workers/:id/token` tests and rotates a credential with
+  `{token}`, preserving the ID used by queued jobs.
+- `PUT /uploads/video-workers/default` selects the default with `{id}`. Use
+  `local` for the primary. `DELETE /uploads/video-workers/:id` removes an
+  unused non-default pairing while leaving its published files intact.
+
+Two additional routes require the upload API credential. An author session alone
+cannot use them. Manager calls them through the local Upload API after checking
+the operator's session and server role.
+
+- `GET /uploads/video-workers/connections` returns the effective origins, each
+  registration's control address, optional browser `uploadOrigin`, enabled state
+  and the current default ID.
+- `PUT /uploads/video-workers/connect` accepts `name`, `origin`, optional
+  `setDefault` and either `code` or `token`. The API checks the authorized
+  origin and name before exchanging a code with `POST /v1/pair`. It tests
+  the credential before committing it. Pairing the same origin preserves its
+  name and ID. Each code is issued over the worker's local control channel,
+  lasts five minutes and can be used once. A new code replaces any pending
+  code. Restarting the worker clears pending codes. Rotating the worker's
+  root token invalidates all previously issued credentials.
+
+Resumable manifests and legacy multipart uploads accept `processingServerId`
+alongside `storageTargetId`. Only registered IDs and `local` are accepted. The
+stored manifest pins the server for resumed uploads. Bilibili links bypass this
+pipeline. The primary keeps the original bytes and the publishing credentials.
+The worker receives a fixed processing recipe and numbered input files. Loose
+videos with nonportable names get a safe transport name. The original name
+stays in the upload journal for file matching. Package paths must be portable
+because renaming a member could break an IMF or HLS reference. The primary
+rejects unsupported paths before receiving resumable file bytes. In relay mode
+it identifies IMF sources before dispatch. For direct uploads it inspects the
+returned original package before importing the renditions.
+
+### Primary relay
+
+The initial upload checks that the selected worker is reachable. Once the
+primary has the files, a busy node or temporary outage during admission keeps
+the upload queued as `waiting_worker`. The primary retries automatically and
+sends no source bytes until it has a job ID. Queued jobs do not expire.
+Resumable jobs can report `sending`, `remote_processing` and `retrieving` while
+their state is `processing`. On transient polling failures the primary backs
+off and queries the same job within the worker's 15-minute idle window and
+the configured job deadline. Authentication failures and missing jobs end
+that attempt. A lost start response never triggers a second start command.
+
+Admission can advertise `batch` and `wait` independently. When enabled, consecutive
+files share a transfer using `/v1/jobs/:id/inputs/:index/:count` or
+`/v1/jobs/:id/outputs/:index/:count`. The sender groups at most 64 files and
+64 MiB per batch. The manifest defines the boundaries and each file retains
+its own SHA-256 digest. A single file keeps the original route, including
+large inputs. `GET /v1/jobs/:id/wait` returns on completion or after ten
+seconds. An older peer can still transfer files individually and poll the job.
+
+The primary checks transfer hashes, local playlist references and color
+contracts. A failed import removes only the files created by that attempt.
+Once publication begins, files are retained even if the CMS response is lost.
+When `canRetryProcessing` is true,
+`POST /uploads/video-sessions/:id/retry-processing` requeues the same uploaded
+source on its original node without a new browser upload. It cannot replay
+a completed or ambiguous publication. Each processor has its own queue, with
+up to `VIDEO_REMOTE_CONCURRENCY` distinct remote processors (default 2) per API.
+Local jobs keep their existing resource limits. The primary and worker default
+to a six-hour remote deadline and 24 GiB maximum return size. Calculate space
+for both the original and temporary outputs on each machine.
+
+### Browser to worker to primary
+
+Configure a trusted worker in both `VIDEO_WORKER_ORIGINS` and
+`VIDEO_WORKER_DIRECT_ORIGINS`. The latter accepts comma-separated
+`controlOrigin=browserOrigin` pairs, or a single origin when both are the same.
+For example, a private tunnel at the primary can use
+`http://127.0.0.1:18061=https://studio.example.com`. Only the worker's
+`/v1/ingest/` route needs to be reachable from the author's browser.
+See the [Manager setup](manager-video-worker.md#浏览器直传处理节点).
+
+1. The browser creates a resumable session on the primary using
+   `fields.uploadPath="direct"`, `processingServerId` and `storageTargetId`.
+   The API requires a paired, enabled node advertising `video-blog/delivery/1`.
+   Omitting `uploadPath` keeps the existing local or relay behavior. Cover
+   files stay on the primary. Its chunk endpoint refuses all direct media.
+2. The browser calls `POST /uploads/video-sessions/:id/direct` with its normal
+   authorization and Origin. The primary supplies the worker with a private job
+   ID, file manifest and processing options. It returns `{url,token,challenge,expiresAt}`
+   for this origin and job, valid for ten minutes. Keep the grant in memory,
+   omit cookies and referrers and reject redirects. Never send the worker a
+   blog credential. Renew via the same primary route on expiration or restart.
+3. Use `GET` and `PATCH` on `<url>/<index>` with the grant as a Bearer token.
+   Index only non-cover files in manifest order. Before writing, verify the
+   GET challenge against the grant. Check the offset and every confirmed
+   1 MiB chunk against the reselected file. PATCH uses the headers below.
+   Each worker acknowledgement follows file sync and atomic journal replacement.
+   If the primary reports `offsetsUnavailable`, its offsets for worker files are
+   unknown. Query the worker again before resuming.
+4. Complete on the primary with `{"roots":["…"]}` in worker file order. Each root
+   is SHA-256 of the concatenated lowercase hexadecimal chunk digests, encoded
+   as ASCII without separators. The worker seals complete inputs only. It
+   re-reads the original bytes, checks each root and computes whole-file SHA-256.
+   The primary independently checks both digests during retrieval.
+5. The worker prepares all requested renditions and checks media content before
+   exposing a ready delivery. The primary pulls the archived inputs and numbered
+   output files in batches. It resumes a partial file with a byte range and
+   verifies previously saved files. It can reconstruct an identical HLS member
+   from a verified original of the same size and SHA-256. The `verifying_delivery`
+   phase checks the actual playlist references, variants and color contracts.
+   Only the primary selects final paths, credentials, storage and CMS records.
+
+The private `VIDEO_UPLOAD_ROOT/<session-id>/delivery.json` stores the ordered
+sources (original and transport names), outputs grouped by `primary` and
+`secondary`, processing reports and a private receipt. It is a logical package,
+so no ZIP extraction or additional archive copy is required.
+`result.verification.delivery` contains the version, file counts, logical
+`bytes`, `reusedBytes` and `manifestSha256` over UTF-8 JSON of `[sources, outputs]`.
+The file list digest does not cover the mutable publishing state. Each checked
+version exposes `verification.content`, including a supplied or generated SDR.
+
+For video stream copies, the node compares every decoded frame in the native
+pixel format and checks relative presentation times, display matrices, rotation
+and pixel aspect ratio. For lossy conversions it
+compares every frame with a transformed reference on a 96 × 54 grid (minimum
+24 dB PSNR) and checks timing within 2 ms. A failed libplacebo reference
+that exactly repeats the previous reference frame triggers two independent
+renders from the start of the clip. Both must match the same captured delivery
+pixels at the same timestamp with the original threshold. A failed recheck
+blocks the delivery. `recheckedFrames` records this count. Audio checks use
+channel-wise 8 kHz samples, bounded codec delay and waveform similarity. Each decoded audio
+block retains its presentation timestamp for comparison with the cumulative
+sample count. A gap or drift in only one timeline fails verification even when
+the concatenated PCM bytes match. A track report includes `maxSkew` in seconds
+and the number of matching `discontinuities`. These checks detect content and
+timing errors. They do not guarantee lossless transcoding or
+protect against a dishonest worker. The primary trusts the configured node
+for decoding and independently verifies the files and their references.
+
+A worker restart invalidates grants. It preserves confirmed offsets and sealed
+originals. It restarts unfinished computation on demand and reuses ready
+deliveries. A manual retry rechecks the saved outputs before reusing them.
+Missing, truncated or damaged files and pre-upgrade reports without
+audio clock checks trigger regeneration from the sealed originals. A returned output prefix is reusable only at the same ordinal and
+expected SHA-256. Automatic reconnects keep the original attempt ID.
+A lost acknowledgement after publication retries cleanup only.
+A stale empty reservation can expire when no grant is active. A nonempty
+unacknowledged inbox survives the regular TTL. Explicit cancellation removes
+the node copy. Keep originals while a partial or uncertain CMS write is reviewed.
+
+### Partially published direct uploads
+
+A direct session reports `deliveryReview="required"` when the CMS result is
+uncertain or a requested secondary did not finish. It remains accessible from
+the author task list at `/upload?session=<id>`. The primary journals cleanup
+receipts for confirmed OSS publications independently. Unconfirmed originals
+and the delivery spool stay available until a review decision and worker ACK.
+
+Check the project, existing masters and storage. Add a missing version if
+needed. Confirm that originals and required versions are independently
+recoverable before releasing staging. The author action posts
+`{"checkedPublication":true,"archivedOriginals":true}` to
+`/uploads/video-sessions/:id/review-delivery`. Both confirmations are required.
+The API accepts only an eligible direct delivery with a private receipt. It
+journals the decision before asking the worker to remove its copy. This does
+not create, remove or change a published version, nor does it retry CMS writes.
+
+HTTP 202 with `deliveryReview="releasing"` means the primary is retrying cleanup.
+Read the same session after an outage. HTTP 200 with `deliveryReview="released"`
+means the quota is free. The original publication outcome remains in the
+session. Removing a browser bookmark never confirms a delivery.
+
+### HLS paths and multiple audio tracks
+
+A package keeps its original relative paths, including directories like
+`720p/`. Before receiving resumable uploads, the API rejects nonportable names,
+case and Unicode aliases, traversal and collisions between files and directories.
+When importing an existing HLS package, local playlist and key references must
+remain valid within the package tree.
+
+Single-file sources with more than one audio track use separate AAC/fMP4 HLS
+audio renditions on local, relayed and direct processing paths. The generated
+master links each track through `EXT-X-MEDIA`, preserving the default selection
+and language when available. Empty and single-track inputs retain the usual
+layout. For separate renditions, the video-only playlist contains no audio.
+Use the master playlist for playback. Direct uploads compare each audio rendition
+against its own source track. The primary validates the number of audio tracks
+and their playlist references before import.
+
 ## Resumable browser uploads
 
 The video form uses a durable upload session. Each file is transferred sequentially
 in 1 MiB chunks (the final chunk may be shorter); originals are not recompressed.
-The API writes chunks to a private disk spool and acknowledges them only after
+The receiving service writes chunks to a private disk spool and acknowledges them only after
 the bytes and updated offset journal are saved. Receiving uploads does not occupy
 an FFmpeg processing slot, including under low-resource profiles.
 
@@ -35,10 +306,12 @@ Paths below are relative to the public `/api` prefix:
 | --- | --- |
 | `PUT /uploads/video-sessions/:id` | Create with a client-generated UUID v4 and JSON `{fields, files}`. Reusing the ID with identical metadata returns the existing session; different metadata returns 409. |
 | `GET /uploads/video-sessions/:id` | Read state, phase, file offsets, retention time and final/partial result. |
+| `POST /uploads/video-sessions/:id/direct` | Request or renew the in-memory direct upload grant for a receiving session. |
 | `GET /uploads/video-sessions/:id/files/:index` | Read the confirmed offset and ordered SHA-256 chunk receipts for re-selection verification. |
 | `PATCH /uploads/video-sessions/:id/files/:index` | Send `application/octet-stream`, decimal `Upload-Offset`, and hex SHA-256 `Upload-Checksum`. An offset conflict returns 409; invalid length/checksum never advances the offset. |
-| `POST /uploads/video-sessions/:id/complete` | Validate that every file is complete and durably enqueue once. Return 202 with the same task on repeated calls, including while processing and after completion. |
-| `POST /uploads/video-sessions/:id/cancel` | Cancel a receiving/available queued session; a worker that already owns it returns 409. Retain staged files until their expiration. |
+| `POST /uploads/video-sessions/:id/complete` | Supply `{roots}` for direct media. Validate that every file is complete and durably enqueue once. Return 202 with the same task on repeated calls, including while processing and after completion. |
+| `POST /uploads/video-sessions/:id/review-delivery` | Confirm a checked partial or uncertain direct delivery with both attestations above. Idempotent after the decision is stored. |
+| `POST /uploads/video-sessions/:id/cancel` | Cancel a receiving, available queued or retryable failed session. If the processor already owns it, read the current state after HTTP 409. Direct cancellation releases the remote originals. Local staging expires on the normal schedule. |
 
 `fields` contains the same string metadata as the legacy multipart form.
 `files` is an ordered array of `{field, name, size, type, fingerprint}` entries,
@@ -59,6 +332,10 @@ displayed task ID for authenticated API lookup. Transfer progress represents
 server-confirmed bytes; waiting and processing are separate named states.
 The form polls queued/running jobs every 3 seconds, or 15 seconds while hidden.
 
+When the initial creation request is explicitly rejected, the browser clears
+that pending ID and keeps the files and metadata available for correction.
+A lost creation response or an error while resuming preserves the recovery ID.
+
 Sessions transition through `receiving → queued → processing → completed`.
 Processing uses the existing bounded media limiter and returns its original
 HDR/SDR success or partial-success payload. A full processing queue retains the
@@ -77,7 +354,8 @@ This is not an exactly-once transaction across the filesystem and Directus.
 The private spool defaults to the media directory's sibling
 `.private-media/video-uploads`. It must stay outside the public media tree.
 Sources and journals are retained for seven days after activity/completion by
-default; queued/running jobs do not expire. Cleanup runs every five seconds.
+default. Queued or running jobs and unacknowledged direct media do not expire.
+Cleanup runs every five seconds.
 The defaults reserve at most 20 GiB across 32 sessions and allow 8 GiB per session;
 `MAX_UPLOAD_BYTES` still limits each source file and the existing image limit
 applies to covers. Free disk space is also checked before admission. These bounds
@@ -119,7 +397,8 @@ another machine. Reports, screenshots and the browser trace are retained under
 One configuration controls article, album and video storage. Keep the database
 for Directus editing, relations and queries; OSS receives uploaded assets,
 article Markdown and complete content snapshots with file references. Video
-reception, FFmpeg processing and verification stay on the API server.
+reception and publication stay on the API server. FFmpeg processing can run on
+a [registered worker](#remote-video-processing) without any access to OSS.
 
 For local/native development, edit the existing `apps/cms/directus/.env` using
 its `.env.example` template. Linux systemd uses the existing
@@ -205,7 +484,7 @@ The video API streams bounded multipart uploads (two 8 MiB parts at a time) and
 supplies Content-MD5 on each PUT/part so OSS validates transferred bytes. Each
 file's size and SHA-256 metadata are confirmed through HEAD before CMS publication.
 Segments precede playlists. Conflicting immutable objects are never overwritten.
-The original source/package, HLS tree including verification reports, and successful
+For the OSS target, the original source/package, HLS tree including verification reports, and successful
 manual/automatic SDR renditions are uploaded. Original `/media/...` URLs retain
 CMS publication/author checks, Range, HEAD and conditional requests. Keep the
 bucket private; playback still passes through the API.
@@ -470,9 +749,50 @@ behavior. SDR failure is reported separately without discarding verified HDR10.
 - A single HDR upload may include an optional `sdrVideo` file (a browser-deliverable BT.709 MP4/MOV master). Both files use the same project title, slug, description, tags and cover. The SDR is validated before publishing HDR, then packaged in copy mode as an independent manual `SDR` master. It is not an automatic derivative and does not replace an existing master.
 - `companionSdr.status=ready|failed` reports the supplied SDR independently. If packaging fails after HDR was saved, HTTP 201 retains the HDR and project; `masters` contains only successfully saved masters. The UI offers an add-SDR link using the returned project ID. Do not resend HDR to recover the missing SDR.
 - To add a master later, send `projectId` with the normal source/master fields. Title, slug, description, tags, category, cover and publication state are taken from the existing project and are not modified. `isDefault` defaults to false in this mode. An invalid/deleted ID fails instead of creating another project. Legacy uploads matching an existing slug also reuse its project information.
-- `GET /uploads/video-projects` requires the upload bearer token. It accepts `search` and a one-based `page`, returning up to 20 `projects` and `hasMore`. Pass `id` to load a specific project, including an unpublished one. The upload page supports searching, and `/upload?projectId=<id>` opens the add-master flow with SDR selected initially.
+- `/upload?projectId=<id>` opens the add-version flow. Use [the editor](#editing-an-existing-video) to change existing metadata and sources.
 - Automatic SDR generation occurs only when the primary is HDR10, HLG or Dolby Vision, no project existed at upload resolution, and no `sdrVideo` was supplied. Supplying an invalid SDR does not silently trigger auto generation. Existing projects do not automatically regenerate or backfill SDR.
 - Multipart file limits apply per file. HDR and SDR may have identical filenames; their temporary and saved source paths remain distinct. No upload token is stored in the URL or browser storage.
+
+## Editing an existing video
+
+Open `/upload?projectId=<id>&edit=1` or choose **Edit an existing video** on the
+upload page. These private endpoints accept the upload token or the same author
+session and CSRF header as uploads.
+
+- `GET /uploads/video-projects` supports `search`, one-based `page` (20 results and
+  `hasMore`), or a single `id`. Each project includes its cover ID, metadata and
+  versions. A version includes its ID, type, processing mode, label, playback
+  eligibility and default flag. Only Bilibili versions expose an editable `url`.
+- `PATCH /uploads/video-projects/:id` accepts partial multipart or JSON changes.
+  Use `title`, `category`, `description`, comma-separated `tags`, `published`,
+  `removeCover`, an optional multipart `cover`, `versions` and `defaultMasterId`.
+  Keep the slug unchanged. Send `versions` as an array (JSON text in multipart).
+  Each edit names an existing version ID and a new `label` and/or Bilibili `url`.
+  A nonzero default must be playable on this project. Zero restores automatic
+  selection. Omitting a field preserves it. A successful edit returns the
+  refreshed `project`.
+- For a replacement file, send `projectId`, `replaceMasterId` and a single source
+  of the same master type through the normal file upload flow. It rechecks the
+  target after processing and preserves the version ID, name, order and default.
+  Changing between an embed and a local stream uses a new version set as default.
+
+For example, this edit renames a video, changes part and selects the edited version.
+
+```json
+{
+  "title": "Camera study",
+  "versions": [{ "id": 19, "label": "Main cut", "url": "https://www.bilibili.com/video/BV1B7411m7LV/?p=2" }],
+  "defaultMasterId": 19
+}
+```
+
+The Web and API service accounts must be able to read versions by
+`video_masters.project_id`. An HLS-only rule requiring `verification_status=ready`
+would hide Bilibili rows, which have `status=ready`, `type=custom`,
+`processing_mode=bilibili`, a canonical `file_url` and null `verification_status`.
+Keep the CMS private. The API account also needs permission to create and update
+projects and versions through the `video_projects.masters` relation. The API only
+changes submitted versions belonging to the selected project.
 
 ## Upload Example
 
@@ -553,20 +873,24 @@ These limits apply to each API process, so account for worker count when deployi
 
 ## Stored Output
 
-Source video:
+Single-file and package archives use separate paths.
 
 ```text
 media/<slug>/source/<uploaded-file>
+media/<slug>/source-package/<archive-id>/<original-relative-path>
 ```
 
-HLS:
+For zero or one audio track the generated HLS layout is
 
 ```text
-media/<slug>/<master-type>/master.m3u8
-media/<slug>/<master-type>/media.m3u8
+media/<slug>/<master-type>/<version>/master.m3u8
+media/<slug>/<master-type>/<version>/media.m3u8
 ```
 
-Directus records:
+For multiple audio tracks, the same master references `media_0.m3u8`
+for video and `media_1.m3u8`, `media_2.m3u8` and subsequent playlists for
+the audio tracks. Imported HLS packages can retain their own nested layout.
+Use the following Directus fields to resolve the actual paths.
 
 ```text
 video_projects.cover_image

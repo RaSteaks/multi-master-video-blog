@@ -1,5 +1,6 @@
 const fs = require("node:fs");
 const path = require("node:path");
+const { checkSchemaUrl, redactSchemaOutput } = require("./schema-diagnostics.cjs");
 const {
   loadDirectusEnv,
   openDirectusDatabase,
@@ -23,6 +24,7 @@ const baseUrl = (env.DIRECTUS_URL || env.PUBLIC_URL || `http://${env.HOST || "12
 async function request(pathname, options = {}) {
   const response = await fetch(`${baseUrl}${pathname}`, {
     ...options,
+    redirect: "error",
     headers: {
       "Content-Type": "application/json",
       ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
@@ -46,13 +48,18 @@ async function request(pathname, options = {}) {
   }
 
   if (!response.ok) {
-    const message =
-      typeof data === "object" && data?.errors?.[0]?.message
-        ? data.errors[0].message
-        : text || response.statusText;
-    const error = new Error(`${options.method || "GET"} ${pathname} failed: ${response.status} ${message}`);
+    // Never serialize a proxy body, request or headers. Directus messages
+    // can themselves echo a credential, so redact before bounding each field.
+    const first = data?.errors?.[0];
+    const diagnostic = [first?.extensions?.code, first?.message]
+      .filter(value => typeof value === "string")
+      .map(value => redactSchemaOutput(value, { ...env, REQUEST_TOKEN: options.token })
+        .replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, 300))
+      .filter(value => value && value !== "[redacted]").join(": ");
+    const error = new Error(`${options.method || "GET"} ${pathname} failed: ${response.status}`
+      + (diagnostic ? " " + diagnostic : ""));
     error.status = response.status;
-    error.data = data;
+    error.duplicate = /already exists|not unique|unique constraint/i.test(text);
     throw error;
   }
 
@@ -84,15 +91,13 @@ async function exists(pathname, token) {
   }
 }
 
-function isAlreadyExistsError(error) {
-  const text = JSON.stringify(error.data || {}).toLowerCase();
-  return (
-    error.status === 400 ||
-    error.status === 409 ||
-    text.includes("already exists") ||
-    text.includes("not unique") ||
-    text.includes("unique constraint")
-  );
+async function verifyExisting(error, pathname, token, collection, field, relatedCollection) {
+  if (error.status !== 400 && error.status !== 409 && !error.duplicate) throw error;
+  // A malformed definition can return the same status as a duplicate.
+  // Preserve the original POST failure unless GET identifies the exact object.
+  const existing = await request(pathname, { token }).catch(() => { throw error; });
+  if (existing?.data?.collection !== collection || (field && existing.data.field !== field)
+    || (relatedCollection !== undefined && existing.data.related_collection !== relatedCollection)) throw error;
 }
 
 async function ensureCollection(token, collection) {
@@ -104,12 +109,8 @@ async function ensureCollection(token, collection) {
     });
     console.log(`collection created: ${collection.collection}`);
   } catch (error) {
-    if (isAlreadyExistsError(error)) {
-      console.log(`collection exists: ${collection.collection}`);
-      return;
-    }
-
-    throw error;
+    await verifyExisting(error, `/collections/${collection.collection}`, token, collection.collection);
+    console.log(`collection exists: ${collection.collection}`);
   }
 }
 
@@ -122,19 +123,8 @@ async function ensureField(token, collection, field) {
     });
     console.log(`field created: ${collection}.${field.field}`);
   } catch (error) {
-    if (isAlreadyExistsError(error)) {
-      // A 400 can also mean an invalid field definition. Only accept an
-      // existing field after the API confirms it; otherwise preserve the error.
-      try {
-        await request(`/fields/${collection}/${field.field}`, { token });
-      } catch {
-        throw error;
-      }
-      console.log(`field exists: ${collection}.${field.field}`);
-      return;
-    }
-
-    throw error;
+    await verifyExisting(error, `/fields/${collection}/${field.field}`, token, collection, field.field);
+    console.log(`field exists: ${collection}.${field.field}`);
   }
 }
 
@@ -160,12 +150,9 @@ async function ensureRelation(token, relation) {
     });
     console.log(`relation created: ${relation.collection}.${relation.field}`);
   } catch (error) {
-    if (isAlreadyExistsError(error)) {
-      console.log(`relation exists: ${relation.collection}.${relation.field}`);
-      return;
-    }
-
-    throw error;
+    await verifyExisting(error, `/relations/${relation.collection}/${relation.field}`, token,
+      relation.collection, relation.field, relation.related_collection);
+    console.log(`relation exists: ${relation.collection}.${relation.field}`);
   }
 }
 
@@ -516,7 +503,7 @@ const collections = [
     meta: {
       collection: "video_masters",
       icon: "switch_video",
-      note: "Playable SDR, HDR10, HLG, Dolby Vision, or custom HLS masters.",
+      note: "Verified HLS masters and embedded Bilibili playback versions.",
       display_template: "{{label}}"
     },
     schema: {}
@@ -637,7 +624,8 @@ const verificationStatusTypes = [
 
 const processingModeTypes = [
   { text: "Copy / Remux", value: "copy" },
-  { text: "Transcode", value: "transcode" }
+  { text: "Transcode", value: "transcode" },
+  { text: "Bilibili embed", value: "bilibili" }
 ];
 
 const displayGamutTypes = [
@@ -777,8 +765,10 @@ const fields = {
     integerField("project_id", { required: true }),
     stringField("label", true, { width: "half" }),
     selectField("type", masterTypes, true),
-    stringField("hls_url", true),
+    // Embedded versions have a canonical page in file_url and no HLS manifest.
+    stringField("hls_url"),
     stringField("file_url"),
+    stringField("storage_target"),
     stringField("codec", false, { width: "half" }),
     integerField("resolution_width"),
     integerField("resolution_height"),
@@ -1663,12 +1653,44 @@ async function repairSiteColorValidation(token) {
   }
 }
 
+async function verifyVideoVersionRelation(token) {
+  // Reading versions uses the foreign key. Transactional creates and edits also
+  // need the inverse name, which older one-way relations may not have registered.
+  const endpoint = "/relations/video_masters/project_id";
+  let relation = (await request(endpoint, { token })).data;
+  if (relation?.related_collection === "video_projects" && !relation.meta?.one_field) {
+    await request(endpoint, { token, method: "PATCH", body: { meta: { one_field: "masters" } } });
+    relation = (await request(endpoint, { token })).data;
+  }
+  if (relation?.related_collection !== "video_projects" || relation.meta?.one_field !== "masters") {
+    throw new Error("Expected video_projects.masters to reference video_masters.project_id. Check the existing CMS relation.");
+  }
+}
+
+async function ensureVideoVersions(token) {
+  const endpoint = "/fields/video_masters/hls_url";
+  let field = (await request(endpoint, { token })).data;
+  if (field.schema?.is_nullable === false || field.meta?.required) {
+    await request(endpoint, {
+      method: "PATCH", token,
+      body: { meta: { required: false }, schema: { is_nullable: true } }
+    });
+    field = (await request(endpoint, { token })).data;
+  }
+  if (field.schema?.is_nullable !== true || field.meta?.required) {
+    throw new Error("video_masters.hls_url must allow null for embedded video versions.");
+  }
+  await ensureSelectChoice(token, "/fields/video_masters/processing_mode",
+    processingModeTypes.find(choice => choice.value === "bilibili"));
+}
+
 async function main() {
   const args = process.argv.slice(2);
-  const narrow = ["--home-portfolio-only", "--video-source-format-only", "--external-projects-only", "--content-order-only", "--project-layouts-only", "--image-reuse-only", "--upgrade-only"];
+  const narrow = ["--home-portfolio-only", "--video-source-format-only", "--video-versions-only", "--external-projects-only", "--content-order-only", "--project-layouts-only", "--image-reuse-only", "--upgrade-only"];
   if (args.length > 1 || args.some((arg) => !narrow.includes(arg))) {
     throw new Error(`Usage: node scripts/setup-directus-schema.cjs [${narrow.join(" | ")}]`);
   }
+  checkSchemaUrl(baseUrl);
   const token = await login();
 
   if (args.includes("--home-portfolio-only")) {
@@ -1724,6 +1746,15 @@ async function main() {
     return;
   }
 
+  if (args.includes("--video-versions-only")) {
+    await ensureField(token, "video_masters", fields.video_masters.find(field => field.field === "storage_target"));
+    await ensureField(token, "video_projects", fields.video_projects.find(field => field.field === "masters"));
+    await ensureVideoVersions(token);
+    await ensureRelation(token, relations.find(relation => relation.collection === "video_masters" && relation.field === "project_id"));
+    await verifyVideoVersionRelation(token);
+    return;
+  }
+
   if (args.includes("--video-source-format-only")) {
     await ensureField(token, "video_masters", fields.video_masters.find((field) => field.field === "source_format"));
     await verifyVideoSourceFormat(token);
@@ -1741,6 +1772,7 @@ async function main() {
   }
 
   await ensureSelectChoice(token, "/fields/film_scan_jobs/status", { text: "Resource blocked", value: "resource_blocked" });
+  await ensureVideoVersions(token);
   await ensureSelectChoice(token, "/fields/album_photo_renditions/kind", renditionKinds[0]);
   await ensureFilmScanSourceSizeType(token);
   await ensureImageSizeIndex(token);
@@ -1749,6 +1781,7 @@ async function main() {
     await ensureRelation(token, relation);
   }
   await verifyArticleGrantRelation(token);
+  await verifyVideoVersionRelation(token);
 
   await repairSiteColorValidation(token);
   await verifyVideoSourceFormat(token);
@@ -1771,6 +1804,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(error);
+  console.error(redactSchemaOutput(error.message, env));
   process.exit(1);
 });

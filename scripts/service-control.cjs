@@ -1,5 +1,13 @@
 const manager = require("./manager-dashboard.cjs");
 
+function pullOptions() {
+  const [commit, flag, previous, ...extra] = process.argv.slice(4);
+  if (flag !== undefined && (flag !== "--supersede" || !previous || extra.length)) {
+    throw new Error("Expected [COMMIT] or NEW --supersede PENDING with full commit IDs.");
+  }
+  return { target: manager.parseRepoTarget(commit, Boolean(flag)), supersedeTarget: manager.parseRepoTarget(previous) };
+}
+
 async function main() {
   const [id, action = "status"] = process.argv.slice(2);
   if (id === "processes") {
@@ -14,8 +22,8 @@ async function main() {
     if (action === "status") return manager.repoStatus();
     if (action === "fetch") return manager.withOperation("repo:fetch", manager.handleRepoFetch);
     if (action === "pull") {
-      const target = manager.parseRepoTarget(process.argv[4]);
-      return manager.withOperation("repo:pull", () => manager.handleRepoPull(target));
+      const options = pullOptions();
+      return manager.withOperation("repo:pull", () => manager.handleRepoPull(options.target, false, options.supersedeTarget));
     }
     throw new Error("Expected repo status|fetch|pull [COMMIT].");
   }
@@ -27,19 +35,20 @@ async function main() {
       }
       return status;
     }
-    const options = action === "pull-update" ? { target: manager.parseRepoTarget(process.argv[4]) } : {};
+    const options = action === "pull-update" ? pullOptions() : {};
     return manager.withOperation(action, () => manager.handleStackAction(action, options));
   }
   const service = manager.serviceMap.get(id);
   if (!service) throw new Error("Unknown service: " + id);
+  manager.requireService(id);
   if (action === "status") {
-    return manager.getServiceStatus(service, await manager.getDatabaseStatus());
+    return manager.getServiceStatus(service, id === "postgres" ? await manager.getDatabaseStatus() : null);
   }
   if (action === "health") {
-    if (service.kind === "process") await manager.waitForProcessHealth(service);
+    if (service.kind === "process" && id !== "worker") await manager.waitForProcessHealth(service);
     else {
       // Windows service state alone does not prove that the configured DB works.
-      const status = await manager.getServiceStatus(service, await manager.getDatabaseStatus());
+      const status = await manager.getServiceStatus(service, id === "postgres" ? await manager.getDatabaseStatus() : null);
       if (!status.healthy) throw new Error(service.name + ": " + (status.error || "not healthy"));
     }
     return { message: service.name + " is healthy." };

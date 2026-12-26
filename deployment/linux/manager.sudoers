@@ -6,3 +6,8 @@ admin ALL=(root) NOPASSWD: /usr/bin/systemctl start video-blog-web.service, /usr
 admin ALL=(root) NOPASSWD: /usr/bin/systemctl start video-blog-web-build.service
 # Manager restarts itself; --no-block lets systemd stop the requesting process safely.
 admin ALL=(root) NOPASSWD: /usr/bin/systemctl --no-block restart video-blog-manager.service
+# Optional root-owned helper. No wildcard, shell, interpreter or checkout path.
+admin ALL=(root) NOPASSWD: NOSETENV: NOLOG_INPUT: NOLOG_OUTPUT: /usr/local/libexec/video-blog-env-writer api, /usr/local/libexec/video-blog-env-writer cms, /usr/local/libexec/video-blog-env-writer web, /usr/local/libexec/video-blog-env-writer resources
+# Optional managed worker. Only these operations and its fixed environment slot.
+admin ALL=(root) NOPASSWD: /usr/bin/systemctl start video-blog-worker.service, /usr/bin/systemctl stop video-blog-worker.service, /usr/bin/systemctl enable video-blog-worker.service, /usr/bin/systemctl disable video-blog-worker.service
+admin ALL=(root) NOPASSWD: NOSETENV: NOLOG_INPUT: NOLOG_OUTPUT: /usr/local/libexec/video-blog-env-writer worker

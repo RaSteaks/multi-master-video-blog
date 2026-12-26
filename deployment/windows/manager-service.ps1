@@ -3,13 +3,17 @@ param(
   [string]$Action = "status",
   [string]$ProjectRoot = (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent),
   [int]$Port = 0,
-  [int]$WaitSeconds = 20
+  [int]$WaitSeconds = 20,
+  [int]$ExpectedPid = 0,
+  [string]$NodePath = "node.exe"
 )
 $ErrorActionPreference = "Stop"
+# A dashboard handoff must launch the same runtime that passed preflight.
+$NodePath = (Get-Command -Name $NodePath -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 # Resolve the same configured port as the Node manager, without exposing credentials.
 if (-not $Port) {
   $configPath = Join-Path $ProjectRoot "scripts/manager-dashboard.cjs"
-  $portText = & node -e "console.log(require(process.argv[1]).managerStatus().port)" $configPath
+  $portText = & $NodePath -e "console.log(require(process.argv[1]).managerStatus().port)" $configPath
   if ($LASTEXITCODE -ne 0) { throw "Could not read Manager configuration." }
   $Port = [int]$portText
 }
@@ -25,7 +29,11 @@ function Assert-ManagerOwner($OwnerId) {
   }
 }
 function Stop-Manager {
-  $owners = Get-ManagerOwners
+  $owners = @(Get-ManagerOwners)
+  # A delayed dashboard request must never stop a successor on the same port.
+  if ($ExpectedPid -and ($owners.Count -ne 1 -or $owners[0] -ne $ExpectedPid)) {
+    throw "Manager PID $ExpectedPid no longer owns port $Port. Restart cancelled."
+  }
   foreach ($owner in $owners) {
     Assert-ManagerOwner $owner
     try { Stop-Process -Id $owner -Force -ErrorAction Stop }
@@ -53,7 +61,7 @@ function Start-Manager {
   $previousPort = $env:MANAGER_PORT
   try {
     $env:MANAGER_PORT = [string]$Port
-    $child = Start-Process -FilePath "node.exe" `
+    $child = Start-Process -FilePath $NodePath `
       -ArgumentList @('"' + (Join-Path $ProjectRoot "scripts/manager-dashboard.cjs") + '"') `
       -WorkingDirectory $ProjectRoot `
       -RedirectStandardOutput (Join-Path $logDir "manager.out.log") `

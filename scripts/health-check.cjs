@@ -1,5 +1,8 @@
 const { directusHealth } = require("./directus-health.cjs");
 const { loadDirectusEnv } = require("./directus-db-utils.cjs");
+const { managerStatus } = require("./manager-dashboard.cjs");
+const { workerControl } = require("../apps/api/src/video-worker-control.cjs");
+const path = require("node:path");
 
 const checks = [
   ["frontend", "http://127.0.0.1:3000"],
@@ -44,7 +47,14 @@ async function check(name, url) {
 }
 
 async function main() {
-  const results = await Promise.all(checks.map(([name, url]) => check(name, url)));
+  const role = managerStatus().role;
+  const results = role === "worker" ? [] : await Promise.all(checks.map(([name, url]) => check(name, url)));
+  if (role !== "primary") {
+    const started = Date.now();
+    const worker = await workerControl(path.resolve(__dirname, ".."));
+    results.push({ name: "video_worker", ok: Boolean(worker?.ready), status: worker?.ready ? "ready" : null,
+      error: "Worker not ready", elapsed: Date.now() - started });
+  }
 
   for (const result of results) {
     const status = result.ok ? "ok" : "failed";

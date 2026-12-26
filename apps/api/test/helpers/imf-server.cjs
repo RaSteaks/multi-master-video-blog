@@ -9,8 +9,11 @@ function loadServer(root, ffmpeg, ffprobe) {
     ...require("../../src/imf.cjs"), ...require("../../src/video-sdr.cjs"),
     ...require("../../../../shared/video-source-format.cjs"),
     ...require("../../src/video-integrity.cjs"), ...require("../../src/hls-metadata.cjs"),
+    ...require("../../src/video-content-check.cjs"),
+    validateHlsPaths: require("../../src/video-worker-protocol.cjs").validateHlsPaths,
     ...require("../../src/video-color-evidence.cjs"),
     ...require("../../src/multipart-utils.cjs"),
+    newVideoProject: require("../../src/video-projects.cjs").newVideoProject,
     // VM fixtures share the production resource and cross-volume upload adapters.
     ...require("../../src/resource-io.cjs"),
     mediaContext: new (require("node:async_hooks").AsyncLocalStorage)(),
@@ -23,7 +26,8 @@ function loadServer(root, ffmpeg, ffprobe) {
     // Shared storage/admission has its own focused suite; retain real media processing here.
     legacyUploadSlots: { acquire: async () => () => {} },
     videoUploads: { reserveLegacy: async () => () => {} },
-    videoStorage: require("../../src/video-storage.cjs").createVideoStorage({}),
+    videoWorkers: require("../../src/video-workers.cjs").createVideoWorkers({ env: {}, root }),
+    videoStorage: require("../../src/video-storage.cjs").createVideoStorage({ mediaRoot: root }),
     VIDEO_PROCESS_TIMEOUT_MS: 3600000, VIDEO_SDR_PROCESS_TIMEOUT_MS: 3600000,
     HDR_MASTER_TYPES: new Set(["hdr10", "hlg", "dolby_vision"]),
     MASTER_TYPES: new Set(["sdr", "hdr10", "hlg", "dolby_vision", "custom"]),

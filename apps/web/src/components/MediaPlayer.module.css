@@ -1,3 +1,32 @@
+.versions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: 0.875rem;
+}
+
+.versions span { margin-right: 4px; }
+.versions button {
+  min-height: 42px;
+  max-width: 100%;
+  padding: 8px 16px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--text);
+  background: transparent;
+  font: inherit;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.versions button:hover { border-color: var(--text-secondary); }
+.versions button[aria-pressed="true"] {
+  color: var(--background);
+  background: var(--text);
+}
+.versions a { margin-left: auto; color: var(--accent); }
+
 /* Master-switch feedback for MediaPlayer. Durations and easing are the globals.css
    motion tokens; nothing here tints, dims or blurs the picture being compared. */
 

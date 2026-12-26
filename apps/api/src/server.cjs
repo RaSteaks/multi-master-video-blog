@@ -11,7 +11,7 @@ const { pipeline } = require("node:stream/promises");
 const { AsyncLocalStorage } = require("node:async_hooks");
 const { resolveResourceProfile } = require("../../../config/resource-profile.cjs");
 const { loadStorageEnvironment, contentStorageConfig, fileStorageLocations } = require("../../../config/storage.cjs");
-const { mediaThreadArgs, downloadToFile, moveUploadFile } = require("./resource-io.cjs");
+const { mediaInputArgs, mediaThreadArgs, downloadToFile, moveUploadFile } = require("./resource-io.cjs");
 const { configureFilmResources } = require("./film-scan-utils.cjs");
 const zlib = require("node:zlib");
 const { createMultipartParser } = require("./multipart-utils.cjs");
@@ -60,7 +60,11 @@ const {
 const { createDirectusClient } = require("./directus-client.cjs");
 const { createTaskLimiter, createKeyedQueue, waitForShared } = require("./task-limiter.cjs");
 const { createVideoUploadStore } = require("./video-upload-store.cjs");
+const { createVideoWorkers } = require("./video-workers.cjs");
+const { startVideoWorker, workerEnvironment } = require("./video-worker.cjs");
 const { createVideoStorage } = require("./video-storage.cjs");
+const { createVideoProjects, newVideoProject, VIDEO_EDIT_FIELDS } = require("./video-projects.cjs");
+const { parseBilibiliVideo } = require("../../../shared/bilibili-video.cjs");
 const { createContentArchive } = require("./content-archive.cjs");
 const { createCachedProbe } = require("./cached-probe.cjs");
 const { createAssetAuthorizer } = require("./asset-access.cjs");
@@ -83,14 +87,29 @@ const {
   validateSdrDerivative
 } = require("./video-sdr.cjs");
 const { hashDolbyRpu, compareHdrMetadata } = require("./video-integrity.cjs");
+const { checkMediaContent, checkCopiedDisplay } = require("./video-content-check.cjs");
+const { validateHlsPaths } = require("./video-worker-protocol.cjs");
 const { readVideoSampleEntries, videoBitDepth, probeElementaryColor, colorEvidence } = require("./video-color-evidence.cjs");
 const { audioCodecFromProbe, hlsAttributesFromProbe, videoCodecFromProbe } = require("./hls-metadata.cjs");
 const { inspectImfPackage, imfPackageRelativePath, hashImfPackage, applyImfColor, buildImfEncode, validateImfOutput } = require("./imf.cjs");
 const { sanitizeSourceFormat, sourceFormatFromProbe, sourceFormatForPlayback } = require("../../../shared/video-source-format.cjs");
+const { hasArticleBody } = require("../../../shared/article-reading-directive.cjs");
 
 const ROOT = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(ROOT, "..", "..");
-const env = loadEnv(path.join(ROOT, ".env"));
+const workerMode = process.argv[2] === "--video-worker";
+const probeMode = process.argv[2] === "--video-worker-probe";
+function serviceEnvironment() {
+  if (probeMode) return { FFMPEG_PATH: process.env.FFMPEG_PATH, FFPROBE_PATH: process.env.FFPROBE_PATH };
+  if (!workerMode) return loadEnv(path.join(ROOT, ".env"));
+  if (!process.argv.includes("--worker-config")) return workerEnvironment(process.env);
+  // Read only the worker's own fields. In particular this editable file cannot
+  // inject runtime flags via NODE_OPTIONS or import site credentials.
+  const filename = path.join(REPO_ROOT, "deployment/video-worker/worker.env");
+  const settings = require("node:util").parseEnv(fs.readFileSync(filename, "utf8"));
+  return workerEnvironment({ ...settings, ...process.env });
+}
+const env = serviceEnvironment();
 const resourceLimits = resolveResourceProfile(env);
 configureFilmResources(resourceLimits);
 // Context carries cancellation into nested FFmpeg calls without reacquiring a slot.
@@ -144,8 +163,7 @@ const ARTICLE_API_TOKEN =
 const ARTICLE_USES_UPLOAD_TOKEN = !configuredArticleApiToken && Boolean(UPLOAD_API_TOKEN);
 const MEDIA_ROOT = path.resolve(ROOT, env.MEDIA_ROOT || "../../media");
 const VIDEO_UPLOAD_ROOT = path.resolve(env.VIDEO_UPLOAD_ROOT || path.join(MEDIA_ROOT, "..", ".private-media", "video-uploads"));
-const videoStorage = createVideoStorage({ mediaRoot: MEDIA_ROOT,
-  journalRoot: path.join(VIDEO_UPLOAD_ROOT, "..", "video-oss"), env });
+const videoWorkers = createVideoWorkers({ env, root: VIDEO_UPLOAD_ROOT });
 const contentArchive = createContentArchive({ config: sharedStorageConfig,
   journalRoot: path.join(VIDEO_UPLOAD_ROOT, "..", "content-archive"),
   request: async route => directusRequest(route, await directusLogin()) });
@@ -184,6 +202,8 @@ const FILM_SCAN_PROCESS_TIMEOUT_MS = positiveInteger(
 // Private work lives beside, never inside, the public media tree (same volume by default).
 const FILM_SCAN_ROOT = path.resolve(ROOT, env.FILM_SCAN_ROOT ||
   path.join(MEDIA_ROOT, "..", ".private-media", "film-scans"));
+const videoStorage = createVideoStorage({ mediaRoot: MEDIA_ROOT, privateRoots: [FILM_SCAN_ROOT, VIDEO_UPLOAD_ROOT],
+  journalRoot: path.join(VIDEO_UPLOAD_ROOT, "..", "video-oss"), env });
 const FFMPEG_PATH = env.FFMPEG_PATH || resolveOptionalPackage("ffmpeg-static") || "ffmpeg";
 const FFPROBE_PATH =
   env.FFPROBE_PATH || resolveOptionalPackage("ffprobe-static", "path") || "ffprobe";
@@ -282,6 +302,12 @@ const authorizeAsset = createAssetAuthorizer({
 const homePortfolio = require("./home-portfolio.cjs").createHomePortfolio(
   async (route, options) => directusRequest(route, await directusLogin(), options)
 );
+const videoProjects = createVideoProjects({
+  request: async (route, options) => directusRequest(route, await directusLogin(), options),
+  uploadCover: async (file, title) => directusUploadFile(await directusLogin(), file, `${title} cover`, { storageKind: "video" }),
+  removeUploadedCover: async id => rollbackDirectusFiles(await directusLogin(), [id]),
+  parseTags
+});
 const externalProjects = createExternalProjects({
   request: async (route, options) => directusRequest(route, await directusLogin(), options),
   uploadCover: async (file, title) => directusUploadFile(await directusLogin(), file, title),
@@ -494,19 +520,19 @@ function parseNullableInteger(value) {
 }
 
 function parseTags(value) {
-  if (!value) {
-    return [];
+  if (!value) return [];
+  // The append path serializes existing tags as a JSON array. A single typed
+  // tag such as "2026" is plain text even though it also happens to be JSON.
+  const text = String(value).trim();
+  if (text.startsWith("[")) {
+    try {
+      const tags = JSON.parse(text);
+      if (Array.isArray(tags)) return tags.map(String);
+    } catch {
+      // Brackets are also valid text in comma-separated labels.
+    }
   }
-
-  try {
-    const parsed = JSON.parse(value);
-    return Array.isArray(parsed) ? parsed.map(String) : [];
-  } catch {
-    return String(value)
-      .split(",")
-      .map((item) => item.trim())
-      .filter(Boolean);
-  }
+  return text.split(/[,，]/).map(item => item.trim()).filter(Boolean);
 }
 
 function validateSlug(slug) {
@@ -571,6 +597,9 @@ function cmsAccessError(error) {
 function runProcess(command, args, options = {}) {
   options = { ...options, signal: options.signal || mediaContext.getStore()?.signal };
   args = mediaThreadArgs(args, resourceLimits.ffmpegThreads, command === FFPROBE_PATH);
+  const worker = Boolean(mediaContext.getStore()?.workerRoot);
+  if (command === FFPROBE_PATH) args = [...mediaInputArgs(args.at(-1), worker), ...args];
+  else args = args.flatMap((arg, index) => arg === "-i" ? [...mediaInputArgs(args[index + 1], worker), arg] : [arg]);
   return new Promise((resolve, reject) => {
     if (options.signal?.aborted) {
       reject(options.signal.reason || httpError(499, "Processing was canceled."));
@@ -1554,7 +1583,7 @@ function normalizeArticleUpload(fields, files) {
   if (Buffer.byteLength(content, "utf8") > MAX_ARTICLE_MARKDOWN_BYTES) {
     throw httpError(413, `Markdown exceeds ${MAX_ARTICLE_MARKDOWN_BYTES} bytes.`);
   }
-  if (published && !content.trim()) {
+  if (published && !hasArticleBody(content)) {
     throw httpError(400, "content is required when publishing an article.");
   }
   if (category && category.length > 100) {
@@ -1836,40 +1865,56 @@ function defaultTransferFunction(masterType) {
   return masterType === "sdr" ? "BT.709" : "PQ / ST2084";
 }
 
-async function moveSourceFile(file, metadata) {
+async function moveSourceFile(file, metadata, pendingImports) {
   if (!file) {
     throw httpError(400, "Missing source video file.");
   }
 
-  const sourceDir = path.join(MEDIA_ROOT, metadata.slug, "source");
+  const root = videoStorage.workingRoot(metadata.storageTargetId);
+  const sourceDir = path.join(root, metadata.slug, "source");
   const sourcePath = path.join(sourceDir, `${Date.now()}-${crypto.randomUUID()}-${file.filename}`);
 
-  assertInside(MEDIA_ROOT, sourceDir);
-  assertInside(MEDIA_ROOT, sourcePath);
+  assertInside(root, sourceDir);
+  assertInside(root, sourcePath);
 
   await fsp.mkdir(sourceDir, { recursive: true });
   await moveUploadFile(file.tempPath, sourcePath);
+  pendingImports?.push(sourcePath);
 
   return sourcePath;
 }
 
-async function moveMasterPackageFiles(files, metadata) {
-  if (!files?.length) {
-    throw httpError(400, "Missing Dolby Vision master package files.");
-  }
+async function inspectUploadedPackage(files, metadata) {
+  if (!files?.length) throw httpError(400, "Missing Dolby Vision master package files.");
+  if (metadata.sourceKind !== "master_package") return null;
+  return inspectImfPackage(files.map(file => ({
+    ...file, filename: file.originalName || file.filename, packagePath: file.tempPath
+  })));
+}
 
-  const sourceImf = metadata.sourceKind === "master_package"
-    ? await inspectImfPackage(files.map(file => ({ ...file, filename: file.originalName || file.filename, packagePath: file.tempPath }))) : null;
+async function moveMasterPackageFiles(files, metadata, { sourceImf, pendingImports } = {}) {
+  if (sourceImf === undefined) sourceImf = await inspectUploadedPackage(files, metadata);
+  // Multipart staging uses sanitized temporary names. The package archive
+  // must retain the original names referenced by the playlists, including
+  // extensionless directories such as "720p" and Unicode paths.
+  const hls = metadata.sourceKind === "hls_package";
+  const names = files.map(file => (file.originalName || file.filename).replaceAll("\\", "/"));
+  if (hls) validateHlsPaths(names);
   // Each source archive is immutable, including when replacing its playback rendition.
-  const packageDir = path.join(MEDIA_ROOT, metadata.slug, "source-package", crypto.randomUUID());
-  assertInside(MEDIA_ROOT, packageDir);
+  const root = videoStorage.workingRoot(metadata.storageTargetId);
+  const packageDir = path.join(root, metadata.slug, "source-package", crypto.randomUUID());
+  assertInside(root, packageDir);
 
   await fsp.mkdir(packageDir, { recursive: true });
+  // Register the directory before the first move, including partial archives.
+  pendingImports?.push(packageDir);
 
   const movedFiles = [];
   const destinations = new Set();
-  for (const file of files) {
-    const relative = sourceImf ? imfPackageRelativePath(file.originalName || file.filename) : safeRelativePath(file.filename);
+  for (const [index, file] of files.entries()) {
+    let relative = names[index];
+    if (sourceImf) relative = imfPackageRelativePath(relative);
+    else if (!hls) relative = safeRelativePath(file.filename);
     // Reject case aliases too: deployments may use a case-insensitive filesystem.
     const collisionKey = relative.normalize("NFC").toLowerCase();
     if (destinations.has(collisionKey)) throw httpError(422, "Package filenames collide after normalization.");
@@ -1880,7 +1925,7 @@ async function moveMasterPackageFiles(files, metadata) {
     await moveUploadFile(file.tempPath, targetPath);
     movedFiles.push({
       ...file,
-      filename: sourceImf ? file.originalName || file.filename : file.filename,
+      filename: sourceImf || hls ? names[index] : file.filename,
       packagePath: targetPath,
       packageRelativePath: relative
     });
@@ -1983,8 +2028,9 @@ async function prepareOutputDir(metadata) {
   const typeSegment = metadata.masterType.replace("_", "-");
   const labelSegment = safePathSegment(metadata.label || defaultLabel(metadata.masterType), "master");
   const versionSegment = `${Date.now()}-${labelSegment}`;
-  const outputDir = path.join(MEDIA_ROOT, metadata.slug, typeSegment, versionSegment);
-  assertInside(MEDIA_ROOT, outputDir);
+  const root = videoStorage.workingRoot(metadata.storageTargetId);
+  const outputDir = path.join(root, metadata.slug, typeSegment, versionSegment);
+  assertInside(root, outputDir);
 
   if (fs.existsSync(outputDir)) {
     const entries = await fsp.readdir(outputDir);
@@ -1998,30 +2044,36 @@ async function prepareOutputDir(metadata) {
 }
 
 async function probeMediaStreams(sourcePath) {
-  return withLocalHlsInput(sourcePath, async inputPath => {
-    const localHls = path.extname(inputPath).toLowerCase() === ".m3u8";
-    const { stdout } = await runProcess(FFPROBE_PATH, [
-      "-v", "error", "-show_streams", "-show_data", "-show_entries", "stream:format=format_name", "-of", "json",
-      localHls ? path.basename(inputPath) : inputPath
-    ], localHls ? { cwd: path.dirname(inputPath) } : {});
-    const result = JSON.parse(stdout);
-    return (result.streams || []).map(stream => ({ ...stream, container_format: result.format?.format_name }));
-  });
+  return withLocalHlsInput(sourcePath, readMediaStreams);
+}
+
+async function readMediaStreams(inputPath) {
+  const localHls = path.extname(inputPath).toLowerCase() === ".m3u8";
+  const { stdout } = await runProcess(FFPROBE_PATH, [
+    "-v", "error", "-show_streams", "-show_data", "-show_entries", "stream:format=format_name", "-of", "json",
+    localHls ? path.basename(inputPath) : inputPath
+  ], localHls ? { cwd: path.dirname(inputPath) } : {});
+  const result = JSON.parse(stdout);
+  return (result.streams || []).map(stream => ({ ...stream, container_format: result.format?.format_name }));
 }
 
 async function withLocalHlsInput(sourcePath, processInput) {
   if (path.extname(sourcePath).toLowerCase() !== ".m3u8") return processInput(sourcePath);
+  const root = mediaContext.getStore()?.workerRoot || videoStorage.rootForFile(sourcePath);
   const copies = new Map();
   const created = [];
   async function copyPlaylist(playlistPath) {
-    assertInside(MEDIA_ROOT, playlistPath);
+    assertInside(root, playlistPath);
     if (copies.has(playlistPath)) return copies.get(playlistPath);
     const text = await fsp.readFile(playlistPath, "utf8");
     const copyPath = path.join(path.dirname(playlistPath), `.hls-read-${crypto.randomUUID()}.m3u8`);
     copies.set(playlistPath, copyPath);
     async function localUri(uri) {
-      if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(uri)) return uri;
-      const filePath = localHlsPath(playlistPath, uri, MEDIA_ROOT);
+      if (/^(?:[a-z][a-z\d+.-]*:|\/\/)/i.test(uri)) {
+        if (mediaContext.getStore()?.workerRoot) throw httpError(422, "Worker HLS inputs must use local files.");
+        return uri;
+      }
+      const filePath = localHlsPath(playlistPath, uri, root);
       const inputPath = path.extname(filePath).toLowerCase() === ".m3u8" ? await copyPlaylist(filePath) : filePath;
       // Local file protocols treat ?v=... as part of the filename. HTTP URIs stay intact.
       return path.relative(path.dirname(copyPath), inputPath).replace(/\\/g, "/");
@@ -2053,7 +2105,8 @@ async function probeContainerColor(sourcePath, video) {
     if (!video.container_format?.split(",").includes("mov")) return [];
     return readVideoSampleEntries(sourcePath, Number(video.id));
   }
-  const playlist = await primaryMediaPlaylistPath(sourcePath, MEDIA_ROOT);
+  const root = videoStorage.rootForFile(sourcePath);
+  const playlist = await primaryMediaPlaylistPath(sourcePath, root);
   const text = await fsp.readFile(playlist, "utf8");
   if (!text.includes("#EXT-X-MAP:")) return [];
   const lines = text.split(/\r?\n/);
@@ -2067,7 +2120,7 @@ async function probeContainerColor(sourcePath, video) {
     const map = line.startsWith("#EXT-X-MAP:") ? parseHlsAttributeList(line.slice(11)) : null;
     if (!line || (!map && line.startsWith("#"))) continue;
     if (map && !map.URI) throw httpError(422, "HLS initialization map is missing its URI.");
-    const file = localHlsPath(playlist, map ? map.URI : line, MEDIA_ROOT);
+    const file = localHlsPath(playlist, map ? map.URI : line, root);
     const bounds = map ? map.BYTERANGE : segmentRange;
     let range;
     if (bounds) {
@@ -2096,56 +2149,79 @@ async function probeContainerColor(sourcePath, video) {
 }
 
 async function probeVideo(sourcePath, masterType) {
-  const streams = await probeMediaStreams(sourcePath);
-  const video = streams.find((stream) => stream.codec_type === "video");
-  if (!video) return {};
-  // HDR SEI is commonly attached to decoded frames rather than stream metadata.
-  const dovi = extractDolbyVisionMetadata(video);
-  if (HDR_MASTER_TYPES.has(masterType) || dovi.profile || ["smpte2084", "arib-std-b67"].includes(video.color_transfer)) {
-    const { frames: frameData, elementary } = await withLocalHlsInput(sourcePath, async inputPath => {
-      const localHls = path.extname(inputPath).toLowerCase() === ".m3u8";
-      const input = localHls ? path.basename(inputPath) : inputPath;
-      const options = localHls ? { cwd: path.dirname(inputPath) } : {};
+  // All probes of this input share one normalized, private HLS playlist.
+  // Container metadata still refers to the original map and byte ranges.
+  return withLocalHlsInput(sourcePath, async inputPath => {
+    const streams = await readMediaStreams(inputPath);
+    const video = streams.find(stream => stream.codec_type === "video");
+    if (!video) return {};
+    const localHls = path.extname(inputPath).toLowerCase() === ".m3u8";
+    const input = localHls ? path.basename(inputPath) : inputPath;
+    const options = localHls ? { cwd: path.dirname(inputPath) } : {};
+    // HDR SEI is commonly attached to decoded frames rather than stream metadata.
+    const dovi = extractDolbyVisionMetadata(video);
+    if (HDR_MASTER_TYPES.has(masterType) || dovi.profile || ["smpte2084", "arib-std-b67"].includes(video.color_transfer)) {
       const { stdout } = await runProcess(FFPROBE_PATH, [
         "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#32",
         "-show_frames", "-show_entries", "frame=side_data_list,color_primaries,color_transfer,color_space,color_range,chroma_location,pix_fmt", "-of", "json",
         input
       ], options);
-      return { frames: JSON.parse(stdout).frames || [],
-        elementary: await probeElementaryColor(input, video.codec_name, runProcess, FFMPEG_PATH, FFPROBE_PATH, options) };
-    });
-    const container = await probeContainerColor(sourcePath, video);
-    video.color_evidence = colorEvidence(video, frameData, container, elementary);
-    const sideData = [...(video.side_data_list || [])];
-    video.dovi_frame_metadata_present = frameData.some(frame => (frame.side_data_list || [])
-      .some(item => item.side_data_type === "Dolby Vision Metadata"));
-    for (const frame of frameData) {
-      for (const item of frame.side_data_list || []) {
-        if (/mastering display|content light/i.test(item.side_data_type || "") &&
-            !sideData.some(existing => existing.side_data_type === item.side_data_type)) sideData.push(item);
+      const frameData = JSON.parse(stdout).frames || [];
+      const elementary = await probeElementaryColor(input, video.codec_name, runProcess, FFMPEG_PATH, FFPROBE_PATH, options);
+      const container = await probeContainerColor(sourcePath, video);
+      video.color_evidence = colorEvidence(video, frameData, container, elementary);
+      const sideData = [...(video.side_data_list || [])];
+      video.dovi_frame_metadata_present = frameData.some(frame => (frame.side_data_list || [])
+        .some(item => item.side_data_type === "Dolby Vision Metadata"));
+      for (const frame of frameData) {
+        for (const item of frame.side_data_list || []) {
+          if (/mastering display|content light/i.test(item.side_data_type || "") &&
+              !sideData.some(existing => existing.side_data_type === item.side_data_type)) sideData.push(item);
+        }
       }
+      video.side_data_list = sideData;
     }
-    video.side_data_list = sideData;
-  }
-  if (dovi.profile && isHevcCodec(video.codec_name)) {
-    // Hash actual RPU NAL payloads across the entire stream, not just its configuration flag.
-    video.dovi_rpu_integrity = await withLocalHlsInput(sourcePath, inputPath => {
-      const localHls = path.extname(inputPath).toLowerCase() === ".m3u8";
-      return hashDolbyRpu(FFMPEG_PATH, localHls ? path.basename(inputPath) : inputPath, {
-        signal: mediaContext.getStore()?.signal,
-        timeoutMs: VIDEO_SDR_PROCESS_TIMEOUT_MS, ...(localHls ? { cwd: path.dirname(inputPath) } : {})
+    if (dovi.profile && isHevcCodec(video.codec_name)) {
+      // Hash actual RPU payloads across the entire stream, including local HLS.
+      video.dovi_rpu_integrity = await hashDolbyRpu(FFMPEG_PATH, input, {
+        ...options, inputOptions: mediaInputArgs(inputPath, Boolean(mediaContext.getStore()?.workerRoot)),
+        signal: mediaContext.getStore()?.signal, timeoutMs: VIDEO_SDR_PROCESS_TIMEOUT_MS
       });
-    });
-  }
-  return {
-    ...video,
-    audio_streams: streams.filter((stream) => stream.codec_type === "audio")
-  };
+    }
+    return { ...video, audio_streams: streams.filter(stream => stream.codec_type === "audio") };
+  });
 }
 
 async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
   const masterPlaylistPath = path.join(outputDir, "master.m3u8");
-  const mediaPlaylistPath = path.join(outputDir, "media.m3u8");
+  const tracks = probe.audio_streams || [];
+  const separate = tracks.length > 1;
+  const videoName = separate ? "media_0.m3u8" : "media.m3u8";
+  const mediaPlaylistPath = path.join(outputDir, videoName);
+  const output = { masterPlaylistPath, mediaPlaylistPath };
+  const mux = [];
+  if (separate) {
+    // One mux operation keeps all streams on the same clock. HLS clients
+    // select alternate renditions via EXT-X-MEDIA, not by track order in TS.
+    const selected = Math.max(0, tracks.findIndex(track => track.disposition?.default));
+    const audioPlaylists = tracks.map((_, i) => "media_" + (i + 1) + ".m3u8");
+    output.audioPlaylists = audioPlaylists;
+    output.variants = [{ uri: videoName, attributes: { AUDIO: "audio" } }];
+    output.masterTags = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS"];
+    tracks.forEach((track, i) => {
+      const code = track.tags?.language;
+      const language = code && code !== "und" && /^[a-z]{2,3}(-[a-z0-9]+)*$/i.test(code) ? ',LANGUAGE="' + code + '"' : "";
+      const flags = i === selected ? "DEFAULT=YES,AUTOSELECT=YES" : "DEFAULT=NO,AUTOSELECT=NO";
+      output.masterTags.push(`#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="Audio ${i+1}"${language},${flags},URI="${audioPlaylists[i]}"`);
+    });
+    mux.push("-var_stream_map", ["v:0", ...tracks.map((_, i) => "a:" + i)].join(" "), "-avoid_negative_ts", "disabled");
+  }
+  const fragmented = metadata.mode === "copy" || separate;
+  if (fragmented) mux.push("-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", separate ? "init_%v.mp4" : "init.mp4");
+  const stem = separate ? "segment_%v_%03d" : "segment_%03d";
+  mux.push("-hls_time", "4", "-hls_playlist_type", "vod", "-hls_flags", "independent_segments",
+    "-hls_segment_filename", path.join(outputDir, stem + (fragmented ? ".m4s" : ".ts")),
+    separate ? path.join(outputDir, "media_%v.m3u8") : mediaPlaylistPath);
 
   if (metadata.mode === "copy") {
     const args = [
@@ -2155,7 +2231,7 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
       "-map",
       "0:v:0",
       "-map",
-      "0:a:0?",
+      "0:a?",
       "-c:v",
       "copy"
     ];
@@ -2171,36 +2247,13 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
       // source presentation timeline, including the initial B-frame preroll.
       // movenc otherwise omits an explicit P5 colr when its CICP values are all 2.
       const movflags = probe.color_evidence?.container.some(entry => entry.colr) ? "+skip_sidx+write_colr" : "+skip_sidx";
-      args.push("-hls_segment_options", `movflags=${movflags}`, "-avoid_negative_ts", "disabled");
+      args.push("-hls_segment_options", `movflags=${movflags}`);
+      if (!separate) args.push("-avoid_negative_ts", "disabled");
     }
 
-    args.push(
-      "-c:a",
-      "aac",
-      "-b:a",
-      "192k",
-      "-strict",
-      "unofficial",
-      "-hls_segment_type",
-      "fmp4",
-      "-hls_fmp4_init_filename",
-      "init.mp4",
-      "-hls_time",
-      "4",
-      "-hls_playlist_type",
-      "vod",
-      "-hls_flags",
-      "independent_segments",
-      "-hls_segment_filename",
-      path.join(outputDir, "segment_%03d.m4s"),
-      mediaPlaylistPath
-    );
-
+    args.push("-c:a", "aac", "-b:a", "192k", "-strict", "unofficial", ...mux);
     await runProcess(FFMPEG_PATH, args, { cwd: outputDir });
-    return {
-      masterPlaylistPath,
-      mediaPlaylistPath
-    };
+    return output;
   }
 
   if (HDR_MASTER_TYPES.has(metadata.masterType)) {
@@ -2223,9 +2276,12 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
     "-map",
     "0:v:0",
     "-map",
-    "0:a:0?",
+    "0:a?",
     "-vf",
     transcodeFilter,
+    // Use a 90 kHz clock for variable frame intervals. Numeric ratios
+    // work across FFmpeg versions and leave the audio time base untouched.
+    "-fps_mode", "passthrough", "-enc_time_base:v", "1:90000",
     "-c:v",
     "libx264",
     "-preset",
@@ -2251,24 +2307,12 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
     "aac",
     "-b:a",
     "128k",
-    "-hls_time",
-    "4",
-    "-hls_playlist_type",
-    "vod",
-    "-hls_flags",
-    "independent_segments",
-    "-hls_segment_filename",
-    path.join(outputDir, "segment_%03d.ts"),
-    mediaPlaylistPath
+    ...mux
   ];
 
   if (TRANSCODE_TYPES.has(metadata.masterType)) {
-    await runProcess(FFMPEG_PATH, args);
-    return {
-      masterPlaylistPath,
-      mediaPlaylistPath,
-      conversion: { engine: transcodeEngine, intent: "sdr_to_bt709", filter: transcodeFilter }
-    };
+    await runProcess(FFMPEG_PATH, args, { cwd: outputDir });
+    return { ...output, conversion: { engine: transcodeEngine, intent: "sdr_to_bt709", filter: transcodeFilter } };
   }
 
   throw httpError(400, `Unsupported transcode masterType: ${metadata.masterType}`);
@@ -2311,19 +2355,16 @@ async function quarantineStaleSdrMasters(token, metadata, records) {
   }
 }
 
-async function createDolbySdrMaster(metadata, sourcePath, probe, sourceContract, records, onPublished = () => {}) {
-  const token = await directusLogin();
-  await quarantineStaleSdrMasters(token, metadata, records);
+function derivativeMetadata(metadata, conversion, parentId) {
   const conversionIntent = metadata.masterType === "dolby_vision" ? AUTO_SDR_CONVERSION : "hdr_to_sdr";
-  const conversion = buildDolbySdrConversion(sourceContract, await availableVideoSdrFilters());
-  const sdrMetadata = {
+  return {
     ...metadata,
     masterType: "sdr",
     label: `SDR (${metadata.label})`,
     mode: "transcode",
     processingMode: "transcode",
     isDerivative: true,
-    derivedFromMasterId: records.master.id,
+    derivedFromMasterId: parentId,
     conversionIntent,
     conversionLutOrFilter: conversion.filter,
     overwrite: true,
@@ -2334,9 +2375,14 @@ async function createDolbySdrMaster(metadata, sourcePath, probe, sourceContract,
       ? "Automatically mapped from Dolby Vision using embedded RPU metadata."
       : "Automatically tone-mapped from the compatible HDR base layer; Dolby Vision RPU metadata is not applied."
   };
+}
+
+async function prepareSdrRendition(metadata, sourcePath, probe, sourceContract, parentId) {
+  const conversion = buildDolbySdrConversion(sourceContract, await availableVideoSdrFilters());
+  const sdrMetadata = derivativeMetadata(metadata, conversion, parentId);
+  const conversionIntent = sdrMetadata.conversionIntent;
   const outputDir = await prepareOutputDir(sdrMetadata);
   const sdrPath = path.join(outputDir, "sdr.mp4");
-  let registrationStarted = false;
   try {
     await withLocalHlsInput(sourcePath, inputPath => {
       const localHls = path.extname(inputPath).toLowerCase() === ".m3u8";
@@ -2360,7 +2406,7 @@ async function createDolbySdrMaster(metadata, sourcePath, probe, sourceContract,
       engine: conversion.engine,
       filter: conversion.filter,
       usesDolbyMetadata: conversion.usesDolbyMetadata,
-      derivedFromMasterId: records.master.id
+      derivedFromMasterId: parentId
     };
     await writeVerificationReport(outputDir, {
       verification: finalized.verification,
@@ -2369,6 +2415,29 @@ async function createDolbySdrMaster(metadata, sourcePath, probe, sourceContract,
       outputContract: finalized.outputContract
     });
 
+    return { sdrPath, sdrProbe, sdrContract, finalized };
+  } catch (error) {
+    await fsp.rm(outputDir, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function createDolbySdrMaster(metadata, sourcePath, probe, sourceContract, records, onPublished = () => {}, remote) {
+  const token = await directusLogin();
+  await quarantineStaleSdrMasters(token, metadata, records);
+  if (remote?.error) throw httpError(422, remote.error);
+  const { sdrPath, sdrProbe, sdrContract, finalized } = remote ||
+    await prepareSdrRendition(metadata, sourcePath, probe, sourceContract, records.master.id);
+  const sdrMetadata = derivativeMetadata(metadata, finalized.verification.conversion, records.master.id);
+  const outputDir = path.dirname(sdrPath);
+  let registrationStarted = false;
+  try {
+    if (remote) {
+      // The worker cannot know a CMS ID until the primary has actually been published.
+      finalized.verification.conversion.derivedFromMasterId = records.master.id;
+      await writeVerificationReport(outputDir, { verification: finalized.verification,
+        sourceContract, convertedContract: sdrContract, outputContract: finalized.outputContract });
+    }
     // Register only verified SDR output. Reuse the project without uploading its cover again.
     if (!sdrMetadata.isDefault) {
       const defaults = await directusRequest(`/items/video_masters?${new URLSearchParams({
@@ -2404,18 +2473,20 @@ async function createDolbySdrMaster(metadata, sourcePath, probe, sourceContract,
   } catch (error) {
     // An uncertain CMS write may already reference these files; preserve them for recovery.
     if (!registrationStarted) {
-      assertInside(MEDIA_ROOT, outputDir);
+      assertInside(videoStorage.workingRoot(metadata.storageTargetId), outputDir);
       await fsp.rm(outputDir, { recursive: true, force: true }).catch(() => {});
     }
     throw error;
   }
 }
 
-async function prepareHlsPackageOutput(packageInfo, outputDir) {
+async function prepareHlsPackageOutput(packageInfo, outputDir, sourceProbes) {
   const sourceRoot = packageInfo.packageDir;
   const sourcePlaylistPath = packageInfo.sourcePath;
   const sourceRelative = path.relative(sourceRoot, sourcePlaylistPath);
-  await fsp.cp(sourceRoot, outputDir, { recursive: true });
+  // Playlists are rewritten in the copy. Copy-on-write can share large
+  // segments without letting edits propagate into the archived package.
+  await fsp.cp(sourceRoot, outputDir, { recursive: true, mode: fs.constants.COPYFILE_FICLONE });
 
   const copiedSourcePlaylistPath = path.join(outputDir, sourceRelative);
   assertInside(outputDir, copiedSourcePlaylistPath);
@@ -2426,7 +2497,8 @@ async function prepareHlsPackageOutput(packageInfo, outputDir) {
   for (const variant of variants) {
     // Retain each input variant's contract so copy verification is not limited to the first rendition.
     const originalPath = localHlsPath(path.join(sourceRoot, "master.m3u8"), variant.uri, sourceRoot);
-    variant.sourceContract = buildColorContract(await probeVideo(originalPath), {}, {}, {
+    const probe = sourceProbes?.get(originalPath) ?? await probeVideo(originalPath);
+    variant.sourceContract = buildColorContract(probe, {}, {}, {
       hlsVideoRange: normalizeHlsVideoRange(variant.attributes["VIDEO-RANGE"])
     });
   }
@@ -2594,6 +2666,7 @@ async function inspectHlsPackage(packageInfo, metadata, sidecar = {}) {
   }
 
   const inspected = [];
+  const probes = new Map();
   const errors = [];
 
   for (const variant of variants) {
@@ -2608,7 +2681,10 @@ async function inspectHlsPackage(packageInfo, metadata, sidecar = {}) {
     }
 
     const variantPath = localHlsPath(playlistPath, variant.uri, packageInfo.packageDir);
-    const probe = await probeVideo(variantPath, metadata.masterType);
+    // Multiple stream entries can share one video and differ only by audio
+    // group. Keep this cache local to the immutable source of this upload.
+    const probe = probes.get(variantPath) ?? await probeVideo(variantPath, metadata.masterType);
+    probes.set(variantPath, probe);
     const contract = buildColorContract(probe, metadata, sidecar, {
       hlsVideoRange: videoRange
     });
@@ -2644,6 +2720,7 @@ async function inspectHlsPackage(packageInfo, metadata, sidecar = {}) {
   return {
     playlistPath,
     primaryMediaPlaylistPath: primary.path,
+    probes,
     probe: primary.probe,
     contract: primary.contract,
     variants: inspected.map((item) => ({
@@ -2703,6 +2780,7 @@ async function stampHlsPlaylist(playlistPath) {
 
 async function finalizeHlsOutput(output, metadata, sourceContract, sidecar = {}, sourceProbe = {}) {
   const outputProbe = await probeVideo(output.mediaPlaylistPath, metadata.masterType);
+  if (metadata.mode === "copy" && sourceProbe.codec_name) checkCopiedDisplay(sourceProbe, outputProbe);
   const outputContract = buildColorContract(outputProbe, metadata, sidecar, {
     hlsVideoRange: metadata.mode === "transcode" ? "SDR" : sourceContract.hlsVideoRange
   });
@@ -2746,6 +2824,7 @@ async function finalizeHlsOutput(output, metadata, sourceContract, sidecar = {},
     playlistPath: output.masterPlaylistPath,
     outputProbe,
     outputContract,
+    audioPlaylists: output.audioPlaylists,
     verification
   };
 }
@@ -2758,6 +2837,7 @@ async function inspectHlsMediaFiles(playlistPath, rootDir) {
   let totalBytes = 0;
   let peakBandwidth = 0;
   let segmentCount = 0;
+  let previousPath, previousSize;
   for (const rawLine of text.split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line) continue;
@@ -2768,13 +2848,20 @@ async function inspectHlsMediaFiles(playlistPath, rootDir) {
       : !line.startsWith("#") ? line : null;
     if (!uri) continue;
     const filePath = localHlsPath(playlistPath, uri, rootDir);
-    const stat = await fsp.stat(filePath).catch(() => null);
-    if (!stat?.isFile() || stat.size === 0) throw httpError(422, `HLS media file is missing or empty: ${uri}`);
+    // Byte-range playlists can reference one large object thousands of
+    // times. Keep only the last stat within this inspection, never between
+    // uploads or across source and delivery verification.
+    if (filePath !== previousPath) {
+      const stat = await fsp.stat(filePath).catch(() => null);
+      if (!stat?.isFile() || stat.size === 0) throw httpError(422, `HLS media file is missing or empty: ${uri}`);
+      previousPath = filePath;
+      previousSize = stat.size;
+    }
     if (line.startsWith("#")) continue;
-    if (!(duration > 0) || (byteLength !== null && !(byteLength > 0 && byteLength <= stat.size))) {
+    if (!(duration > 0) || (byteLength !== null && !(byteLength > 0 && byteLength <= previousSize))) {
       throw httpError(422, `HLS segment has an invalid duration or byte range: ${uri}`);
     }
-    const size = byteLength ?? stat.size;
+    const size = byteLength ?? previousSize;
     totalDuration += duration;
     totalBytes += size;
     peakBandwidth = Math.max(peakBandwidth, size * 8 / duration);
@@ -2917,15 +3004,16 @@ function summarizeProbe(probe) {
 }
 
 function mediaUrlFromPath(filePath) {
-  assertInside(MEDIA_ROOT, filePath);
-  const relative = path.relative(MEDIA_ROOT, filePath).replace(/\\/g, "/");
-  return `/media/${relative}`;
+  const root = videoStorage.rootForFile(filePath);
+  assertInside(root, filePath);
+  const relative = path.relative(root, filePath).replace(/\\/g, "/");
+  return `/media/${root === MEDIA_ROOT ? "" : "_nas/"}${relative}`;
 }
 
-async function sha256File(filePath) {
+async function sha256File(filePath, signal) {
   const hash = crypto.createHash("sha256");
   await new Promise((resolve, reject) => {
-    const stream = fs.createReadStream(filePath);
+    const stream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024, signal });
     stream.on("data", (chunk) => hash.update(chunk));
     stream.on("error", reject);
     stream.on("end", resolve);
@@ -3711,7 +3799,7 @@ async function rollbackDirectusFiles(token, fileIds, remove = imageLibrary.remov
   }
 }
 
-async function readImageCheck(req, forArticle, types) {
+async function readImageCheck(req, maxBytes, types) {
   if (req.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw httpError(415, "图片核对请求需要 JSON。");
   }
@@ -3720,7 +3808,7 @@ async function readImageCheck(req, forArticle, types) {
       (file.sha256 !== undefined && (typeof file.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(file.sha256)))) {
     throw httpError(400, "图片大小或 SHA-256 无效。");
   }
-  if (file.size > (forArticle ? MAX_ARTICLE_IMAGE_BYTES : MAX_ALBUM_IMAGE_BYTES)) throw httpError(413, "图片超过上传大小限制。");
+  if (file.size > maxBytes) throw httpError(413, "图片超过上传大小限制。");
   if (!types.has(file.mimeType)) {
     throw httpError(415, "此上传入口不支持该图片格式。");
   }
@@ -3730,12 +3818,16 @@ async function readImageCheck(req, forArticle, types) {
 
 async function handleImageLibrary(req, res, url) {
   res.setHeader("Cache-Control", "private, no-store");
-  const forArticle = url.pathname.startsWith("/articles/");
-  if (forArticle) requireArticleAuth(req);
-  else requireAlbumAuth(req);
+  const videoCovers = url.pathname.startsWith("/uploads/");
+  const forAlbum = url.pathname.startsWith("/albums/");
+  if (videoCovers) requireUploadAuth(req);
+  else if (forAlbum) requireAlbumAuth(req);
+  else requireArticleAuth(req);
   const access = assetAccess(req);
-  const types = forArticle ? ARTICLE_IMAGE_MIME_EXTENSIONS : SDR_IMAGE_MIME_EXTENSIONS;
-  const file = req.method === "POST" ? await readImageCheck(req, forArticle, types) : null;
+  // Video covers use upload credentials but share the article image format and size limits.
+  const types = forAlbum ? SDR_IMAGE_MIME_EXTENSIONS : ARTICLE_IMAGE_MIME_EXTENSIONS;
+  const maxBytes = forAlbum ? MAX_ALBUM_IMAGE_BYTES : MAX_ARTICLE_IMAGE_BYTES;
+  const file = req.method === "POST" ? await readImageCheck(req, maxBytes, types) : null;
   if (!file && url.searchParams.has("offset")) throw httpError(400, "请使用图库游标翻页。");
   const cursor = file ? null : parseGalleryCursor(url.searchParams.get("cursor"));
   const controller = new AbortController();
@@ -3750,8 +3842,8 @@ async function handleImageLibrary(req, res, url) {
     // Keep those incidental denials out of the thumbnail endpoint's negative cache.
     const canPreview = id => authorizeAsset(id, access, { cacheMiss: false, signal });
     const result = file
-      ? await imageLibrary.check(token, file, signal, file.preview ? canPreview : undefined)
-      : await imageLibrary.browse(token, cursor, LIBRARY_IMAGE_TYPES, access, signal);
+      ? await imageLibrary.check(token, file, signal, file.preview ? canPreview : undefined, { videoCovers })
+      : await imageLibrary.browse(token, cursor, LIBRARY_IMAGE_TYPES, access, signal, { videoCovers });
     sendJson(res, 200, result);
   } catch (error) {
     // The author was already verified. A denied CMS field, e.g. during schema
@@ -7865,6 +7957,40 @@ async function findProjectBySlug(token, slug) {
   return data.data[0] || null;
 }
 
+async function saveVideoProject(token, metadata, files, project) {
+  // Appending a version must never modify the project or replace its cover.
+  if (project) return project;
+  const existingProject = await findProjectBySlug(token, metadata.slug);
+  const coverImageId = await directusUploadFile(token, files.cover, `${metadata.title} cover`, { storageKind: "video" });
+  const projectPayload = newVideoProject(metadata, coverImageId);
+  const route = existingProject ? `/items/video_projects/${existingProject.id}` : "/items/video_projects";
+  return (await directusRequest(route, token, {
+    method: existingProject ? "PATCH" : "POST", body: projectPayload
+  })).data;
+}
+
+async function registerVideoLink(req, res) {
+  requireUploadAuth(req);
+  res.setHeader("Cache-Control", "no-store");
+  const parsed = await parseArticleMultipart(req, ["projectId", "url", "description", "label", "notes", "isDefault"]);
+  try {
+    const link = parseBilibiliVideo(parsed.fields.url);
+    if (!link) throw httpError(400, "请输入有效的 Bilibili BV 视频链接。");
+    if (parsed.files.inlineImages.length) throw httpError(400, "视频链接仅接受封面图片。");
+    if (parsed.files.cover) await assertArticleImageContents(parsed.files.cover);
+    const { metadata, project: existing } = await resolveVideoUploadProject({
+      ...parsed.fields, masterType: "custom", label: parsed.fields.label?.trim() || "标准版"
+    });
+    sendJson(res, 201, await videoProjects.register(existing, metadata, link, parsed.files.cover));
+  } catch (error) {
+    // A denied CMS write is a service error. Only the author's own 401/403
+    // should invalidate the authenticated thumbnails on the upload page.
+    throw cmsAccessError(error);
+  } finally {
+    await fsp.rm(parsed.tempDir, { recursive: true, force: true });
+  }
+}
+
 async function createOrUpdateDirectusRecords(
   metadata,
   sourcePath,
@@ -7874,48 +8000,18 @@ async function createOrUpdateDirectusRecords(
   sidecar = {},
   verificationResult = {}
 ) {
-  // Every rendition (primary, manual SDR and automatic SDR) reaches OSS before
-  // its CMS record can become playable. Keep local sources until derivatives finish.
-  const publication = await videoStorage.publish({ sourcePath, playlistPath, archiveDir: verificationResult.archiveDir });
+  // A paired or derived version inherits the same destination as the primary.
+  const publication = videoStorage.target(metadata.storageTargetId) === "oss"
+    ? await videoStorage.publish({ sourcePath, playlistPath, archiveDir: verificationResult.archiveDir })
+    : null;
   const token = await directusLogin();
-  const existingProject = verificationResult.project || await findProjectBySlug(token, metadata.slug);
-  // Adding a rendition must not replace project metadata or upload an unused cover.
-  const coverImageId = verificationResult.project ? null
-    : await directusUploadFile(token, files.cover, `${metadata.title} cover`, { storageKind: "video" });
+  const project = await saveVideoProject(token, metadata, files, verificationResult.project);
   const dovi = extractDolbyVisionMetadata(probe);
   const dolbyCompatibilityId = stringOrNull(dovi.compatibilityId);
   const dolbyProfileVersion = normalizeDolbyProfileVersion(
     stringOrNull(dovi.profile),
     dolbyCompatibilityId
   );
-  const projectPayload = {
-    title: metadata.title,
-    slug: metadata.slug,
-    description: metadata.description,
-    category: metadata.category,
-    tags: metadata.tags,
-    published: metadata.published,
-    sort_order: 0
-  };
-
-  if (coverImageId) {
-    projectPayload.cover_image = coverImageId;
-  }
-
-  const project = verificationResult.project || (existingProject
-    ? (
-        await directusRequest(`/items/video_projects/${existingProject.id}`, token, {
-          method: "PATCH",
-          body: projectPayload
-        })
-      ).data
-    : (
-        await directusRequest("/items/video_projects", token, {
-          method: "POST",
-          body: projectPayload
-        })
-      ).data);
-
   const sourceContract = verificationResult.sourceContract || buildColorContract(probe, metadata, sidecar);
   const outputContract = verificationResult.outputContract || sourceContract;
   const verification = verificationResult.verification || {
@@ -7931,6 +8027,7 @@ async function createOrUpdateDirectusRecords(
     project_id: project.id,
     label: metadata.label,
     type: metadata.masterType,
+    storage_target: metadata.storageTargetId,
     hls_url: mediaUrlFromPath(playlistPath),
     file_url: mediaUrlFromPath(sourcePath),
     codec: prettyCodec(outputContract.codecName || probe.codec_name, metadata.masterType),
@@ -7978,9 +8075,18 @@ async function createOrUpdateDirectusRecords(
     notes: metadata.notes
   };
 
-  const existingMasters = metadata.overwrite
-    ? await findMastersByIdentity(token, project.id, metadata)
-    : [];
+  let existingMasters = [];
+  if (metadata.replaceMasterId) {
+    // A resumable upload may finish long after the edit started. Recheck ownership
+    // and keep the latest display settings instead of matching (or deleting) by label.
+    const target = await replacementMaster(token, project.id, metadata);
+    existingMasters = [target];
+    masterPayload.label = target.label;
+    masterPayload.sort_order = target.sort_order;
+    masterPayload.notes = target.notes;
+  } else if (metadata.overwrite) {
+    existingMasters = (await findMastersByIdentity(token, project.id, metadata)).filter(master => master.processing_mode !== "bilibili");
+  }
   // Omission preserves an overwritten master's default; a newly appended master defaults to false.
   masterPayload.is_default = metadata.isDefault ?? existingMasters[0]?.is_default ?? false;
   if (HDR_MASTER_TYPES.has(metadata.masterType)) {
@@ -8055,6 +8161,18 @@ async function clearDefaultMasters(token, projectId, keepMasterId) {
   }
 }
 
+async function replacementMaster(token, projectId, metadata) {
+  const params = new URLSearchParams({
+    fields: "id,project_id,processing_mode,type,is_default,sort_order,label,notes",
+    "filter[project_id][_eq]": String(projectId), "filter[id][_eq]": String(metadata.replaceMasterId), limit: "1"
+  });
+  const [row] = (await directusRequest(`/items/video_masters?${params}`, token)).data;
+  if (!row || row.processing_mode === "bilibili" || row.type !== metadata.masterType) {
+    throw httpError(409, "要替换的文件版本已变更或类型不匹配，请重新读取此项目。");
+  }
+  return row;
+}
+
 async function resolveVideoUploadProject(fields) {
   const token = await directusLogin();
   let project;
@@ -8074,30 +8192,42 @@ async function resolveVideoUploadProject(fields) {
   } : fields);
   // Preserve omission until registration can distinguish an append from an overwrite.
   if (project && fields.isDefault == null) metadata.isDefault = undefined;
+  if (fields.replaceMasterId !== undefined) {
+    if (!fields.projectId || !/^[1-9]\d*$/.test(fields.replaceMasterId) || !Number.isSafeInteger(Number(fields.replaceMasterId))) {
+      throw httpError(400, "替换文件需要有效的作品和版本编号。");
+    }
+    metadata.replaceMasterId = Number(fields.replaceMasterId);
+    metadata.isDefault = undefined;
+    metadata.label = (await replacementMaster(token, project.id, metadata)).label;
+  }
   return { project, metadata };
 }
 
 async function handleVideoUploadProjects(req, res, url) {
+  requireUploadAuth(req);
+  res.setHeader("Cache-Control", "private, no-store");
+  let parsed;
   try {
-    requireUploadAuth(req);
-    const token = await directusLogin();
-    const fields = "id,title,slug,description,tags,category,published,masters.id,masters.type,masters.label";
-    const id = url.searchParams.get("id");
-    if (id) {
-      if (!/^[1-9]\d*$/.test(id)) throw httpError(400, "Invalid project ID.");
-      const result = await directusRequest(`/items/video_projects/${id}?${new URLSearchParams({ fields })}`, token);
-      if (!result.data) throw httpError(404, "Video project no longer exists.");
-      sendJson(res, 200, { projects: [result.data], hasMore: false });
+    if (url.pathname === "/uploads/video-projects" && req.method === "GET") {
+      const page = Math.max(1, Math.min(100000, Number.parseInt(url.searchParams.get("page"), 10) || 1));
+      const search = (url.searchParams.get("search") || "").trim().slice(0, 200);
+      sendJson(res, 200, await videoProjects.list({ id: url.searchParams.get("id"), page, search }));
       return;
     }
-    const page = Math.max(1, Math.min(100000, Number.parseInt(url.searchParams.get("page"), 10) || 1));
-    const params = new URLSearchParams({ fields, limit: "21", offset: String((page - 1) * 20), sort: "-id" });
-    const search = (url.searchParams.get("search") || "").trim().slice(0, 200);
-    if (search) params.set("search", search);
-    const result = await directusRequest(`/items/video_projects?${params}`, token);
-    sendJson(res, 200, { projects: (result.data || []).slice(0, 20), hasMore: result.data?.length > 20 });
+    const match = url.pathname.match(/^\/uploads\/video-projects\/([1-9]\d*)$/);
+    if (!match || !Number.isSafeInteger(Number(match[1]))) throw httpError(404, "视频作品编号无效。");
+    if (req.method !== "PATCH") throw httpError(405, "不支持此请求方法。");
+    const multipart = String(req.headers["content-type"] || "").startsWith("multipart/form-data");
+    parsed = multipart ? await parseArticleMultipart(req, VIDEO_EDIT_FIELDS) : null;
+    if (parsed?.files.inlineImages.length) throw httpError(400, "视频资料仅接受一张封面。");
+    if (parsed?.files.cover) await assertArticleImageContents(parsed.files.cover);
+    const input = parsed?.fields ?? await readJsonBody(req, 128 * 1024);
+    const project = await videoProjects.save(Number(match[1]), input, parsed?.files.cover);
+    sendJson(res, 200, { project });
   } catch (error) {
-    sendJson(res, error.statusCode || 500, { error: error.message });
+    throw cmsAccessError(error);
+  } finally {
+    if (parsed) await fsp.rm(parsed.tempDir, { recursive: true, force: true });
   }
 }
 
@@ -8116,25 +8246,36 @@ async function identifyPairedSources(parsed, metadata) {
     throw httpError(422, "Select exactly one HDR and one SDR master. Their color metadata must identify the formats.");
   }
   const index = probes.findIndex(isHdr);
-  const previousType = metadata.masterType;
   const dovi = extractDolbyVisionMetadata(probes[index]);
-  metadata.masterType = dovi.profile ? "dolby_vision"
+  const type = dovi.profile ? "dolby_vision"
     : probes[index].color_transfer === "arib-std-b67" ? "hlg" : "hdr10";
-  if (metadata.label === defaultLabel(previousType) || metadata.label === "HDR") metadata.label = defaultLabel(metadata.masterType);
-  // File order and filenames never determine HDR/SDR roles; downstream validation remains mandatory.
-  parsed.file = videos[index];
-  parsed.files.sdrVideo = videos[1 - index];
+  assignPairedSources(parsed, metadata, index, type);
+  // Identification has already inspected the actual HDR frames and RPU.
+  // Only these two original files may reuse the result, never their outputs.
+  return { primary: probes[index], companion: probes[1 - index] };
 }
 
-async function inspectCompanionSdr(file, metadata) {
-  if (!file) return null;
-  if (!HDR_MASTER_TYPES.has(metadata.masterType)) throw httpError(400, "A paired SDR requires an HDR primary master.");
-  const sdrMetadata = {
+function assignPairedSources(parsed, metadata, index, type) {
+  if (metadata.label === defaultLabel(metadata.masterType) || metadata.label === "HDR") metadata.label = defaultLabel(type);
+  metadata.masterType = type;
+  // File order and filenames never determine HDR/SDR roles; downstream validation remains mandatory.
+  parsed.file = parsed.files.videos[index];
+  parsed.files.sdrVideo = parsed.files.videos[1 - index];
+}
+
+function companionMetadata(metadata) {
+  return {
     ...metadata, sourceKind: "embedded", masterType: "sdr", label: "SDR", mode: "copy", processingMode: "copy",
     isDefault: false, overwrite: false, isDerivative: false, derivedFromMasterId: null,
     conversionIntent: null, conversionLutOrFilter: null, notes: ""
   };
-  const probe = await probeVideo(file.tempPath);
+}
+
+async function inspectCompanionSdr(file, metadata, sourceProbe) {
+  if (!file) return null;
+  if (!HDR_MASTER_TYPES.has(metadata.masterType)) throw httpError(400, "A paired SDR requires an HDR primary master.");
+  const sdrMetadata = companionMetadata(metadata);
+  const probe = sourceProbe ?? await probeVideo(file.tempPath);
   const contract = buildColorContract(probe, sdrMetadata);
   const errors = validateColorContract(sdrMetadata, contract, "paired SDR");
   if (contract.dolbyMetadata.profile || contract.dolbyMetadata.rpuPresent) {
@@ -8146,18 +8287,26 @@ async function inspectCompanionSdr(file, metadata) {
   return { file, metadata: sdrMetadata, probe, contract };
 }
 
-async function saveCompanionSdr(input, project, onPublished = () => {}) {
+async function prepareCompanion(input) {
   const { metadata, probe, contract } = input;
   const sourcePath = await moveSourceFile(input.file, metadata);
   const outputDir = await prepareOutputDir(metadata);
   const output = await generateHls(sourcePath, outputDir, metadata, probe);
   const finalized = await finalizeHlsOutput(output, metadata, contract, {}, probe);
+  return { sourcePath, finalized };
+}
+
+async function saveCompanionSdr(input, project, onPublished = () => {}) {
+  if (input.error) throw httpError(422, input.error);
+  const { metadata, probe, contract } = input;
+  const { sourcePath, finalized } = input.prepared || await prepareCompanion(input);
   const records = await createOrUpdateDirectusRecords(metadata, sourcePath, finalized.playlistPath, probe, {}, {}, {
     project, sourceContract: contract, outputContract: finalized.outputContract,
     sourceProbe: probe, outputProbe: finalized.outputProbe, verification: finalized.verification
   });
   onPublished(records.publication);
-  return { status: "ready", master: records.master, hlsUrl: mediaUrlFromPath(finalized.playlistPath) };
+  return { status: "ready", master: records.master, hlsUrl: mediaUrlFromPath(finalized.playlistPath),
+    ...(finalized.verification.content && { verification: finalized.verification }) };
 }
 
 async function prepareImfPlayback(imf, metadata, sourceProbe, outputDir) {
@@ -8205,6 +8354,7 @@ async function handleUpload(req, res) {
     const declared = Number(req.headers["content-length"] || 0);
     releaseReservation = await videoUploads.reserveLegacy(declared || MAX_LEGACY_UPLOAD_BYTES, path.join(ROOT, "tmp"));
     parsed = await parseMultipart(req);
+    parsed.fields.processingServerId = videoWorkers.resolve(parsed.fields.processingServerId)?.id || "local";
     if (resourceLimits.enabled) {
       await withMediaRequest(req, res, () => handleUploadNow(req, res, { parsedInput: parsed }));
     } else await handleUploadNow(req, res, { parsedInput: parsed });
@@ -8217,10 +8367,388 @@ async function handleUpload(req, res) {
   }
 }
 
+function applyImfDelivery(metadata) {
+  // IMF is an archival source, not an embedded browser Dolby Vision stream.
+  // The server owns the delivery type regardless of the form's selected type.
+  metadata.masterType = "hdr10";
+  metadata.label = /^(?:SDR|HDR10|HLG|Dolby Vision|Custom)(?: Master)?$/i.test(metadata.label)
+    ? "HDR10 (IMF)" : `${metadata.label} · HDR10 (IMF)`;
+  metadata.mode = "copy";
+  metadata.processingMode = "transcode";
+  metadata.resolutionWidth = null;
+  metadata.resolutionHeight = null;
+  metadata.bitrateMbps = null;
+  metadata.notes = [metadata.notes, "IMF RGB → HDR10 playback; Dolby Vision dynamic metadata is retained only in the source package."].filter(Boolean).join("\n");
+}
+
+async function prepareVideoPrimary(parsed, metadata, onFormat = () => {}) {
+  const paired = await identifyPairedSources(parsed, metadata);
+  if (metadata.sourceKind !== "master_package") validateProcessingPolicy(metadata);
+  const packageInfo =
+    metadata.sourceKind === "master_package" || metadata.sourceKind === "hls_package"
+      ? await moveMasterPackageFiles(parsed.files.masterPackage, metadata)
+      : null;
+  const imf = packageInfo?.imf;
+  onFormat(sanitizeSourceFormat(imf?.sourceFormat));
+  if (imf) applyImfDelivery(metadata);
+  validateProcessingPolicy(metadata);
+  const companionInput = await inspectCompanionSdr(parsed.files.sdrVideo, metadata, paired?.companion);
+  const sourcePath = packageInfo
+    ? packageInfo.sourcePath
+    : await moveSourceFile(parsed.file, metadata);
+  const dolbySidecar = imf ? {} : await parseDolbyProfileFiles(
+    packageInfo?.sidecars || [],
+    parsed.fields.dolbyXmlClipName || parsed.fields.dolby_xml_clip_name || ""
+  );
+  const hlsInspection =
+    metadata.sourceKind === "hls_package"
+      ? await inspectHlsPackage(packageInfo, metadata, dolbySidecar)
+      : null;
+  const rawProbe = hlsInspection?.probe ?? paired?.primary ?? await probeVideo(sourcePath, metadata.masterType);
+  const audioProbe = imf?.audio ? (await probeMediaStreams(imf.audio.path)).find(stream => stream.codec_type === "audio") : null;
+  const probe = imf ? applyImfColor(imf, rawProbe, audioProbe) : rawProbe;
+  validateDolbyVisionUpload(metadata, probe, dolbySidecar);
+  const sourceContract =
+    hlsInspection?.contract ||
+    buildColorContract(probe, metadata, dolbySidecar, {
+      hlsVideoRange: expectedVideoRange(metadata)
+    });
+  const sourceErrors = validateColorContract(metadata, sourceContract, "source");
+  if (sourceErrors.length) {
+    throwColorContractError(sourceErrors);
+  }
+
+  const outputDir = await prepareOutputDir(metadata);
+  const imfPlayback = imf ? await prepareImfPlayback(imf, metadata, probe, outputDir) : null;
+  const hlsOutput = imfPlayback ? null :
+    metadata.sourceKind === "hls_package"
+      ? await prepareHlsPackageOutput(packageInfo, outputDir, hlsInspection.probes)
+      : await generateHls(sourcePath, outputDir, metadata, probe);
+  const finalized = imfPlayback?.finalized || await finalizeHlsOutput(
+    hlsOutput,
+    metadata,
+    sourceContract,
+    dolbySidecar,
+    probe
+  );
+  return { packageInfo, imf, imfPlayback, hlsInspection, sourcePath, rawProbe, probe,
+    sourceContract, dolbySidecar, finalized, companionInput };
+}
+
+// Only the dedicated worker runs these probes. Test a real tone-map filter:
+// listing a compiled Vulkan backend alone says nothing about the installed driver.
+async function workerCapabilities() {
+  const [ffmpeg, ffprobe] = await Promise.all([commandAvailable(FFMPEG_PATH), commandAvailable(FFPROBE_PATH)]);
+  const filters = ffmpeg ? await availableVideoSdrFilters() : new Set();
+  let vulkan = false, device = "", software = false;
+  if (filters.has("libplacebo")) {
+    try {
+      const { stderr } = await runProcess(FFMPEG_PATH, ["-hide_banner", "-nostdin", "-v", "verbose", "-init_hw_device", "vulkan",
+        "-f", "lavfi", "-i", "color=size=64x64", "-vf", "libplacebo=format=yuv420p,format=yuv420p",
+        "-frames:v", "1", "-f", "null", "-"], { timeoutMs: 15000 });
+      vulkan = true;
+      device = (stderr.match(/(?:Device Name|Using device):\s*([^\r\n]+)/i)?.[1] || "").trim().slice(0, 160);
+      software = /llvmpipe|lavapipe|swiftshader|software rasterizer/i.test(device) || /Device \d+ selected: [^\r\n]+\(cpu\)/i.test(stderr);
+    } catch (error) { console.warn("[worker] Vulkan/libplacebo unavailable:", error.message.slice(0, 500)); }
+  }
+  return { ffmpeg, ffprobe, vulkan, device, software, libplacebo: filters.has("libplacebo"), zscale: filters.has("zscale") };
+}
+
+function workerRendition(probe, sourceContract, finalized) {
+  return {
+    directory: path.dirname(finalized.playlistPath), probe, sourceContract,
+    outputContract: finalized.outputContract, outputProbe: finalized.outputProbe,
+    verification: finalized.verification
+  };
+}
+
+async function verifyDirectRendition(source, probe, finalized, options = {}) {
+  const report = { status: "passed", video: [], audio: [] };
+  const signal = mediaContext.getStore().signal;
+  async function compare(from, to, before, after, conversion, imf, alternate, variant) {
+    const result = await withLocalHlsInput(from, input => withLocalHlsInput(to, target =>
+      checkMediaContent({ ffmpeg: FFMPEG_PATH, threads: resourceLimits.ffmpegThreads, signal,
+        source: input, output: target, before, after, conversion, audioOnly: alternate?.TYPE === "AUDIO",
+        sourceTrack: alternate?.sourceTrack,
+        audioSource: imf?.audio?.path, audioClip: imf?.audio })));
+    const member = { alternate: alternate?.URI, uri: variant?.uri };
+    if (result.video) report.video.push({ ...result.video, ...member });
+    for (const track of result.audio) report.audio.push({ ...track, ...member });
+    if (variant) variant.audioTracks = result.audio.length;
+  }
+
+  // A conversion has two distinct boundaries: controlled reference versus
+  // the encoded MP4, then exact decoded MP4 frames versus the HLS stream.
+  if (options.reference) {
+    const ref = options.reference;
+    await compare(ref.path, source, ref.probe, probe, ref.conversion, ref.imf);
+  }
+  const root = path.dirname(finalized.playlistPath);
+  const variants = finalized.verification.hlsVariants;
+  for (const [index, variant] of variants.entries()) {
+    const output = localHlsPath(finalized.playlistPath, variant.uri, root);
+    const input = options.packageDir ? localHlsPath(path.join(options.packageDir, "master.m3u8"), variant.uri, options.packageDir) : source;
+    const before = options.probes?.get(input) ?? probe;
+    const after = index ? await probeVideo(output) : finalized.outputProbe;
+    const videoInput = finalized.audioPlaylists ? { ...before, audio_streams: [] } : before;
+    await compare(input, output, videoInput, after, options.transcode, null, null, variant);
+  }
+  // Generated alternate playlists contain one audio stream each. Match
+  // each with its own source index and the main video presentation clock.
+  for (const [sourceTrack, uri] of (finalized.audioPlaylists || []).entries()) {
+    const target = localHlsPath(finalized.playlistPath, uri, root);
+    const audio = (await probeMediaStreams(target)).filter(s => s.codec_type === "audio");
+    await compare(source, target, { start_time: probe.start_time, audio_streams: [probe.audio_streams[sourceTrack]] },
+      { start_time: finalized.outputProbe.start_time, audio_streams: audio },
+      null, null, { TYPE: "AUDIO", URI: uri, sourceTrack });
+  }
+  if (options.packageDir) {
+    // An external audio group is absent from the video playlist. Check each
+    // referenced audio/video rendition once, even when variants share it.
+    const text = await fsp.readFile(finalized.playlistPath, "utf8");
+    const checked = new Set();
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.startsWith("#EXT-X-MEDIA:")) continue;
+      const member = parseHlsAttributeList(line.slice(13));
+      if (!member.URI || !["AUDIO", "VIDEO"].includes(member.TYPE)) continue;
+      const input = localHlsPath(path.join(options.packageDir, "master.m3u8"), member.URI, options.packageDir);
+      const output = localHlsPath(finalized.playlistPath, member.URI, root);
+      const key = member.TYPE + ":" + member.URI;
+      if (checked.has(key)) continue;
+      checked.add(key);
+      if (member.TYPE === "AUDIO") {
+        const before = (await probeMediaStreams(input)).filter(s => s.codec_type === "audio");
+        const after = (await probeMediaStreams(output)).filter(s => s.codec_type === "audio");
+        await compare(input, output, { audio_streams: before }, { audio_streams: after }, null, null, member);
+      } else await compare(input, output, await probeVideo(input), await probeVideo(output), null, null, member);
+    }
+  }
+  finalized.verification.content = report;
+}
+
+async function computeVideoJob(job) {
+  const files = { videos: [], masterPackage: [] };
+  for (const file of job.files) {
+    file.filename = file.field === "masterPackage" ? file.originalName : safeFileName(file.originalName);
+    if (file.field === "video") files.videos.push(file);
+    else if (file.field === "masterPackage") files.masterPackage.push(file);
+    else files.sdrVideo = file;
+  }
+  // The remote peer never names a destination directory or submits FFmpeg arguments.
+  const parsed = { fields: job.fields, files, file: files.videos[0] };
+  const metadata = normalizeUpload({ ...job.fields, title: "Worker", slug: job.id });
+  metadata.storageTargetId = "local";
+  const main = await prepareVideoPrimary(parsed, metadata);
+  if (job.direct) {
+    await verifyDirectRendition(main.imfPlayback?.playbackPath || main.sourcePath, main.imfPlayback?.probe || main.probe,
+      main.finalized, {
+        reference: main.imf && { path: main.imf.video.path, probe: main.probe, imf: main.imf,
+          conversion: { ...main.finalized.verification.conversion, clip: main.imf.video } },
+        transcode: metadata.mode === "transcode" ? main.finalized.verification.conversion : undefined,
+        packageDir: main.hlsInspection && main.packageInfo.packageDir, probes: main.hlsInspection?.probes
+      });
+  }
+  const primary = {
+    ...workerRendition(main.probe, main.sourceContract, main.finalized),
+    type: metadata.masterType, videoIndex: files.videos.indexOf(parsed.file),
+    rawProbe: main.imf ? main.rawProbe : undefined, imfProbe: main.imfPlayback?.probe, dolbySidecar: main.dolbySidecar
+  };
+  let secondary;
+  try {
+    if (main.companionInput) {
+      const input = main.companionInput;
+      const output = await prepareCompanion(input);
+      if (job.direct) await verifyDirectRendition(output.sourcePath, input.probe, output.finalized);
+      secondary = { ...workerRendition(input.probe, input.contract, output.finalized), kind: "companion" };
+    } else if (job.generateSdr && HDR_MASTER_TYPES.has(metadata.masterType)) {
+      const input = main.imfPlayback?.playbackPath || main.hlsInspection?.playlistPath || main.sourcePath;
+      const sdr = await prepareSdrRendition(metadata, input,
+        main.imfPlayback?.probe || main.probe, main.imfPlayback?.contract || main.sourceContract, null);
+      if (job.direct) {
+        const before = main.hlsInspection ? await probeVideo(input) : main.imfPlayback?.probe || main.probe;
+        await verifyDirectRendition(sdr.sdrPath, sdr.sdrProbe, sdr.finalized,
+          { reference: { path: input, probe: before, conversion: sdr.finalized.verification.conversion } });
+      }
+      secondary = { ...workerRendition(sdr.sdrProbe, sdr.sdrContract, sdr.finalized), kind: "derivative" };
+    }
+  } catch (error) {
+    if (job.direct) throw error;
+    // Preserve the established partial-success contract for independently failing SDR work.
+    console.error(`[worker] ${job.id} SDR: ${error.message.slice(0, 1500)}`);
+    secondary = { kind: main.companionInput ? "companion" : "derivative", failed: true };
+  }
+  return { primary, secondary };
+}
+
+// All output bytes land in private staging first. Recheck the contract and
+// every local playlist reference before promoting them into a fresh version.
+async function importWorkerRendition(folder, part, metadata, pendingImports, imf) {
+  const { probe, sourceContract, outputContract, outputProbe, verification } = part;
+  const master = path.join(folder, "master.m3u8");
+  if (!probe || !sourceContract || !outputContract || !outputProbe || verification?.status !== "ready" ||
+      !Array.isArray(verification.errors) || verification.errors.length ||
+      verification.playlistSha256 !== await sha256File(master)) {
+    throw httpError(502, "节点未返回完整的媒体校验结果。");
+  }
+  const errors = [
+    ...validateColorContract(metadata, sourceContract, "source"),
+    ...validateColorContract(metadata, outputContract, "output")
+  ];
+  let convertedContract;
+  if (imf) {
+    // The CPL describes the intermediate MP4. HLS demuxers do not always
+    // expose per-track duration, so validate timing before comparing the remux.
+    if (!part.imfProbe) throw httpError(502, "节点未返回 IMF 转换检查结果。");
+    convertedContract = buildColorContract(part.imfProbe, metadata);
+    errors.push(...validateImfOutput(imf, part.imfProbe, convertedContract),
+      ...compareHdrMetadata(sourceContract, convertedContract), ...compareColorContracts(convertedContract, outputContract));
+  } else if (metadata.mode === "transcode") errors.push(...validateSdrDerivative(outputContract, sourceContract, probe));
+  else errors.push(...compareColorContracts(sourceContract, outputContract));
+  if (errors.length) throwColorContractError(errors);
+
+  for (const filename of await fsp.readdir(folder, { recursive: true })) {
+    if (!/\.m3u8$/i.test(filename)) continue;
+    const playlist = path.join(folder, filename);
+    const text = await fsp.readFile(playlist, "utf8");
+    if (!text.startsWith("#EXTM3U")) throw httpError(502, "节点返回了无效的 HLS 播放列表。");
+    for (const line of text.split(/\r?\n/).map(value => value.trim()).filter(Boolean)) {
+      const uris = line.startsWith("#") ? [...line.matchAll(/URI="([^"]+)"/g)].map(match => match[1]) : [line];
+      for (const uri of uris) {
+        const target = localHlsPath(playlist, uri, folder);
+        if (!(await fsp.stat(target)).isFile()) throw httpError(502, "节点返回的 HLS 引用不完整。");
+      }
+    }
+  }
+  const masterText = await fsp.readFile(master, "utf8");
+  const variants = parseStreamInfoVariants(masterText);
+  if (!variants.length) throw httpError(502, "节点未返回可播放的 HLS 版本。");
+  const inputProbe = part.imfProbe || probe;
+  if (metadata.mode === "copy") checkCopiedDisplay(inputProbe, outputProbe);
+  const report = verification.content;
+  const members = masterText.split(/\r?\n/).map(line => line.trim())
+    .filter(line => line.startsWith("#EXT-X-MEDIA:")).map(line => parseHlsAttributeList(line.slice(13)));
+  if (metadata.sourceKind !== "hls_package" || part.kind === "derivative") {
+    const group = variants[0].attributes.AUDIO;
+    const external = members.filter(m => group && m.TYPE === "AUDIO" && m["GROUP-ID"] === group && m.URI);
+    if ((inputProbe.audio_streams?.length || 0) !== (outputProbe.audio_streams?.length || 0) + external.length ||
+        new Set(external.map(member => member.URI)).size !== external.length ||
+        (report && external.some((member, index) => !report.audio.some(item => item.alternate === member.URI && item.track === index)))) {
+      throw httpError(502, "节点回传的音轨与原片不一致，请检查节点版本和音轨配置。");
+    }
+  }
+  if (report) {
+    // A valid file digest proves transfer integrity, not which playlists
+    // the worker decoded. Match its report to the actual delivered master.
+    if (variants.length !== verification.hlsVariants.length) throw httpError(502, "播放列表与节点校验版本数不符。");
+    for (const member of members) {
+      if (!member.URI || !["AUDIO", "VIDEO"].includes(member.TYPE)) continue;
+      const tracks = member.TYPE === "AUDIO" ? report.audio : report.video;
+      if (!tracks.some(check => check.alternate === member.URI)) throw httpError(502, "缺少外部音视频轨道的校验记录。");
+    }
+  }
+  for (const [index, variant] of variants.entries()) {
+    const media = await inspectHlsMediaFiles(localHlsPath(master, variant.uri, folder), folder);
+    const checked = verification.hlsVariants?.[index];
+    if (report && (checked?.uri !== variant.uri || checked.segmentCount !== media.segmentCount)) {
+      throw httpError(502, "播放列表路径或分片数量与节点校验报告不符。");
+    }
+  }
+
+  const outputDir = await prepareOutputDir(metadata);
+  pendingImports.push(outputDir);
+  // Reuse the cross-volume move path for NAS. Renames avoid a second full
+  // copy of the renditions when the private spool shares the media volume.
+  for (const file of await fsp.readdir(folder, { recursive: true, withFileTypes: true })) {
+    if (!file.isFile()) continue;
+    const source = path.join(file.parentPath, file.name);
+    const target = path.join(outputDir, path.relative(folder, source));
+    await fsp.mkdir(path.dirname(target), { recursive: true });
+    await moveUploadFile(source, target);
+  }
+  const playlistPath = path.join(outputDir, "master.m3u8");
+  verification.playlistUrl = mediaUrlFromPath(playlistPath);
+  await writeVerificationReport(outputDir, { verification, sourceContract, convertedContract, outputContract });
+  return { playlistPath, outputContract, outputProbe, verification, convertedContract };
+}
+
+async function receiveWorkerVideo(id, parsed, metadata, { generateSdr, checkpoint, pendingImports, onFormat }) {
+  const videos = parsed.files.videos || (parsed.file ? [parsed.file] : []);
+  const files = [...videos, ...(parsed.files.masterPackage || [])];
+  if (parsed.files.sdrVideo) files.push(parsed.files.sdrVideo);
+  // Relay inputs are already on disk. Direct inputs are inspected only after
+  // the archive has been matched to the browser's confirmed chunk roots.
+  let sourceImf = parsed.direct || metadata.sourceKind === "embedded" ? null : await inspectUploadedPackage(parsed.files.masterPackage, metadata);
+  onFormat(sanitizeSourceFormat(sourceImf?.sourceFormat));
+  const folder = await fsp.mkdtemp(path.join(parsed.tempDir, "returned-"));
+  const { primary, secondary } = await videoWorkers.process(id, {
+    files: parsed.direct?.originals ?? files, direct: parsed.direct, metadata, folder, checkpoint, generateSdr,
+    signal: mediaContext.getStore()?.signal,
+    clip: parsed.fields.dolbyXmlClipName || parsed.fields.dolby_xml_clip_name
+  });
+  if (parsed.direct && metadata.sourceKind !== "embedded") {
+    sourceImf = await inspectUploadedPackage(parsed.files.masterPackage, metadata);
+    onFormat(sanitizeSourceFormat(sourceImf?.sourceFormat));
+  }
+  if (!primary || !MASTER_TYPES.has(primary.type)) throw httpError(502, "节点返回的母版类型无效。");
+  if (videos.length === 2) {
+    if (![0, 1].includes(primary.videoIndex) || !HDR_MASTER_TYPES.has(primary.type)) throw httpError(502, "节点未识别配对视频。");
+    assignPairedSources(parsed, metadata, primary.videoIndex, primary.type);
+  }
+
+  // The share can disappear during a long remote encode. Check again before
+  // any mkdir could accidentally recreate its subdirectory on the system disk.
+  if (metadata.storageTargetId === "nas") await videoStorage.checkNas();
+  // Archive only verified originals under primary-selected paths. The worker
+  // has no control over the project, storage destination or publication.
+  const packageInfo = metadata.sourceKind === "embedded" ? null
+    : await moveMasterPackageFiles(parsed.files.masterPackage, metadata, { sourceImf, pendingImports });
+  const imf = packageInfo?.imf;
+  if (imf) applyImfDelivery(metadata);
+  if (primary.type !== metadata.masterType) throw httpError(502, "节点返回的母版类型与上传不符。");
+  validateProcessingPolicy(metadata);
+  const expectsDerivative = generateSdr && !parsed.files.sdrVideo && HDR_MASTER_TYPES.has(metadata.masterType);
+  if ((parsed.files.sdrVideo && secondary?.kind !== "companion") ||
+      (expectsDerivative && secondary?.kind !== "derivative") || (!parsed.files.sdrVideo && !expectsDerivative && secondary)) {
+    throw httpError(502, "节点返回的 SDR 版本与任务不符。");
+  }
+  const finalized = await importWorkerRendition(path.join(folder, "primary"), primary, metadata, pendingImports, imf);
+  const sourcePath = packageInfo ? packageInfo.sourcePath : await moveSourceFile(parsed.file, metadata, pendingImports);
+  const imfPlayback = imf ? { probe: primary.imfProbe, contract: finalized.convertedContract } : null;
+  let companionInput, remoteSdr;
+  if (secondary) {
+    const error = `节点未能生成 SDR 版本，请检查处理服务器的 FFmpeg 和 Vulkan 配置。`;
+    if (secondary.kind === "companion") {
+      if (secondary.failed) companionInput = { error };
+      else {
+        const info = companionMetadata(metadata);
+        const converted = await importWorkerRendition(path.join(folder, "secondary"), secondary, info, pendingImports);
+        companionInput = { metadata: info, probe: secondary.probe, contract: secondary.sourceContract,
+          prepared: { sourcePath: await moveSourceFile(parsed.files.sdrVideo, info, pendingImports), finalized: converted } };
+      }
+    } else if (secondary.failed) remoteSdr = { error };
+    else {
+      const errors = validateSdrDerivative(secondary.sourceContract, imfPlayback?.contract || primary.sourceContract,
+        imfPlayback?.probe || primary.probe);
+      if (errors.length) throwColorContractError(errors);
+      const conversion = secondary.verification?.conversion;
+      if (conversion?.engine !== "libplacebo") throw httpError(502, "节点未提供 SDR 转换记录。");
+      const info = derivativeMetadata(metadata, conversion, null);
+      const converted = await importWorkerRendition(path.join(folder, "secondary"), secondary, { ...info, mode: "copy" }, pendingImports);
+      const sdrPath = path.join(path.dirname(converted.playlistPath), "sdr.mp4");
+      if (!(await fsp.stat(sdrPath)).isFile()) throw httpError(502, "缺少 SDR 文件。");
+      remoteSdr = { sdrPath, sdrProbe: secondary.probe, sdrContract: secondary.sourceContract, finalized: converted };
+    }
+  }
+  return { packageInfo, imf, imfPlayback, sourcePath, probe: primary.probe, rawProbe: primary.rawProbe,
+    sourceContract: primary.sourceContract, dolbySidecar: primary.dolbySidecar, finalized, companionInput, remoteSdr };
+}
+
 async function handleUploadNow(req, res, { parsedInput, background = false, checkpoint = async () => {} } = {}) {
   let parsed = null;
   let releaseProcessingSlot;
   let uploadSourceFormat = null;
+  const onFormat = format => { uploadSourceFormat = format; };
+  const pendingImports = [];
   const publications = [];
   const onPublished = publication => { if (publication) publications.push(publication); };
 
@@ -8231,7 +8759,7 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
       // Match the legacy parser's normalized disk names while retaining original package references.
       for (const file of [...(parsed.files.videos || []), ...(parsed.files.masterPackage || []),
         parsed.files.sdrVideo, parsed.files.cover].filter(Boolean)) {
-        file.filename = file.field === "masterPackage" ? safeRelativePath(file.originalName) : safeFileName(file.originalName);
+        file.filename = file.field === "masterPackage" ? file.originalName : safeFileName(file.originalName);
       }
     }
     if (background && parsed.files.cover) {
@@ -8243,69 +8771,21 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
     // A caller that left while queued must not start a costly conversion.
     if (!background && res.destroyed) return;
     const { metadata, project: existingProject } = await resolveVideoUploadProject(parsed.fields);
-    await identifyPairedSources(parsed, metadata);
-    if (metadata.sourceKind !== "master_package") validateProcessingPolicy(metadata);
-    const packageInfo =
-      metadata.sourceKind === "master_package" || metadata.sourceKind === "hls_package"
-        ? await moveMasterPackageFiles(parsed.files.masterPackage, metadata)
-        : null;
-    const imf = packageInfo?.imf;
-    uploadSourceFormat = sanitizeSourceFormat(imf?.sourceFormat);
-    if (imf) {
-      // IMF is an archival source, not an embedded browser Dolby Vision stream.
-      // The server owns the delivery type regardless of the form's selected type.
-      metadata.masterType = "hdr10";
-      metadata.label = /^(?:SDR|HDR10|HLG|Dolby Vision|Custom)(?: Master)?$/i.test(metadata.label)
-        ? "HDR10 (IMF)" : `${metadata.label} · HDR10 (IMF)`;
-      metadata.mode = "copy";
-      metadata.processingMode = "transcode";
-      metadata.resolutionWidth = null;
-      metadata.resolutionHeight = null;
-      metadata.bitrateMbps = null;
-      metadata.notes = [metadata.notes, "IMF RGB → HDR10 playback; Dolby Vision dynamic metadata is retained only in the source package."].filter(Boolean).join("\n");
+    if (metadata.replaceMasterId && (parsed.files.sdrVideo || parsed.files.videos?.length > 1)) {
+      throw httpError(400, "一次只能替换一个播放版本。");
     }
-    validateProcessingPolicy(metadata);
-    const companionInput = await inspectCompanionSdr(parsed.files.sdrVideo, metadata);
-    const sourcePath = packageInfo
-      ? packageInfo.sourcePath
-      : await moveSourceFile(parsed.file, metadata);
-    const dolbySidecar = imf ? {} : await parseDolbyProfileFiles(
-      packageInfo?.sidecars || [],
-      parsed.fields.dolbyXmlClipName || parsed.fields.dolby_xml_clip_name || ""
-    );
-    const hlsInspection =
-      metadata.sourceKind === "hls_package"
-        ? await inspectHlsPackage(packageInfo, metadata, dolbySidecar)
-        : null;
-    const rawProbe = hlsInspection?.probe || await probeVideo(sourcePath, metadata.masterType);
-    const audioProbe = imf?.audio ? (await probeMediaStreams(imf.audio.path)).find(stream => stream.codec_type === "audio") : null;
-    const probe = imf ? applyImfColor(imf, rawProbe, audioProbe) : rawProbe;
-    validateDolbyVisionUpload(metadata, probe, dolbySidecar);
-    const sourceContract =
-      hlsInspection?.contract ||
-      buildColorContract(probe, metadata, dolbySidecar, {
-        hlsVideoRange: expectedVideoRange(metadata)
-      });
-    const sourceErrors = validateColorContract(metadata, sourceContract, "source");
-    if (sourceErrors.length) {
-      throwColorContractError(sourceErrors);
-    }
-
-    const outputDir = await prepareOutputDir(metadata);
-    const imfPlayback = imf ? await prepareImfPlayback(imf, metadata, probe, outputDir) : null;
-    const hlsOutput = imfPlayback ? null :
-      metadata.sourceKind === "hls_package"
-        ? await prepareHlsPackageOutput(packageInfo, outputDir)
-        : await generateHls(sourcePath, outputDir, metadata, probe);
-    const finalized = imfPlayback?.finalized || await finalizeHlsOutput(
-      hlsOutput,
-      metadata,
-      sourceContract,
-      dolbySidecar,
-      probe
-    );
-    // Journal the publication boundary before non-idempotent CMS writes.
+    metadata.storageTargetId = videoStorage.target(parsed.fields.storageTargetId);
+    if (metadata.storageTargetId === "nas") await videoStorage.checkNas();
+    const processor = parsed.fields.processingServerId || "local";
+    const { packageInfo, imf, imfPlayback, hlsInspection, sourcePath, rawProbe, probe,
+      sourceContract, dolbySidecar, finalized, companionInput, remoteSdr } = processor === "local"
+      ? await prepareVideoPrimary(parsed, metadata, onFormat)
+      : await receiveWorkerVideo(processor, parsed, metadata, { generateSdr: !existingProject, checkpoint, pendingImports, onFormat });
+    const sourceHash = imf ? await hashImfPackage(packageInfo.files) : undefined;
+    // Once publication starts a lost response may already have a CMS owner.
+    // Rollback is safe only up to and including a failed journal write.
     await checkpoint("publishing");
+    pendingImports.length = 0;
     const records = await createOrUpdateDirectusRecords(
       metadata,
       sourcePath,
@@ -8316,7 +8796,7 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
       {
         project: existingProject || undefined,
         archiveDir: packageInfo?.packageDir,
-        sourceHash: imf ? await hashImfPackage(packageInfo.files) : undefined,
+        sourceHash,
         sourceContract,
         outputContract: finalized.outputContract,
         sourceProbe: imf ? { ...probe, rawProbe } : probe,
@@ -8331,6 +8811,8 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
       project: records.project,
       master: records.master,
       masters: [records.master],
+      storage: metadata.storageTargetId,
+      processingServerId: processor,
       companionSdr: null,
       sdrDerivative: null,
       sourceKind: metadata.sourceKind,
@@ -8349,7 +8831,9 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
       verification: finalized.verification,
       derivativeOf: metadata.isDerivative ? metadata.derivedFromMasterId : null
     };
-    await checkpoint("derivatives", response);
+    // The primary publication already owns these OSS objects. A restart
+    // during secondary registration must not lose its cleanup receipt.
+    await checkpoint("derivatives", response, publications.length ? publications.slice() : undefined);
 
     let companionSdr = null;
     if (companionInput) {
@@ -8365,7 +8849,7 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
       try {
         sdrDerivative = await createDolbySdrMaster(
           metadata, imfPlayback?.playbackPath || hlsInspection?.playlistPath || sourcePath,
-          imfPlayback?.probe || probe, imfPlayback?.contract || sourceContract, records, onPublished
+          imfPlayback?.probe || probe, imfPlayback?.contract || sourceContract, records, onPublished, remoteSdr
         );
         if (sdrDerivative.master.is_default) records.master.is_default = false;
       } catch (error) {
@@ -8381,9 +8865,10 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
     response.sdrDerivative = sdrDerivative;
     response.masters.push(...(companionSdr?.status === "ready" ? [companionSdr.master] : []),
       ...(sdrDerivative?.status === "ready" ? [sdrDerivative.master] : []));
-    if (videoStorage.enabled) {
-      response.storage = "oss";
+    if (metadata.storageTargetId !== "local") {
       response.sourcesRetained = companionSdr?.status === "failed" || sdrDerivative?.status === "failed";
+    }
+    if (metadata.storageTargetId === "oss") {
       response.localCleanupPending = true;
       // One atomic session write saves both the publication result and its cleanup work.
       await checkpoint("stored", response, publications);
@@ -8398,6 +8883,10 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
     if (!background) sendJson(res, 201, response);
     return response;
   } catch (error) {
+    for (const target of pendingImports) {
+      try { await fsp.rm(target, { recursive: true, force: true, maxRetries: 3 }); }
+      catch (cleanupError) { console.error("[video-worker] Import rollback failed:", cleanupError.message); }
+    }
     const payload = {
       status: "error",
       error: error.message,
@@ -8558,6 +9047,23 @@ async function handleRequest(req, res) {
   }
 
   if (req.method === "GET" && url.pathname === "/health") {
+    // A normal health response only proves liveness. After rotating credentials
+    // Manager must verify both scopes separately, including explicit vs shared
+    // article access when the two configured strings happen to be identical.
+    if (req.headers["x-verify-publishing"]) {
+      res.setHeader("Cache-Control", "private, no-store");
+      const mode = ARTICLE_USES_UPLOAD_TOKEN ? "shared" : "separate";
+      const uploadMatches = UPLOAD_API_TOKEN
+        ? tokenMatches(req.headers["x-upload-token"], UPLOAD_API_TOKEN) : !req.headers["x-upload-token"];
+      const articleMatches = ARTICLE_API_TOKEN
+        ? tokenMatches(req.headers["x-article-token"], ARTICLE_API_TOKEN) : !req.headers["x-article-token"];
+      if (!(UPLOAD_API_TOKEN || ARTICLE_API_TOKEN) || !uploadMatches || !articleMatches
+        || req.headers["x-verify-publishing"] !== mode) {
+        throw httpError(401, "Publishing configuration could not be confirmed.");
+      }
+      sendJson(res, 200, { publishingVerified: true });
+      return;
+    }
     const detailed = assetAccess(req).media;
     await handleHealth(res, detailed);
     return;
@@ -8573,6 +9079,22 @@ async function handleRequest(req, res) {
     return;
   }
 
+  if (url.pathname === "/home-curation") {
+    res.setHeader("Cache-Control", "private, no-store");
+    requireUploadAuth(req);
+    try {
+      if (req.method === "GET") {
+        const data = url.searchParams.has("section")
+          ? await homePortfolio.candidates(url.searchParams)
+          : await homePortfolio.editor();
+        sendJson(res, 200, data);
+      } else if (req.method === "PATCH") {
+        sendJson(res, 200, await homePortfolio.saveCuration(await readJsonBody(req, 24 * 1024)));
+      } else throw httpError(405, "不支持此请求方法。");
+    } catch (error) { throw cmsAccessError(error); }
+    return;
+  }
+
   if (url.pathname === "/home-portfolio" || url.pathname === "/home-portfolio/settings") {
     res.setHeader("Cache-Control", "no-store");
     const manage = url.pathname.endsWith("/settings");
@@ -8580,7 +9102,7 @@ async function handleRequest(req, res) {
     if (req.method === "GET" && !manage) {
       // Visitors get a plain notice; the CMS route and its error stay in the server log.
       let feed;
-      try { feed = await homePortfolio.read(false, null); }
+      try { feed = await homePortfolio.read(false, null, url.searchParams.get("gallery") === "1"); }
       catch (error) {
         console.error(`[home-portfolio] ${error.message}`);
         throw httpError(503, "作品暂时无法加载。");
@@ -8650,21 +9172,80 @@ async function handleRequest(req, res) {
     return;
   }
 
+  if (req.method === "POST" && url.pathname === "/uploads/video-links") {
+    await registerVideoLink(req, res);
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/uploads/video-targets") {
+    requireUploadAuth(req);
+    res.setHeader("Cache-Control", "no-store");
+    const workers = videoWorkers.list();
+    sendJson(res, 200, { targets: videoStorage.targets, maxCoverBytes: MAX_ARTICLE_IMAGE_BYTES,
+      ...(workers.configured || workers.servers.length ? { workers } : {}) });
+    return;
+  }
+
+  if (url.pathname === "/uploads/video-workers" || url.pathname.startsWith("/uploads/video-workers/")) {
+    const action = url.pathname.slice("/uploads/video-workers/".length);
+    requireUploadAuth(req, action !== "connections" && action !== "connect");
+    res.setHeader("Cache-Control", "private, no-store");
+    const input = ["POST", "PUT"].includes(req.method) ? await readJsonBody(req, 4096) : null;
+    if (input?.token && (tokenMatches(input.token, UPLOAD_API_TOKEN) || tokenMatches(input.token, ARTICLE_API_TOKEN))) {
+      throw httpError(400, "请使用独立的节点令牌，不能使用博客上传令牌。");
+    }
+    const result = await videoWorkers.manage(req.method, action, input, videoUploads.workerInUse);
+    sendJson(res, 200, result);
+    // A successful re-pair or manual check can wake a waiting upload
+    // immediately. The normal queue still owns admission and project locks.
+    if (result.capabilities && !result.capabilities.busy) void videoUploads.drain();
+    return;
+  }
+
   if (url.pathname.startsWith("/uploads/video-sessions/")) {
     requireUploadAuth(req);
     res.setHeader("Cache-Control", "no-store");
-    const match = url.pathname.match(/^\/uploads\/video-sessions\/([^/]+)(?:\/(complete|cancel|files\/(\d+)))?$/);
+    const match = url.pathname.match(/^\/uploads\/video-sessions\/([^/]+)(?:\/(direct|complete|cancel|retry-processing|review-delivery|files\/(\d+)))?$/);
     if (!match) throw httpError(404, "Upload route not found.");
     const [, id, action, fileIndex] = match;
     if (req.method === "PUT" && !action) {
       const body = await readJsonBody(req, 1024 * 1024);
       // Reject malformed project metadata before receiving large file bodies.
       if (!body.fields?.projectId) normalizeUpload(body.fields || {});
-      sendJson(res, 201, await videoUploads.create(id, body));
-    } else if (req.method === "GET" && !action) sendJson(res, 200, videoUploads.status(id));
+      // Pin the server default in the durable manifest too, including for older clients.
+      body.fields.storageTargetId = videoStorage.target(body.fields.storageTargetId);
+      if (body.fields.storageTargetId === "nas") await videoStorage.checkNas();
+      const processorId = body.fields.processingServerId ?? videoUploads.previousProcessor(id);
+      const worker = videoWorkers.resolve(processorId);
+      // Pin the actual worker, not its mutable display name or the current default.
+      if (worker) body.fields.processingServerId = worker.id;
+      sendJson(res, 201, await videoUploads.create(id, body, async manifest => {
+        if (!worker) return;
+        const status = await videoWorkers.check(worker).catch(error => {
+          throw httpError(422, error.message);
+        });
+        if (manifest.fields.uploadPath === "direct" && (!videoWorkers.acceptsDirect(worker) || !status.direct)) {
+          throw httpError(422, "请先升级处理节点并在主站 Manager 配置直收地址。");
+        }
+        const workerBytes = manifest.files.reduce((sum, file) => sum + (file.field === "cover" ? 0 : file.size), 0);
+        if (workerBytes > status.maxBytes) throw httpError(413, "本次上传超过处理服务器的容量限制。");
+      }));
+    } else if (req.method === "GET" && !action) sendJson(res, 200, await videoUploads.progress(id));
     else if (req.method === "GET" && fileIndex !== undefined) sendJson(res, 200, videoUploads.receipts(id, Number(fileIndex)));
     else if (req.method === "PATCH" && fileIndex !== undefined) sendJson(res, 200, await videoUploads.append(id, Number(fileIndex), req));
-    else if (req.method === "POST" && action === "complete") sendJson(res, 202, await videoUploads.complete(id));
+    else if (req.method === "POST" && action === "direct") {
+      sendJson(res, 200, await videoUploads.directGrant(id, req.headers.origin));
+    } else if (req.method === "POST" && action === "complete") {
+      const body = await readJsonBody(req, 64 * 1024);
+      sendJson(res, 202, await videoUploads.complete(id, body?.roots));
+    }
+    else if (req.method === "POST" && action === "retry-processing") {
+      sendJson(res, 202, await videoUploads.retryProcessing(id));
+    }
+    else if (req.method === "POST" && action === "review-delivery") {
+      const result = await videoUploads.reviewDelivery(id, await readJsonBody(req, 1024));
+      sendJson(res, result.deliveryReview === "releasing" ? 202 : 200, result);
+    }
     else if (req.method === "POST" && action === "cancel") sendJson(res, 200, await videoUploads.cancel(id));
     else throw httpError(405, "Method not allowed.");
     return;
@@ -8675,13 +9256,13 @@ async function handleRequest(req, res) {
     return;
   }
 
-  if (req.method === "GET" && url.pathname === "/uploads/video-projects") {
+  if (url.pathname === "/uploads/video-projects" || url.pathname.startsWith("/uploads/video-projects/")) {
     await handleVideoUploadProjects(req, res, url);
     return;
   }
 
-  if ((req.method === "POST" && ["/articles/image-check", "/albums/image-check"].includes(url.pathname)) ||
-      (req.method === "GET" && ["/articles/image-library", "/albums/image-library"].includes(url.pathname))) {
+  if ((req.method === "POST" && ["/articles/image-check", "/albums/image-check", "/uploads/image-check"].includes(url.pathname)) ||
+      (req.method === "GET" && ["/articles/image-library", "/albums/image-library", "/uploads/image-library"].includes(url.pathname))) {
     await handleImageLibrary(req, res, url);
     return;
   }
@@ -8709,17 +9290,21 @@ async function handleRequest(req, res) {
 
 const videoUploads = createVideoUploadStore({
   root: VIDEO_UPLOAD_ROOT,
+  directUploads: videoWorkers.directUploads,
   completeStorage: videoStorage.enabled ? videoStorage.complete : undefined,
   mediaRoot: MEDIA_ROOT, maxFileBytes: MAX_UPLOAD_BYTES, maxCoverBytes: MAX_ARTICLE_IMAGE_BYTES,
   maxTotalBytes: positiveInteger(env.VIDEO_UPLOAD_MAX_BYTES, 8 * 1024 ** 3),
   quotaBytes: positiveInteger(env.VIDEO_UPLOAD_QUOTA_BYTES, 20 * 1024 ** 3),
   maxSessions: positiveInteger(env.VIDEO_UPLOAD_MAX_SESSIONS, 32),
+  remoteConcurrency: positiveInteger(env.VIDEO_REMOTE_CONCURRENCY, 2),
+  checkWorker: id => videoWorkers.check(videoWorkers.resolve(id)),
   ttlMs: positiveInteger(env.VIDEO_UPLOAD_TTL_HOURS, 168) * 3600_000,
   canProcess: () => !maintenanceMode,
   async processUpload(parsed, checkpoint) {
+    const remote = parsed.fields.processingServerId && parsed.fields.processingServerId !== "local";
     const limiter = resourceLimits.enabled ? mediaProcessingSlots : videoProcessingSlots;
-    // A bounded admission wait leaves the durable job queued instead of discarding its source.
-    const release = await limiter.acquire();
+    // The upload store already bounds remote work by node and transfer count.
+    const release = remote ? null : await limiter.acquire();
     try {
       if (maintenanceMode) throw httpError(503, "Server is in maintenance mode.");
       activeWriteRequests++;
@@ -8727,7 +9312,7 @@ const videoUploads = createVideoUploadStore({
         await checkpoint("processing");
         return await handleUploadNow(null, null, { parsedInput: parsed, background: true, checkpoint });
       } finally { activeWriteRequests--; }
-    } finally { release(); }
+    } finally { release?.(); }
   }
 });
 const server = http.createServer({
@@ -8744,8 +9329,23 @@ async function verifyApiSchema() {
     "/items/analytics_items?fields=id,last_event_id&limit=1"
   ]) await directusRequest(route, token);
 }
-verifyApiSchema().then(() => prepareFilmScanStorage(MEDIA_ROOT, FILM_SCAN_ROOT))
-  .then(() => videoStorage.init()).then(() => videoUploads.init()).then(() => contentArchive.init()).then(() => {
+if (probeMode) {
+  workerCapabilities().then(result => console.log(JSON.stringify(result))).catch(() => {
+    console.error("Video Worker media tool check failed.");
+    process.exitCode = 1;
+  });
+} else if (workerMode) {
+  // Child media tools do not need the service credential in their environment.
+  delete process.env.VIDEO_WORKER_TOKEN;
+  startVideoWorker({ env, readJsonBody, sendJson, sha256File, probe: workerCapabilities,
+    managerRoot: process.argv.includes("--managed") ? REPO_ROOT : undefined,
+    compute: (job, signal) => mediaContext.run({ signal, workerRoot: job.folder }, () => computeVideoJob(job))
+  }).catch(error => {
+    console.error("[worker] Startup failed:", error.message);
+    process.exitCode = 1;
+  });
+} else verifyApiSchema().then(() => prepareFilmScanStorage(MEDIA_ROOT, FILM_SCAN_ROOT))
+  .then(() => videoStorage.init()).then(() => videoWorkers.init()).then(() => videoUploads.init()).then(() => contentArchive.init()).then(() => {
   server.listen(PORT, HOST, () => {
     console.log(`Upload API listening on http://${HOST}:${PORT}`);
     void recoverFilmScanQueue();
@@ -8764,11 +9364,19 @@ async function handleMedia(req, pathname, res) {
   const controller = new AbortController();
   res.once("close", () => controller.abort());
   try {
-    const filePath = await publicMediaPath(MEDIA_ROOT, FILM_SCAN_ROOT,
-      pathname.replace(/^\/media\//, ""), { allowMissing: videoStorage.enabled });
+    // _nas cannot collide with a legal project slug. Never fall through to OSS
+    // when a mount is disconnected or a file is absent on that volume.
+    const nas = pathname.startsWith("/media/_nas/");
+    if (nas) await videoStorage.checkNas();
+    const root = nas ? videoStorage.nasRoot : MEDIA_ROOT;
+    const allowMissing = !nas && videoStorage.enabled;
+    const filePath = await publicMediaPath(root, FILM_SCAN_ROOT,
+      pathname.slice(nas ? "/media/_nas/".length : "/media/".length), { allowMissing });
 
     // Authorization precedes validators so unpublishing also revokes conditional/range reads.
-    const relative = path.relative(await fsp.realpath(MEDIA_ROOT), filePath).split(path.sep).join("/");
+    const canonical = path.relative(await fsp.realpath(root), filePath).split(path.sep).join("/");
+    if (!nas && canonical.startsWith("_nas/")) throw httpError(404, "Media file not found.");
+    const relative = nas ? `_nas/${canonical}` : canonical;
     const access = assetAccess(req);
     assetBudget.consume(requestAddress(req, TRUST_PROXY));
     const release = await assetSlots.acquire();
@@ -8781,7 +9389,7 @@ async function handleMedia(req, pathname, res) {
     // Existing local videos keep working during rollout. Only a missing file
     // falls back to OSS, after the same CMS publication/author checks above.
     const stat = await fsp.stat(filePath).catch(error => {
-      if (videoStorage.enabled && error.code === "ENOENT") return null;
+      if (allowMissing && error.code === "ENOENT") return null;
       throw error;
     });
     if (stat && !stat.isFile()) {
@@ -8955,6 +9563,10 @@ async function handleAsset(req, url, res) {
 
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});
+      // The caller was authorized above. Directus also returns 403 for a missing
+      // storage object. One broken thumbnail must not revoke the author's session.
+      if (response.status === 403) throw httpError(404, "Asset not found.");
+      if (response.status === 401) throw httpError(502, "CMS asset service unavailable.");
       throw httpError(response.status, `Directus asset request failed: ${response.statusText}`);
     }
 

@@ -44,6 +44,15 @@ describe("collectRevalidateTags", () => {
     ).toEqual(["albums:list"]);
   });
 
+  it.each([
+    ["external_projects", "projects:list"],
+    ["video_masters", "videos:list"],
+    ["album_photo_renditions", "albums:list"],
+  ])("invalidates the consuming collection for %s changes", (collection, tag) => {
+    expect(collectRevalidateTags({ collection, event: "items.delete", key: 42 })).toEqual([tag]);
+    expect(collectRevalidateTags({ collection, payload: { slug: "child" } })).toEqual([tag]);
+  });
+
   it("accepts normalized batch items", () => {
     expect(
       collectRevalidateTags({

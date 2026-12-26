@@ -57,6 +57,43 @@ test("OSS configuration is opt-in and validates credentials, endpoint and object
   assert.throws(() => createVideoStorage({ env: { VIDEO_STORAGE: "oss" } }), /VIDEO_OSS_BUCKET/);
 });
 
+test("target selection is bounded to configured volumes and never creates or aliases a missing NAS", async t => {
+  const f = await fixture(t);
+  assert.deepEqual(f.storage.targets, ["oss", "local"]);
+  assert.equal(f.storage.target(), "oss");
+  assert.equal(f.storage.target("local"), "local");
+  assert.throws(() => f.storage.target("nas"), { statusCode: 400 });
+  assert.throws(() => f.storage.target("../media"), { statusCode: 400 });
+  const nas = path.join(f.root, "../nas");
+  const selected = createVideoStorage({ mediaRoot: f.root, privateRoots: [f.journal], env: { VIDEO_NAS_ROOT: nas } });
+  assert.deepEqual(selected.targets, ["local", "nas"]);
+  assert.equal(selected.target("nas"), "nas");
+  await assert.rejects(selected.checkNas(), { statusCode: 503 });
+  await assert.rejects(fsp.stat(nas), { code: "ENOENT" });
+  await fsp.mkdir(nas);
+  await selected.checkNas();
+  assert.equal(selected.rootForFile(path.join(nas, "movie")), nas);
+  assert.equal(selected.rootForFile(path.join(f.root, "movie")), f.root);
+  for (const unsafe of [f.root, f.journal, path.dirname(nas)]) {
+    const storage = createVideoStorage({ mediaRoot: f.root, privateRoots: [f.journal], env: { VIDEO_NAS_ROOT: unsafe } });
+    await assert.rejects(storage.checkNas(), { statusCode: 503 });
+  }
+});
+
+test("a published NAS playlist authorizes its own segments, not other volumes or source archives", async () => {
+  let published = true;
+  const request = async route => {
+    assert.equal(new URL(route, "http://fixture").searchParams.get("filter[project_id][slug][_eq]"), "film");
+    return { data: published ? [{ hls_url: "/media/_nas/film/sdr/v1/master.m3u8" }] : [] };
+  };
+  const segment = "_nas/film/sdr/v1/part.m4s";
+  assert.equal(await canReadMedia(segment, {}, request), true);
+  assert.equal(await canReadMedia("film/sdr/v1/part.m4s", {}, request), false);
+  assert.equal(await canReadMedia("_nas/film/source-package/archive.mp4", {}, request), false);
+  published = false;
+  assert.equal(await canReadMedia(segment, {}, request), false);
+});
+
 test("package sources and all HLS artifacts reach OSS before local eviction, without deleting another master", async t => {
   const f = await fixture(t);
   const sourcePath = await f.write("film/source-package/upload/video.mxf", "original");

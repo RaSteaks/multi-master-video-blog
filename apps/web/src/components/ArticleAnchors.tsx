@@ -1,7 +1,8 @@
 "use client";
 
+import { revealArticleTarget } from "./ArticleReadingMode";
 import { useEffect } from "react";
-import { cancelReadingScroll, isPlainPrimaryClick, scrollPageToElement } from "@/lib/reading-scroll";
+import { articleFragmentId, cancelReadingScroll, isPlainPrimaryClick, scrollPageToElement } from "@/lib/reading-scroll";
 
 // App Router can remount articles on Back within the same document.
 let checkedDocumentFragment = false;
@@ -22,7 +23,7 @@ export function ArticleAnchors() {
       if (!hash || location.hash !== hash || window.scrollY !== 0) return;
       const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
       if (navigation && (navigation.type !== "navigate" || new URL(navigation.name).pathname !== location.pathname)) return;
-      const target = fragmentTarget(hash);
+      const target = document.getElementById(articleFragmentId(hash));
       if (target?.closest(".markdown-body") && target.getBoundingClientRect().top >= window.innerHeight) {
         target.scrollIntoView({ block: "start", behavior: "instant" });
       }
@@ -32,9 +33,10 @@ export function ArticleAnchors() {
       if (event.defaultPrevented || !isPlainPrimaryClick(event)) return;
       const link = (event.target as Element | null)?.closest?.<HTMLAnchorElement>('a[href^="#"]');
       if (!link || !link.closest(".markdown-body")) return;
-      const target = fragmentTarget(link.hash);
+      const target = document.getElementById(articleFragmentId(link.hash));
       if (!target) return;
       event.preventDefault();
+      revealArticleTarget(target);
       // The history entry a native anchor click would add, so Back returns to the reference.
       if (location.hash !== link.hash) history.pushState(history.state, "", link.hash);
       // Focus moves only to targets that can hold it (e.g. a footnote's back-reference link).
@@ -51,15 +53,4 @@ export function ArticleAnchors() {
     };
   }, []);
   return null;
-}
-
-function fragmentTarget(hash: string) {
-  const id = hash.slice(1);
-  if (!id) return null;
-  try {
-    return document.getElementById(decodeURIComponent(id));
-  } catch {
-    // Literal percent signs in a Markdown anchor need not form an escape.
-    return document.getElementById(id);
-  }
 }

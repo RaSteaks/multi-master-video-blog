@@ -27,9 +27,13 @@ export function readableText(markdown: string) {
 /** Whole minutes, rounded up, never less than one. */
 export function readingMinutes(markdown: string | null | undefined) {
   const text = readableText(markdown ?? "");
+  return Math.max(1, Math.ceil(readingUnits(text) / CJK_PER_MINUTE));
+}
+
+/** Shared weights for visible prose and section boundaries, before minute rounding. */
+export function readingUnits(text: string) {
   const cjk = text.match(CJK)?.length ?? 0;
   const words = text.replace(CJK, " ").match(WORD)?.length ?? 0;
   // Count in CJK-character units (one word = two characters) so the round-up stays exact.
-  const units = cjk + words * (CJK_PER_MINUTE / WORDS_PER_MINUTE);
-  return Math.max(1, Math.ceil(units / CJK_PER_MINUTE));
+  return cjk + words * (CJK_PER_MINUTE / WORDS_PER_MINUTE);
 }

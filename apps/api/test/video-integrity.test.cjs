@@ -1,5 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const { createHash } = require("node:crypto");
 const { createRpuHasher, compareHdrMetadata } = require("../src/video-integrity.cjs");
 
 test("RPU hashes ignore Annex B framing and other NALs but detect missing or modified RPU", () => {
@@ -17,6 +18,27 @@ test("RPU hashes ignore Annex B framing and other NALs but detect missing or mod
   assert.deepEqual(digest([0, 0, 0, 1]), base);
   assert.notEqual(digest([0, 0, 1], true).sha256, base.sha256);
   assert.equal(digest([0, 0, 1], false, true).count, 0);
+});
+
+test("large picture NALs, mixed framing and split zero runs preserve exact RPU bytes", () => {
+  const first = Buffer.from([124, 1, 0, 0, 3, 1, 128]);
+  const last = Buffer.from([125, 1, 62, 128, 0, 0]);
+  const expected = createHash("sha256").update(Buffer.from([0,0,0,7])).update(first)
+    .update(Buffer.from([0,0,0,6])).update(last).digest("hex");
+  const scanner = createRpuHasher();
+  scanner.write(Buffer.from([0,0,1,38,1]));
+  const block = Buffer.alloc(64 * 1024, 0x55);
+  for (let i = 0; i < 48; i++) scanner.write(block);
+  const tail = Buffer.concat([Buffer.from([0,0,0,1]), first, Buffer.from([0,0,1,2,1,0x80,0,0,1]), last]);
+  for (const byte of tail) scanner.write(Buffer.from([byte]));
+  assert.deepEqual(scanner.finish(), { count: 2, sha256: expected });
+});
+
+test("the streaming scanner still bounds unterminated non-RPU units", () => {
+  const scanner = createRpuHasher();
+  scanner.write(Buffer.from([0,0,1,38,1]));
+  const block = Buffer.alloc(1024 * 1024, 0x55);
+  assert.throws(() => { for (let i = 0; i < 64; i++) scanner.write(block); }, /scanner limit/);
 });
 
 test("copy metadata checks include static values and actual RPU content", () => {

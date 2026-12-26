@@ -96,6 +96,8 @@ Docker 的周期探针和 Manager 面板轮询通过 Web 端口请求 `HEAD /fav
 
 ### 原生更新与回滚
 
+从管理员审核并控制的源码目录执行更新脚本。不要以 root 身份运行 `current`、`releases` 或 Manager 可写目录里的脚本。保持 `/opt/video-blog` 及其父目录由 root 控制，只有 `releases` 子目录和应用数据目录交给 `video-blog`。升级旧部署时先按上文第 1 步核对并补齐持久目录。更新脚本以服务账号解包、构建和创建数据链接，root 负责切换 `current` 和控制服务。
+
 ```bash
 sudo bash deployment/linux/update-native.sh /path/to/repository COMMIT_OR_TAG
 ```
@@ -286,6 +288,16 @@ Linux 上 Manager 从 systemd 读取单元状态和 MainPID，同时检查数据
 
 默认控制 PostgreSQL 集群 `postgresql@17-main.service` 及 `video-blog-{cms,api,web}.service`。用 `pg_lsclusters` 和 `systemctl status postgresql@17-main.service` 核对实例；如果不同，在仓库根目录的 `.env` 设置 `MANAGER_POSTGRES_UNIT` 并同步替换下方 sudoers 文件中的集群单元名。请勿选择管理所有数据库集群的 `postgresql.service`。
 
+**首次托管 Manager**。已有 Manager 单元的主机可以直接核对下方权限。手动启动的 Manager 需要先交给 systemd 托管，之后才能在页面上重启自己。仓库提供了 [独立单元模板](../deployment/linux/systemd/video-blog-manager.service.example)，默认用户为 `admin`，工作目录为 `/home/admin/multi-master-video-blog`。安装前检查模板和实际的 Node 路径，在根目录 `.env` 或 `/etc/video-blog/manager.env` 设置 `MANAGER_AUTH_PASSWORD`。按主机情况修改 `CMS_ENV_FILE`，确保 Manager 账号可以读取对应文件。如果使用仓库内的 Directus 配置，去掉该行。保留现有单元使用的环境变量和代理地址。
+
+```bash
+# 仅首次安装。先从原启动位置停止旧 Manager，避免占用同一端口。
+sudo install -o root -g root -m 0644 deployment/linux/systemd/video-blog-manager.service.example /etc/systemd/system/video-blog-manager.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now video-blog-manager.service
+systemctl status video-blog-manager.service
+```
+
 对于当前以 admin 运行的 Manager，从仓库根目录安装权限配置：
 
 ```bash
@@ -298,7 +310,75 @@ sudo -u admin sudo -n -l /usr/bin/systemctl --no-block restart video-blog-manage
 sudo systemctl restart video-blog-manager
 ```
 
-若 Manager 使用其他账号，先把模板中的 admin 改为该服务账号并校验。受控单元文件及其根权限启动脚本必须只允许可信管理员修改；CMS/API/Web 单元使用非 root 用户运行。Manager 单元需允许 sudo 提权；不要为它启用 `NoNewPrivileges=true`。sudoers 授权四个服务的启停、固定 Web 构建单元的 start，以及 Manager 单元自身的 `--no-block restart`。Manager 账号需要能写仓库 logs 目录。CMS/API/Web 单元把输出写入 journald，面板的 **Live output** 通过 `journalctl -u <单元>` 读取；这些单元以其他系统账号运行时，Manager 账号需加入 `systemd-journal` 组（`sudo usermod -aG systemd-journal admin`，再重启 Manager 单元），否则只能看到 journalctl 的权限提示。数据库和 CMS 健康检查读取项目的 Directus 配置，部署在 /etc 的配置应通过 Manager 单元的 EnvironmentFile 提供相应的数据库及健康检查凭据。
+若 Manager 使用其他账号，先把模板中的 admin 改为该服务账号并校验。受控单元文件及其根权限启动脚本必须只允许可信管理员修改；CMS/API/Web 单元使用非 root 用户运行。Manager 单元需允许 sudo 提权；不要为它启用 `NoNewPrivileges=true`。sudoers 授权四个主站服务的启停、可选视频节点的启停和自启、固定 Web 构建单元的 start，以及 Manager 单元自身的 `--no-block restart`。Manager 账号需要能写仓库 logs 目录。CMS/API/Web 单元把输出写入 journald，面板的 **Live output** 通过 `journalctl -u <单元>` 读取；这些单元以其他系统账号运行时，Manager 账号需加入 `systemd-journal` 组（`sudo usermod -aG systemd-journal admin`，再重启 Manager 单元），否则只能看到 journalctl 的权限提示。数据库和 CMS 健康检查使用相同的 Directus 配置。部署在 /etc 时，可用 CMS_ENV_FILE 指向 Manager 账号可读的配置，也可通过 Manager 单元的 EnvironmentFile 注入对应凭据。
+
+#### 托管视频处理节点
+
+[Manager 服务器角色](manager-video-worker.md)可选纯计算或主站加节点。已有独立 `video-blog-worker.service` 时先等待其任务结束，备份单元与配置并停止旧服务，确认切换路径后再安装新单元。下列步骤仅用于完整仓库，独立压缩包仍使用原来的部署方法。
+
+1. 核对 [Worker 单元模板](../deployment/linux/systemd/video-blog-worker.service.example) 中的用户、工作目录和 Node.js 路径，保证与 Manager 使用同一个普通用户及当前检出的仓库，且该用户可以写入仓库的 `logs/`。该进程通过私有文件与 Manager 建立本机控制通道。仅向可信账户授予目录权限和所需的 GPU 设备权限。
+2. 按下方说明安装新版环境助手以及 sudoers。主机需要已创建的 `/etc/video-blog` 目录。新主机没有该目录时由管理员先创建。不要覆盖已有的 `worker.env`。
+
+```bash
+# 仅首次创建。替换为运行 Manager 的账户和实际工作盘位置。
+sudo install -d -o admin -g admin -m 0700 /var/lib/video-blog-worker
+sudo test -d /etc/video-blog || sudo install -d -o root -g root -m 0750 /etc/video-blog
+sudo test -e /etc/video-blog/worker.env || sudo install -o root -g root -m 0600 deployment/video-worker/worker.env.example /etc/video-blog/worker.env
+sudo install -o root -g root -m 0644 deployment/linux/systemd/video-blog-worker.service.example /etc/systemd/system/video-blog-worker.service
+sudo systemctl daemon-reload
+sudo systemctl show video-blog-worker.service -p User -p WorkingDirectory -p EnvironmentFiles
+```
+
+3. 在 Manager 选择角色，打开节点配置，生成独立令牌并检查路径。保存应用后运行 GPU 检测，再按需开启开机自启。日志由 journald 提供。停止与重启会检查节点活动，仍在处理或回传时会拒绝停机。单元必须保留 `--video-worker --managed` 参数及 `Restart=on-failure`。同一台机器不能同时运行两个使用相同工作目录的节点。
+
+Linux 只负责主站、Windows 负责处理时，无需在 Linux 上安装 Worker 服务。更新主站的 API、Web、Manager 和下方的环境写入助手，按[浏览器直传处理节点](manager-video-worker.md#浏览器直传处理节点)分别配置 `VIDEO_WORKER_ORIGINS` 和 `VIDEO_WORKER_DIRECT_ORIGINS`。允许主站向 Windows 发起控制请求和拉取交付文件。作者的浏览器直接访问处理机的 HTTPS 入口，保留 Linux 上的 OSS 和 CMS 凭据。
+
+#### 通过 Manager 管理环境配置
+
+Manager 只监听本机（默认 `127.0.0.1:8070/manager`）。从本机或受信任的 SSH 隧道登录，禁止直接开放到公网。**Configuration / 配置** 按服务显示文件来源和加载顺序。先选文件，搜索变量名或中英文说明，再点 **预览改动**。每次处理一个文件。空白输入框中的默认值只是提示，未编辑的项目不会写入文件。
+
+| 配置 | 生效范围 |
+| --- | --- |
+| `worker.env` | 仅重启已配置的 Video Worker，使用配对令牌和独立处理目录 |
+| `api.env` | 重启 API。发布令牌变更还会检查文章令牌是否共享 |
+| `cms.env` | 重启 CMS。API 通过 `CMS_ENV_FILE` 读取 `STORAGE_*`，这些改动还需要重启 API |
+| `web.env` | 重启 Web。`NEXT_PUBLIC_*`、`SITE_*`、`API_INTERNAL_URL`、构建设置等需要重新构建生产版 |
+| `resources.env` | 依照 systemd 实际加载关系依次重启 CMS、API、Web。服务专用文件中的同名设置优先 |
+| Manager 根目录 `.env` | 保存后可点 **Restart Manager**。修改地址、端口或访问前缀时需要从原启动位置重启。进程中已经注入的设置显示为只读 |
+
+**安装可选的受限助手**。默认 `/etc/video-blog` 为 `root:video-blog 0750`，四个配置文件为 `root:video-blog 0640`。保持这些权限。助手使用系统 Python 3 标准库，独立安装在 root 控制的目录。先审阅受信任版本的助手和 sudoers，并同步更新 `update-native.sh`。不得让 sudo 执行工作区、release 或任何普通用户能改动的脚本，不要授权通用 Python、shell、文件复制命令或通配路径。
+
+```bash
+# 从已审阅的版本安装。确认 /usr/local 和 libexec 均由 root 控制。
+sudo install -d -o root -g root -m 0755 /usr/local/libexec
+sudo install -o root -g root -m 0755 deployment/linux/video-blog-env-writer /usr/local/libexec/video-blog-env-writer
+sudo visudo -cf deployment/linux/manager.sudoers &&
+sudo install -o root -g root -m 0440 deployment/linux/manager.sudoers /etc/sudoers.d/video-blog-manager &&
+sudo visudo -c
+for name in api cms web resources worker; do
+  sudo -u admin sudo -n -l /usr/local/libexec/video-blog-env-writer "$name"
+done
+systemctl show video-blog-{api,cms,web}.service -p User -p EnvironmentFiles
+```
+
+授权只涵盖助手后接 `api`、`cms`、`web`、`resources`、`worker` 五种确切参数。请求和内容由标准输入传递，关闭这些命令的 sudo 输入输出记录。助手可为 Manager 读取相应的文件和历史版本，因此 **admin 是受信任的配置管理员**。该账号可以接触服务密钥并影响服务账号执行的程序。不要在终端或日志中打印助手返回的数据。不要让 root 进程加载这些可编辑的环境变量，包括构建与维护任务。助手按文件独立限制可新增的键，已删除的未托管键只能随完整历史版本恢复。更新 release 不会自动更新助手，变量清单或助手变更后需单独审阅并重新安装。未安装助手且没有直接写权限、单元由 root 运行、加载顺序无法确认或使用自定义路径时，面板会解释只读原因。
+
+**预览与应用**。容量按二进制单位换算，例如 8 GiB 写成 `8589934592`。时间按各变量的毫秒、秒或小时原始单位写回。原文只读，隐藏注释内容、密钥及未托管变量的原值。未托管项只能替换已有键或移除，不能任意新增。密钥留空表示不更换，可清除的项目有单独按钮。清除 `ARTICLE_API_TOKEN` 会恢复继承上传令牌。只支持 UTF-8 单行赋值，每个文件最多 1 MiB，单次编辑请求最多 256 KiB。重复键、跨行或不支持的引号需先在受控环境修正。
+
+- **仅保存** 会先备份旧版，再同目录原子替换，不重启服务。若文件或加载来源已经变化，重新读取并核对差异。监听地址和端口变更还要同步代理、探针和 Manager 的固定服务端口，需手动重启。
+- **保存并应用** 与其他服务操作共用互斥锁。重启 API 前用原上传令牌查询本机健康接口的写入、处理、胶片与续传队列。若要先重启 CMS，在 CMS 就绪后再次检查 API。繁忙或计数不可用时默认阻止应用，优先等待任务结束。只有明确勾选 **仍要应用** 才继续，可能中断上传或处理。此检查不会自动开启维护模式，正式维护窗口可先使用上文的维护流程阻止新写入。
+- 生产 Web 构建沿用下文的构建单元、同账号同工作目录及 swap 检查，开发模式直接重启。等待各服务 HTTP 健康检查，进度见 **当前任务**。若失败，自动恢复写入前的文件，再次启动已尝试的服务，必要时重建旧配置的 Web。恢复失败或期间文件又被改动时，查看任务提示，核对当前配置和服务状态。回滚只涉及配置，不会恢复数据库、媒体文件或外部账号。
+- **历史 → 预览恢复** 显示修改前的版本、时间与变更键名。恢复经过相同校验、预览、保存与应用流程。Linux 助手在 `/etc/video-blog/.history/`（0700）保留含原始配置的 0600 记录。每个文件在写入时只保留最近 30 个版本，本地开发也采用这个上限。历史不包含在面板的加密配置导出和 Docker 构建上下文中。
+
+本地开发直接管理 `apps/api/.env`、`apps/cms/directus/.env`、`apps/web/.env.local` 和根目录 `.env`，历史放在 Git 忽略的 `.manager-env-history/`。Windows 请用 NTFS 权限保护该目录，macOS 只保存并提示手动重启。Next.js 的模式专用 `.env.*.local` 和已有进程环境仍可覆盖文件内容。面板输入按字面值保存，会为本地 Next.js 文件转义美元符号。Manager 根配置和 systemd 文件请用独立行写注释，行内 `#` 属于值。由 Node 和 systemd 共同读取的字段若解析不一致，需先手动修正引号或转义。检测到 Docker 容器或当前工作区的 Compose 环境文件时只显示提示，容器仍由 Compose 管理。
+
+具体键名、默认值、类型和影响范围见 `scripts/manager-env-schema.cjs`。例如 `FFMPEG_THREADS` 经 `resolveResourceProfile` 限制为可用 CPU 数，再由 API 传给媒体进程。Docker 专用的 `SERVICE_EMAIL`、`SERVICE_PASSWORD`、`DIRECTUS_KEY`、`DIRECTUS_SECRET` 等由 Compose 映射，不作为原生服务变量。
+
+#### Manager 的发布令牌
+
+标准 systemd 部署从 `/etc/video-blog/api.env` 加载令牌。自定义路径时，将 Manager 的 `API_ENV_FILE` 设为 API 单元最后一个 `EnvironmentFile` 的绝对路径。面板在保存前重新核对单元，文件无法确认或权限不足时会禁用令牌编辑。默认由 root 管理的配置可继续通过受控的运维流程修改，无需给 Manager 提升权限。
+
+保存操作在同目录原子替换文件，保留属主和属组，并限制权限。请同时更新 API 与 Manager。只有重启后 API 验证了两个令牌及文章共享设置，面板才会报告已生效。若提示未确认，文件已经写入，应核对实际服务版本和环境覆盖，避免把文件指纹当作运行时状态。
 
 #### 在 Linux Manager 启用 Web 模式切换
 
@@ -343,22 +423,31 @@ sudo -u admin sudo -n -l /usr/bin/systemctl start video-blog-web-build.service
 
 #### Manager 自身的监控与重启
 
+**只需重载 Manager** 时，直接点 **Service Manager → Restart Manager**。**Restart all** 只重启 PostgreSQL、CMS、API 和 Web。如果只是重建生产前端，可以在 Frontend Web 点 **Build + Restart**。Manager 先检查运行模式和构建单元，检查通过后才停止 Web、构建、启动并检查健康状态。构建失败会保持 Web 停止，修复后可再次点击该按钮。
+
 **Service Manager** 面板显示 Manager 的 PID、运行时长、内存、事件循环 p99 延迟、状态接口响应时间，以及 `video-blog-manager.service` 的单元状态和 systemd 自动重启次数。磁盘上的 Manager 代码与运行中的副本不一致时（例如 Pull 之后），面板提示需要重启。单元名不同时，在仓库根目录 `.env` 设置 `MANAGER_SYSTEMD_UNIT`，并同步修改 sudoers 中的单元名。
 
 出现 **Restart needed** 时，可执行的 **Restart Manager** 按钮会高亮。按钮灰显时，面板会说明原因。Manager 必须由配置的 systemd 单元托管，直接运行 Node 和通过 npm 或 shell 启动子进程都支持。要核对归属，在服务器执行 `systemctl status <面板显示的 PID>`。如果该 PID 属于其他单元或终端会话，应从原启动位置重启。
 
 **Restart Manager** 执行 `sudo -n /usr/bin/systemctl --no-block restart <单元>`。systemd 先接收重启任务，再停止当前进程。有任务正在执行、无法确认进程归属、sudoers 未授权或磁盘上的 Manager 代码无法加载时，Manager 会拒绝重启。其他服务继续运行。会话只保存在内存中，重启后需要重新登录。单元未把输出写入 `logs/manager.*.log` 时，**Logs** 读取 `journalctl -u <单元>`。
 
+重启前还会检查新代码在当前环境下能否保持登录入口和访问地址。若修改了 systemd 注入的环境，需另外核对单元启动时的实际值。页面会等待最多 90 秒，通过独立的 Manager 状态请求确认启动标识已变化。连接中断时只查询状态，不重复提交重启。若未确认，先检查 `systemctl status video-blog-manager.service` 和 `journalctl -u video-blog-manager.service -n 80`。
+
 #### 通过 Manager 更新 Git 仓库
 
 **Check for updates** 列出待拉取提交及其影响范围。**Pull** 只快进到确认的提交。Manager 会解析 CMS、API 和 Web 单元的 `WorkingDirectory`，在面板列出使用当前 Git 仓库或对应工作区的服务。
+
+更新涉及 Manager 已加载的文件且支持页面重启时，可在拉取确认框勾选 **Restart Manager after a successful update**，默认不勾选。即使关闭页面，服务端也会按确认的计划执行。只有更新步骤全部成功且新版 Manager 通过预检，才会保存更新结果并请求重启。若只有 Manager 重启预检失败，任务仍显示成功，保留应用更新结果，并提示 `Applications updated. Manager restart failed: <reason>`。页面保持连接，修复后单独点击 **Restart Manager** 即可。
 
 - **直接从 Git clone 目录运行**：拉取成功后，Manager 只更新受影响且原先运行的服务。多个模块受影响时，先按 Web → API → CMS 停止，再按 CMS → API → Web 启动，跳过未受影响的模块。每一步启动必须通过应用 HTTP 健康检查才进入下一步，systemd 的 `active` 状态本身不代表健康。只有 API 改动时只重启 API。Web 为 Development 时直接重启；Production 时先检查构建单元，轮到 Web 更新时构建再启动。按上一节配置与 Web 同账号、同工作目录的 `video-blog-web-build.service`。健康检查或构建失败会显示失败步骤并中止后续启动。原先已停止的服务不会被自动启动。
 - **依赖改动**：Manager 比较更新前后的 npm 工作区依赖图，覆盖直接、间接、构建和 peer 依赖；只属于 Web 的依赖或 lint 工具变化不会重启 CMS/API，共享依赖变化会更新实际引用它的模块。根安装依赖、脚本、overrides 或工作区配置变化仍按全部服务处理；旧版、缺失或不完整的锁文件无法可靠判断时也按全部服务处理。受影响工作区会在启动前安装依赖。请以有权写入 checkout 及其 `node_modules` 的非 root 账号运行 Manager。
 - **自动 schema 升级**：CMS、API、Web 都使用当前 checkout 时，Pull 会检查 schema 定义的内容指纹。首次启用、定义变化或上次升级未完成时，在 CMS 就绪后运行新代码的 `setup-directus-schema.cjs --upgrade-only`，成功后才启动 API、构建并启动 Production Web。该模式补齐集合、字段、关系和应用管理的图片预设，执行已明确的字段兼容修复；不修改站点内容、自定义校验、匿名访问策略、编辑器默认值或 Insights 面板。迁移需要 CMS 管理员凭据，沿用项目 CMS `.env` 和 Manager 已注入的环境；外置配置可在 Manager 环境设置 `CMS_ENV_FILE=/etc/video-blog/cms.env`。
 - **升级状态与重试**：`logs/schema-update.json` 保存已完成的 schema 指纹，以及所有未完成 checkout 更新的影响范围和原先运行的服务，不保存凭据。普通依赖安装、构建、健康检查失败也会保留重试状态，Manager 重启后仍可读取。任务面板显示失败阶段，Schema 输出可在日志查看器的 **Schema** 标签查看。修正问题后点击 **Retry update**，即使 Git 已是最新也会按原影响范围重新执行更新，并恢复此前运行的服务；后续服务不会越过失败步骤启动。定义未变化且迁移已完成时不重复迁移。首次加载新版 Manager 后，若代码已更新但 schema 尚未确认，面板会提供 **Apply schema**，无需终端迁移命令。
+- **核对指纹**。Manager 按磁盘上 `scripts/manager-repo.cjs` 的 `SCHEMA_FILES` 顺序计算文件名和内容的指纹。拉取后即使用新清单，已移除的输入不再参与计算。若清单中的文件缺失，状态会提示指纹不可用，保留恢复记录，且不会将迁移记为成功。修复对应文件后重试。Schema 日志会显示脱敏后的 Directus 错误码和简短说明。CMS 地址中不能包含登录凭据。
 - **CMS 健康检查认证**：健康检查与 schema 升级都读取 `CMS_ENV_FILE` 指定的外置 CMS 配置，未指定时读取项目 CMS `.env`，进程环境优先。健康检查优先使用 `DIRECTUS_HEALTH_EMAIL` / `DIRECTUS_HEALTH_PASSWORD`，其次 `DIRECTUS_EMAIL` / `DIRECTUS_PASSWORD`，再其次管理员凭据。缓存 token 收到 401/403 后会清除，下次轮询重新登录；401/403、503 和非 `ok` 健康状态都不会被当作启动成功。持续 403 时应核对账号与 CMS 的认证配置。
-- **独立 release**：运行在 `/opt/video-blog/current` 等其他目录的单元仍使用原 release。面板提供 `update-native.sh` 对应目标提交的部署命令。Manager 代码变动后仍通过 **Restart Manager** 单独加载。
+- **独立 release**：运行在 `/opt/video-blog/current` 等其他目录的单元仍使用原 release。即使只有 schema 变化，确认框和执行结果也会列出 **Deploy release units** 和指向已审核提交的 `update-native.sh` 命令。请通过该发布流程升级 schema。重启 Manager 不会切换这些单元的 release。
+
+systemd 的重试沿用原服务列表和健康检查顺序。若需用新提交修复旧版本，先 **Check for updates**，再确认新目标。不要删除恢复记录，删除文件属于不受支持的最后手段。Windows 本地模式另有 [替换失败提交的操作与 CLI](deployment.md#recovering-a-windows-update)，包括 `stack pull-update NEW --supersede PENDING` 和混合升级用的 `repo pull NEW --supersede PENDING`。迁移前阻止 API/Web 启动、重试时识别并重启不健康的本地进程也仅适用于 Windows。
 
 四个服务卡片出现错误时会显示 **Copy error**。按钮复制服务名称、定位信息和当前错误详情，使用已有提示条反馈结果；普通 HTTP 页面会使用选择复制回退。错误恢复后按钮隐藏，更新进行中仍可复制诊断信息。
 

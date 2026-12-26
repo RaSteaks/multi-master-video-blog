@@ -3,39 +3,62 @@ const { spawn } = require("node:child_process");
 
 function createRpuHasher() {
   const hash = crypto.createHash("sha256");
-  let pending = Buffer.alloc(0);
-  let count = 0;
-  function nal(bytes) {
-    // Dolby Vision RPU is HEVC UNSPEC62. Framing bytes are not part of its payload.
-    if (bytes.length >= 3 && ((bytes[0] >> 1) & 63) === 62) {
-      const size = Buffer.alloc(4); size.writeUInt32BE(bytes.length);
-      hash.update(size); hash.update(bytes); count++;
-    }
+  const startCode = Buffer.from([0, 0, 1]);
+  let tail = Buffer.alloc(0);
+  let parts = [], length = 0, count = 0, started = false;
+
+  function append(bytes) {
+    if (!bytes.length) return;
+    // UNSPEC62 is the only NAL we hash. Keep just its payload, never the
+    // multi-megabyte picture preceding it. Still bound every NAL, including
+    // a malformed stream with no first delimiter.
+    if (parts.length || (started && !length && ((bytes[0] >> 1) & 63) === 62)) parts.push(bytes);
+    length += bytes.length;
+    if (length > 64 * 1024 * 1024) throw new Error("HEVC NAL exceeds integrity scanner limit.");
   }
-  function consume(final = false) {
-    const starts = [];
-    for (let i = 0; i + 2 < pending.length; i++) {
-      if (pending[i] === 0 && pending[i + 1] === 0 && pending[i + 2] === 1) {
-        starts.push({ start: i > 0 && pending[i - 1] === 0 ? i - 1 : i, payload: i + 3 });
-        i += 2;
-      }
+
+  function endNal() {
+    if (parts.length && length >= 3) {
+      const size = Buffer.alloc(4);
+      size.writeUInt32BE(length);
+      hash.update(size);
+      for (const part of parts) hash.update(part);
+      count++;
     }
-    for (let i = 0; i + 1 < starts.length; i++) nal(pending.subarray(starts[i].payload, starts[i + 1].start));
-    if (final && starts.length) nal(pending.subarray(starts.at(-1).payload));
-    pending = final ? Buffer.alloc(0) : starts.length ? pending.subarray(starts.at(-1).start) : pending;
-    if (pending.length > 64 * 1024 * 1024) throw new Error("HEVC NAL exceeds integrity scanner limit.");
+    parts = [];
+    length = 0;
+    started = true;
   }
+
   return {
-    write(chunk) { pending = Buffer.concat([pending, chunk]); consume(); },
-    finish() { consume(true); return { count, sha256: hash.digest("hex") }; }
+    write(chunk) {
+      // Annex B permits either three or four framing bytes. Only a suffix
+      // of up to three zeros is ambiguous across stdout chunk boundaries.
+      const data = tail.length ? Buffer.concat([tail, chunk]) : chunk;
+      let offset = 0;
+      for (let i = data.indexOf(startCode); i !== -1; i = data.indexOf(startCode, offset)) {
+        append(data.subarray(offset, i > offset && data[i-1] === 0 ? i-1 : i));
+        endNal();
+        offset = i + startCode.length;
+      }
+      let end = data.length;
+      while (end > offset && data.length-end < 3 && data[end-1] === 0) end--;
+      append(data.subarray(offset, end));
+      tail = data.subarray(end);
+    },
+    finish() {
+      append(tail);
+      endNal();
+      return { count, sha256: hash.digest("hex") };
+    }
   };
 }
 
-function hashDolbyRpu(ffmpeg, input, { cwd, timeoutMs = 3600000, signal } = {}) {
+function hashDolbyRpu(ffmpeg, input, { cwd, timeoutMs = 3600000, signal, inputOptions = [] } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
     const scanner = createRpuHasher();
-    const child = spawn(ffmpeg, ["-v", "error", "-nostdin", "-i", input, "-map", "0:v:0",
+    const child = spawn(ffmpeg, ["-v", "error", "-nostdin", ...inputOptions, "-i", input, "-map", "0:v:0",
       "-c:v", "copy", "-bsf:v", "hevc_mp4toannexb", "-f", "hevc", "pipe:1"], { cwd, windowsHide: true });
     let failure;
     let stderr = "";

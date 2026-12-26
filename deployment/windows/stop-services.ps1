@@ -3,6 +3,11 @@ param(
   [string]$ProjectRoot = (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent)
 )
 $ErrorActionPreference = "Stop"
+if (-not $PSBoundParameters.ContainsKey("Ports")) {
+  & node (Join-Path $ProjectRoot "scripts/service-control.cjs") stack stop-processes
+  if ($LASTEXITCODE -ne 0) { throw "Stopping process services failed. See the service errors above." }
+  return
+}
 $serviceByPort = @{ 3000 = "web"; 8055 = "cms"; 8060 = "api" }
 $serviceIds = @($Ports | ForEach-Object {
   if (-not $serviceByPort.ContainsKey($_)) { throw "Unmanaged port: $_. No services were stopped." }

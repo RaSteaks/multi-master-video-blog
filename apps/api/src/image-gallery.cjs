@@ -40,7 +40,7 @@ function references(posts) {
 
 /** Each source returns its newest distinct readable originals. The union can then be paged
  * without counting private candidates or paginating repeated usages of the same file. */
-async function browseImageGallery({ request, token, types, storageLocations, publicAssetIds, access, cursor, signal }) {
+async function browseImageGallery({ request, token, types, storageLocations, publicAssetIds, access, cursor, signal, videoCovers }) {
   const eligible = { type: { _in: types }, filename_disk: { _nnull: true } };
   if (storageLocations) eligible.storage = { _in: storageLocations };
   const published = { published: { _eq: true } };
@@ -159,12 +159,15 @@ async function browseImageGallery({ request, token, types, storageLocations, pub
 
   async function collect() {
     const post = access.article ? {} : published;
+    const media = access.media ? {} : published;
     const sources = [
       source("/items/posts", "cover_image", post), source("/items/posts", "backgroundimage", post),
-      source("/items/albums", "cover_image", access.media ? {} : published),
+      source("/items/albums", "cover_image", media),
       source("/items/album_photos", "sdr_image", photo), source("/items/album_photos", "hdr_image", photo),
       source("/items/album_photo_renditions", "file", access.media ? {} : { photo_id: photo }),
     ];
+    // Video uploads have a direct project relation and no article provenance tag.
+    if (videoCovers) sources.push(source("/items/video_projects", "cover_image", media));
     if (access.article) sources.push(tagged("/files", null, {}));
     retain((await Promise.all(sources)).flat());
 
@@ -175,8 +178,8 @@ async function browseImageGallery({ request, token, types, storageLocations, pub
       const explicit = new Set(publicAssetIds);
       if (settings?.background_image) explicit.add(settings.background_image);
       for (const row of settings?.background_images || []) if (row.directus_files_id) explicit.add(row.directus_files_id);
-      const media = access.media ? {} : published;
-      const extra = [tagged("/items/video_projects", "cover_image", media), tagged("/items/external_projects", "cover_image", media)];
+      const extra = [tagged("/items/external_projects", "cover_image", media)];
+      if (!videoCovers) extra.push(tagged("/items/video_projects", "cover_image", media));
       retain((await Promise.all(extra)).flat());
       await includeTaggedIds([...explicit]);
       await includePublishedImages();

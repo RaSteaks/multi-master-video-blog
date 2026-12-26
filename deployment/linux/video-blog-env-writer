@@ -1,0 +1,220 @@
+#!/usr/bin/python3 -IS
+"""Standalone sudo boundary. Install a reviewed copy, never import release code."""
+import fcntl
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import sys
+import time
+
+DIRECTORY = "/etc/video-blog"
+LIMIT = 1024 * 1024
+KEEP = 30
+# Only the installed copy authorizes new keys. Loading the Manager catalogue
+# from the checkout here would let a release change root's policy at runtime.
+COMMON = set("RESOURCE_PROFILE UV_THREADPOOL_SIZE MALLOC_ARENA_MAX".split())
+SERVICE = COMMON | set("HOST PORT DIRECTUS_URL DIRECTUS_EMAIL DIRECTUS_PASSWORD SERVICE_CWD".split())
+API_LIMITS = set("""
+    MEDIA_PROCESS_CONCURRENCY MEDIA_PROCESS_MAX_PENDING MEDIA_PROCESS_QUEUE_TIMEOUT_MS
+    FFMPEG_THREADS LP_NUM_THREADS SHARP_CONCURRENCY SHARP_CACHE_MIB VIPS_CONCURRENCY
+    FILM_SCAN_MAX_PIXELS PROCESS_MAX_OUTPUT_BYTES PROCESS_MAX_LOG_BYTES API_HEAP_MIB
+""".split())
+CMS_LIMITS = set("""
+    DB_POOL__MIN DB_POOL__MAX ASSETS_TRANSFORM_MAX_CONCURRENT ASSETS_TRANSFORM_IMAGE_MAX_DIMENSION
+    ASSETS_TRANSFORM_IMAGE_MAX_OUTPUT_DIMENSION CMS_HEAP_MIB
+""".split())
+WEB_LIMITS = set("WEB_HEAP_MIB CMS_RUNTIME_ONLY BUILD_HEAP_MIB BUILD_WORKERS".split())
+ALLOWED = {
+    "worker": set("""
+        VIDEO_WORKER_TOKEN VIDEO_WORKER_ROOT VIDEO_WORKER_HOST VIDEO_WORKER_PORT
+        VIDEO_WORKER_TLS_CERT VIDEO_WORKER_TLS_KEY FFMPEG_PATH FFPROBE_PATH FFMPEG_THREADS
+        VIDEO_WORKER_CONCURRENCY VIDEO_WORKER_MAX_BYTES VIDEO_WORKER_MAX_OUTPUT_BYTES
+        VIDEO_WORKER_TIMEOUT_MS VIDEO_PROCESS_TIMEOUT_MS VIDEO_SDR_PROCESS_TIMEOUT_MS
+    """.split()),
+    "resources": COMMON | API_LIMITS | CMS_LIMITS | WEB_LIMITS,
+    "api": SERVICE | API_LIMITS | set("""
+        NODE_ENV UPLOAD_API_TOKEN ARTICLE_API_TOKEN TRUST_PROXY ANALYTICS_MAX_EVENTS PUBLIC_ASSET_IDS
+        PUBLIC_MEDIA_FILES MEDIA_ROOT FILM_SCAN_ROOT VIDEO_UPLOAD_ROOT VIDEO_NAS_ROOT CMS_ENV_FILE
+        VIDEO_WORKER_ORIGINS VIDEO_WORKER_DIRECT_ORIGINS VIDEO_REMOTE_CONCURRENCY VIDEO_WORKER_TIMEOUT_MS VIDEO_WORKER_MAX_OUTPUT_BYTES
+        VIDEO_STORAGE VIDEO_OSS_BUCKET VIDEO_OSS_REGION VIDEO_OSS_ENDPOINT VIDEO_OSS_ROOT VIDEO_OSS_KEY
+        VIDEO_OSS_SECRET VIDEO_UPLOAD_MAX_BYTES VIDEO_UPLOAD_QUOTA_BYTES VIDEO_UPLOAD_MAX_SESSIONS
+        VIDEO_UPLOAD_TTL_HOURS UPLOAD_REQUEST_TIMEOUT_MS MAX_UPLOAD_BYTES MAX_ARTICLE_UPLOAD_BYTES
+        MAX_ARTICLE_IMAGE_BYTES MAX_ARTICLE_MARKDOWN_BYTES MAX_ARTICLE_IMAGES MAX_ALBUM_IMAGE_BYTES
+        MAX_ALBUM_PHOTOS MAX_FILM_SCAN_SOURCE_BYTES MAX_FILM_SCAN_JOB_BYTES MAX_FILM_SCAN_SOURCES
+        FFMPEG_PATH FFPROBE_PATH VIDEO_PROCESS_CONCURRENCY VIDEO_PROCESS_MAX_PENDING
+        VIDEO_PROCESS_QUEUE_TIMEOUT_MS VIDEO_PROCESS_TIMEOUT_MS VIDEO_SDR_PROCESS_TIMEOUT_MS
+        FILM_SCAN_PROCESS_TIMEOUT_MS ASSET_CACHE_ENABLED ASSET_CACHE_MAX_BYTES
+        ASSET_CACHE_MAX_ENTRY_BYTES ASSET_CACHE_TTL_MS
+    """.split()),
+    "cms": SERVICE | CMS_LIMITS | set("""
+        NODE_ENV STORAGE_LOCATIONS STORAGE_LOCAL_DRIVER STORAGE_LOCAL_ROOT STORAGE_OSS_DRIVER
+        STORAGE_OSS_BUCKET STORAGE_OSS_REGION STORAGE_OSS_ENDPOINT STORAGE_OSS_ROOT STORAGE_OSS_KEY
+        STORAGE_OSS_SECRET PUBLIC_URL KEY SECRET ADMIN_EMAIL ADMIN_PASSWORD DIRECTUS_HEALTH_EMAIL
+        DIRECTUS_HEALTH_PASSWORD EXTENSIONS_PATH CONFIG_PATH DB_CLIENT DB_HOST DB_PORT DB_DATABASE
+        DB_USER DB_PASSWORD DB_SSL DB_SSL_REJECT_UNAUTHORIZED DB_FILENAME DB_SCHEMA DB_SEARCH_PATH
+        DB_CONNECTION_STRING DATABASE_URL DIRECTUS_CLI
+    """.split()),
+    "web": SERVICE | WEB_LIMITS | set("""
+        API_INTERNAL_URL NEXT_PUBLIC_DIRECTUS_URL NEXT_PUBLIC_SITE_URL NEXT_ALLOWED_DEV_ORIGINS
+        NEXT_DIST_DIR NEXT_TSCONFIG_PATH STANDALONE_BUILD DIRECTUS_SHOW_DRAFTS DIRECTUS_REVALIDATE
+        REVALIDATE_SECRET SITE_TITLE SITE_DESCRIPTION SITE_ARTICLE_TOC_LABEL SITE_HOME_SUMMARY
+        SITE_HOME_PROFILE_NAME SITE_HOME_PROFILE_ROLE SITE_HOME_PROFILE_BIO SITE_HOME_PROFILE_INITIALS
+        SITE_HOME_AVATAR_URL SITE_GITHUB_URL SITE_BILIBILI_URL SITE_HOME_COLLECTION_TITLE
+        SITE_HOME_COLLECTION_SUMMARY SITE_HOME_COLLECTION_BLOG_LABEL SITE_HOME_COLLECTION_POST_LABEL
+        SITE_HOME_COLLECTION_ALBUM_LABEL SITE_HOME_COLLECTION_ABOUT_LABEL SITE_HOME_COLLECTION_ABOUT_VALUE
+        SITE_ABOUT_TITLE SITE_ABOUT_SUMMARY SITE_ABOUT_WHAT_TITLE SITE_ABOUT_WHAT_BODY
+        SITE_ABOUT_TECH_TITLE SITE_ABOUT_TECH_STACK SITE_ABOUT_CONTACT_TITLE SITE_ABOUT_CONTACT_BODY
+    """.split()),
+}
+VERSION = re.compile(r"[0-9]{13}-[0-9a-f]{16}")
+LINE = re.compile(r"""[ \t]*([A-Za-z_][A-Za-z0-9_]*)[ \t]*=[ \t]*("[^"\\]*(?:\\.[^"\\]*)*"|'[^']*'|[^'"\s][^\r\n]*|)[ \t]*""")
+
+
+def require(condition):
+    if not condition:
+        raise ValueError("invalid")
+
+
+def secure_dir(directory, parent=None):
+    # Anchor all subsequent lookups, temporary files and renames to the very
+    # directory we checked. Only root can replace children of either directory.
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    info = os.fstat(fd)
+    if info.st_uid != os.geteuid() or info.st_mode & (0o077 if parent is not None else 0o022):
+        os.close(fd)
+        raise ValueError("unsafe directory")
+    return fd
+
+
+def read_file(parent, filename, history=False):
+    before = os.stat(filename, dir_fd=parent, follow_symlinks=False)
+    require(stat.S_ISREG(before.st_mode))
+    fd = os.open(filename, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=parent)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        require(os.path.samestat(before, info) and info.st_nlink == 1 and info.st_uid == os.geteuid())
+        require(not stat.S_IMODE(info.st_mode) & ~(0o600 if history else 0o640))
+        limit = LIMIT * 8 if history else LIMIT
+        data = stream.read(limit + 1)
+        require(len(data) <= limit)
+        return data.decode("utf-8"), info
+
+
+def assignments(content):
+    require(isinstance(content, str) and len(content.encode("utf-8")) <= LIMIT)
+    require("\0" not in content and "\r" not in content.replace("\r\n", ""))
+    values = {}
+    for line in content.replace("\r\n", "\n").split("\n"):
+        if not line.strip() or line.lstrip().startswith(("#", ";")):
+            continue
+        match = LINE.fullmatch(line)
+        require(match and match[1] not in values and not match[2].rstrip().endswith("\\"))
+        values[match[1]] = match[2]
+    return values
+
+
+def replace(parent, filename, data, info=None):
+    temporary = ".env-" + secrets.token_hex(16)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data.encode("utf-8"))
+            stream.flush()
+            if info:
+                os.fchown(fd, info.st_uid, info.st_gid)
+                os.fchmod(fd, stat.S_IMODE(info.st_mode))
+            os.fsync(fd)
+        if info:
+            require(os.path.samestat(info, os.stat(filename, dir_fd=parent, follow_symlinks=False)))
+        os.replace(temporary, filename, src_dir_fd=parent, dst_dir_fd=parent)
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=parent)
+        except FileNotFoundError:
+            pass
+
+
+def operate(directory, name, request):
+    require(name in ALLOWED and isinstance(request, dict))
+    action = request.get("op")
+    require(action in ("read", "history", "version", "write"))
+    filename = name + ".env"
+    directory_fd = secure_dir(directory)
+    try:
+        fcntl.flock(directory_fd, fcntl.LOCK_EX)
+        current, info = read_file(directory_fd, filename)
+        if action == "read":
+            return {"content": current}
+        if action == "write":
+            if hashlib.sha256(current.encode()).hexdigest() != request.get("expected"):
+                return {"error": "conflict"}
+            content = request.get("content")
+            old, new = assignments(current), assignments(content)
+            keys = sorted(key for key in old.keys() | new.keys() if old.get(key) != new.get(key))
+            if content == current:
+                return {"ok": True}
+            try:
+                os.mkdir(".history", 0o700, dir_fd=directory_fd)
+            except FileExistsError:
+                pass
+        try:
+            history_fd = secure_dir(".history", directory_fd)
+        except FileNotFoundError:
+            require(action == "history")
+            return {"versions": []}
+        try:
+            def record(version):
+                require(isinstance(version, str) and VERSION.fullmatch(version))
+                return name + "-" + version + ".json"
+
+            def load(version):
+                return json.loads(read_file(history_fd, record(version), True)[0])
+
+            if action == "version":
+                try:
+                    return {"content": load(request.get("id"))["content"]}
+                except FileNotFoundError:
+                    return {"error": "missing"}
+            if action == "write":
+                # Only an exact restore (including automatic rollback) may
+                # reintroduce a previously removed custom variable.
+                if request.get("id") is not None:
+                    require(load(request["id"])["content"] == content)
+                else:
+                    require((new.keys() - old.keys()) <= ALLOWED[name])
+            ids = sorted((entry[len(name) + 1:-5] for entry in os.listdir(history_fd)
+                          if entry.startswith(name + "-") and entry.endswith(".json")
+                          and VERSION.fullmatch(entry[len(name) + 1:-5])), reverse=True)
+            if action == "history":
+                return {"versions": [{"id": version, "keys": load(version)["keys"]} for version in ids[:KEEP]]}
+            # Order a fast rollback after its write even within one millisecond.
+            stamp = max(time.time_ns() // 1000000, int(ids[0][:13]) + 1 if ids else 0)
+            version = str(stamp) + "-" + secrets.token_hex(8)
+            replace(history_fd, record(version), json.dumps({"content": current, "keys": keys}, ensure_ascii=False))
+            for expired in ids[KEEP - 1:]:
+                os.unlink(record(expired), dir_fd=history_fd)
+            os.fsync(history_fd)
+            replace(directory_fd, filename, content, info)
+            os.fsync(directory_fd)
+            return {"ok": True, "id": version}
+        finally:
+            os.close(history_fd)
+    finally:
+        os.close(directory_fd)
+
+
+if __name__ == "__main__":
+    try:
+        require(len(sys.argv) == 2 and sys.argv[1] in ALLOWED and os.geteuid() == 0)
+        # JSON escaping can expand a byte sixfold; the decoded file is capped separately.
+        data = sys.stdin.buffer.read(7 * LIMIT + 1)
+        require(len(data) <= 7 * LIMIT)
+        result = operate(DIRECTORY, sys.argv[1], json.loads(data))
+        # ASCII output does not depend on the locale sudo passes through.
+        print(json.dumps(result))
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        # Neither sudo logs nor Node error messages should contain input fragments.
+        sys.exit("Unsafe or invalid environment request.")

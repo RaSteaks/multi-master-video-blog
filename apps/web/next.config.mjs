@@ -90,8 +90,10 @@ const nextConfig = {
   },
   ...(allowedDevOrigins.length > 0 ? { allowedDevOrigins } : {}),
   async headers() {
-    // Let the self-hosted Nginx proxy forward the profile while the contact strip loads.
-    const rules = [{ source: "/", headers: [{ key: "X-Accel-Buffering", value: "no" }] }];
+    // Forward the profile and manuscript before optional CMS data is ready.
+    const rules = ["/", "/posts/:slug"].map(source => ({
+      source, headers: [{ key: "X-Accel-Buffering", value: "no" }]
+    }));
     if (process.env.NODE_ENV === "development") {
       // Dev stylesheets keep the same URL across edits.
       rules.push({ source: "/_next/static/chunks/:file(.*\\.css)", headers: [{ key: "Cache-Control", value: "no-store" }] });

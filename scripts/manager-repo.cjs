@@ -52,7 +52,7 @@ function dependencyGraph(packages, workspace) {
   return graph;
 }
 
-function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform, loadedFiles = () => [], fetchTimeoutMs = 120000 }) {
+function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform, loadedFiles = () => [], schemaFiles = () => SCHEMA_FILES, fetchTimeoutMs = 120000 }) {
   const outLog = path.join(root, "logs", "git.out.log");
   const errLog = path.join(root, "logs", "git.err.log");
   // Manager runs hidden on Windows and under systemd on Linux. Nothing can answer
@@ -153,16 +153,40 @@ function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform
     const loaded = new Set(loadedFiles());
     const any = test => files.some(test);
     const dependencies = await dependencyImpact(files, from, to);
-    const all = dependencies.root || any(file => ["scripts/run-service.cjs", "config/resource-profile.cjs"].includes(file));
+    let schema = any(file => schemaFiles().includes(file));
+    if (!schema && files.includes("scripts/manager-repo.cjs")) {
+      // Never execute a remote module during review. An edited input list can
+      // change the signature even when every existing input stayed untouched.
+      const declarations = await Promise.all([from, to].map(async revision => {
+        const source = await git(["show", revision + ":scripts/manager-repo.cjs"]).catch(() => "");
+        return source.match(/const\s+SCHEMA_FILES\s*=\s*\[[^\]]*\]/)?.[0];
+      }));
+      schema = !declarations[0] || declarations[0] !== declarations[1];
+    }
+    const all = dependencies.root || dependencies.rootScripts
+      || any(file => ["scripts/run-service.cjs", "config/resource-profile.cjs"].includes(file));
     const shared = file => file.startsWith("shared/") || file === "config/directus-asset-presets.json";
+    // The local app install skips both scopes. A migration runs the new
+    // scripts from the project root and can require packages from either.
+    const rootOrCmsDependencies = dependencies.root || dependencies.cms;
+    // npm start:cms reads the workspace manifest. run-service loads storage and
+    // the public-access check (including db-utils) before Directus can listen.
+    // The workspace README and .env.example are not startup inputs. Keep the
+    // existing broader workspace restart policy for systemd units.
+    const cmsRuntime = rootOrCmsDependencies || any(file => file === "apps/cms/directus/package.json" || file === "apps/cms/directus/.env"
+      || file.startsWith("apps/cms/directus/extensions/") || ["config/storage.cjs", "config/directus-runtime.json",
+        "config/private-cms-collections.json", "scripts/directus-db-utils.cjs", "scripts/directus-public-access.cjs"].includes(file)
+      || (platform === "linux" ? file.startsWith("apps/cms/") : file === "scripts/directus-health.cjs"));
     return {
       manager: any(file => loaded.has(file)),
       dependencies: Object.values(dependencies).some(Boolean),
-      schema: any(file => SCHEMA_FILES.includes(file)),
-      api: all || dependencies.api || any(file => file.startsWith("apps/api/") || shared(file) || file === "config/storage.cjs"),
+      schema,
+      api: all || dependencies.api || any(file => file.startsWith("apps/api/") || shared(file)
+        || ["config/storage.cjs", "config/video-workers.cjs"].includes(file)),
       web: all || dependencies.web || any(file => file.startsWith("apps/web/") || shared(file)),
-      cms: all || dependencies.cms || any(file => file.startsWith("apps/cms/") || ["config/storage.cjs", "config/directus-runtime.json", "config/private-cms-collections.json",
-        "scripts/directus-db-utils.cjs", "scripts/directus-public-access.cjs"].includes(file)),
+      cms: all || cmsRuntime,
+      cmsRuntime,
+      rootOrCmsDependencies,
       deployment: any(file => file.startsWith("deployment/"))
     };
   }
@@ -171,7 +195,7 @@ function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform
     const workspaces = { root: "", cms: "apps/cms/directus", api: "apps/api", web: "apps/web" };
     const manifests = Object.values(workspaces).map(dir => dir ? dir + "/package.json" : "package.json");
     if (!files.some(file => file === "package-lock.json" || manifests.includes(file))) {
-      return { root: false, cms: false, api: false, web: false };
+      return { root: false, rootScripts: false, cms: false, api: false, web: false };
     }
     // Read both committed dependency graphs: a Web-only lockfile update must not
     // restart CMS/API, but changed shared transitive packages affect every consumer.
@@ -185,20 +209,23 @@ function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform
           [id, JSON.parse(await git(["show", revision + ":" + dir + "/package.json"]))]));
         return { lock, manifest, manifests: { root: manifest, ...Object.fromEntries(changedManifests) } };
       }));
-      return Object.fromEntries(Object.entries(workspaces).map(([id, dir]) => {
+      const changes = Object.fromEntries(Object.entries(workspaces).map(([id, dir]) => {
         const snapshots = revisions.map(({ lock, manifest, manifests }) => {
           const graph = dependencyGraph(lock.packages, dir);
           const declared = Object.fromEntries(["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"].map(field =>
             [field, manifests[id]?.[field]]));
-          // Root scripts and overrides can change service launch/install behavior;
-          // descriptive metadata and engine declarations do not reload a service.
-          return id === "root" ? { graph, declared, scripts: manifest.scripts, overrides: manifest.overrides, workspaces: manifest.workspaces } : { graph, declared };
+          // Overrides and workspace membership affect npm resolution even
+          // before the lockfile is regenerated.
+          return id === "root" ? { graph, declared, overrides: manifest.overrides, workspaces: manifest.workspaces } : { graph, declared };
         });
         return [id, !isDeepStrictEqual(...snapshots)];
       }));
+      // Script edits retain the all-service restart hint without implying
+      // that the root install must change before a schema upgrade.
+      return { ...changes, rootScripts: !isDeepStrictEqual(...revisions.map(({ manifest }) => manifest.scripts)) };
     } catch {
       // Old, missing or incomplete lockfiles cannot prove which services are safe.
-      return { root: true, cms: true, api: true, web: true };
+      return { root: true, rootScripts: true, cms: true, api: true, web: true };
     }
   }
 

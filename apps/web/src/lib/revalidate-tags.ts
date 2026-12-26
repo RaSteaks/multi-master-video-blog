@@ -1,3 +1,5 @@
+import collectionTags from "../../../../shared/revalidate-collections.json";
+
 /**
  * Cache-tag mapping for POST /internal/revalidate (Directus webhooks).
  *
@@ -7,6 +9,7 @@
  *   posts:list / posts:slug:<slug>      getPosts / getPost
  *   videos:list / videos:slug:<slug>    getVideoProjects / getVideoProject
  *   albums:list / albums:slug:<slug>    getAlbums / getAlbum
+ *   projects:list                      getContactSheet
  *   site-settings                       getSiteSettings
  *
  * Detail fetches also carry their collection list tag. Partial updates,
@@ -28,37 +31,21 @@ export type RevalidateRequest = {
   key?: unknown;
 };
 
-const COLLECTION_TAG_PREFIX: Record<string, "posts" | "videos" | "albums"> = {
-  posts: "posts",
-  video_projects: "videos",
-  videos: "videos",
-  albums: "albums",
-  album_photos: "albums",
-};
-
-export const REVALIDATE_COLLECTIONS = [
-  "posts",
-  "video_projects",
-  "albums",
-  "album_photos",
-  "site_settings",
-] as const;
+// The Flow installer reads this same collection list. "videos" remains a
+// webhook alias, not a Directus collection to install a Flow against.
+export const REVALIDATE_COLLECTIONS = Object.keys(collectionTags);
 
 /** Normalize the accepted webhook shapes into known tags. Untrusted input is
  *  never interpolated into a tag — unknown collections yield no tags. */
 export function collectRevalidateTags(body: RevalidateRequest): string[] {
   if (!body || typeof body !== "object" || Array.isArray(body)) return [];
-  const collection =
-    typeof body.collection === "string" ? body.collection : null;
-
-  if (collection === "site_settings") {
-    return ["site-settings"];
-  }
-
-  const prefix = collection ? COLLECTION_TAG_PREFIX[collection] : undefined;
-  if (!prefix) return [];
-
-  const tags = new Set<string>([`${prefix}:list`]);
+  const collection = body.collection === "videos" ? "video_projects" : body.collection;
+  if (typeof collection !== "string" || !Object.hasOwn(collectionTags, collection)) return [];
+  const listTag = collectionTags[collection as keyof typeof collectionTags];
+  // Child rows have no detail slug of their own. Expire their parent reads.
+  if (!["posts", "video_projects", "albums"].includes(collection)) return [listTag];
+  const prefix = listTag.split(":")[0];
+  const tags = new Set([listTag]);
   const items = normalizeItems(body);
 
   for (const item of items) {

@@ -1,6 +1,9 @@
 const { createKeyedQueue } = require("./task-limiter.cjs");
 
-const defaults = { albumIds: [], minSeconds: 8, maxSeconds: 15, focus: {}, albumSelections: {} };
+const { createHomeCuration } = require("./home-curation.cjs");
+const { HOME_LIMITS, readHomeCuration } = require("../../../shared/home-curation.cjs");
+
+const defaults = { albumIds: [], minSeconds: 8, maxSeconds: 15, focus: {}, albumSelections: {}, curation: readHomeCuration(null) };
 const validId = id => Number.isSafeInteger(id) && id > 0;
 
 function settings(value) {
@@ -43,30 +46,51 @@ function readable(value) {
       else albumSelections[id] = Array.isArray(ids) ? [...new Set(ids.filter(validId))] : [];
     }
   }
-  return { albumIds, minSeconds, maxSeconds, focus, albumSelections };
+  return { albumIds, minSeconds, maxSeconds, focus, albumSelections, curation: readHomeCuration(value.curation) };
 }
 
 function createHomePortfolio(request) {
+  const exhibition = createHomeCuration(request);
   const singleton = "/items/site_settings?fields=home_portfolio";
   const serializeSettings = createKeyedQueue();
   async function configNow() {
     return readable((await request(singleton)).data?.home_portfolio);
   }
-  async function rows(collection, fields, filter) {
+  async function rows(collection, fields, filter, include, maxRows = Infinity) {
     const all = [];
     const params = new URLSearchParams({ fields, filter: JSON.stringify(filter), sort: "id", limit: "100" });
     for (let offset = 0; ; offset += 100) {
       params.set("offset", String(offset));
       const { data } = await request(`/items/${collection}?${params}`);
-      all.push(...data);
+      all.push(...(include ? data.filter(include) : data));
+      if (all.length >= maxRows) return all.slice(0, maxRows);
       if (data.length < 100) return all;
     }
   }
-  async function read(manage, previewAlbum) {
+  async function editor() {
+    const config = (await configNow()).curation;
+    return { config, pinned: await exhibition.pinned(config) };
+  }
+  async function saveCuration(input) {
+    const config = readHomeCuration(input, true);
+    await exhibition.pinned(config, true);
+    // Curation, legacy settings and per-album picks share a singleton field.
+    // Read under the same lock to keep every other writer's latest choice.
+    await serializeSettings(singleton, async () => {
+      const previous = await configNow();
+      await request(singleton, { method: "PATCH", body: { home_portfolio: { ...previous, curation: config } } });
+    });
+    return { config };
+  }
+  async function read(manage, previewAlbum, gallery = false) {
     const config = await configNow();
     if (manage && previewAlbum === null) {
       const albums = await rows("albums", "id,title", { published: { _eq: true } });
       return { config, albums };
+    }
+    const timing = { minSeconds: config.minSeconds, maxSeconds: config.maxSeconds };
+    if (gallery && config.curation.photos.mode === "manual") {
+      return { ...timing, ...await exhibition.gallery(config, []) };
     }
     const included = new Map(config.albumIds.map(id => [id, null]));
     for (const [key, picked] of Object.entries(config.albumSelections)) {
@@ -82,23 +106,27 @@ function createHomePortfolio(request) {
     }
     // Load only selected photos for visitors, or one album being previewed by
     // the editor. Filtering both owners is required even when the API has CMS credentials.
-    const photos = ids.length ? await rows("album_photos", "id,album_id,sdr_image,caption", {
-      album_id: { id: { _in: ids }, published: { _eq: true } }, published: { _eq: true },
-    }) : [];
-    const shown = photos.filter(photo => {
+    const selected = photo => {
       const picked = included.get(photo.album_id);
       return photo.sdr_image && (manage || picked === null || picked?.has(photo.id));
-    });
+    };
+    // Stop paging once the exhibition has enough eligible works, even for
+    // a whole-album selection. The avatar still needs its full shuffle pool.
+    const shown = ids.length ? await rows("album_photos", "id,album_id,sdr_image,caption", {
+      album_id: { id: { _in: ids }, published: { _eq: true } }, published: { _eq: true },
+    }, selected, gallery ? HOME_LIMITS.photos : Infinity) : [];
     // The showing state names each work's album beside the docked avatar.
     const albumIds = [...new Set(shown.map(photo => photo.album_id))];
-    const titles = new Map(albumIds.length
-      ? (await rows("albums", "id,title", { id: { _in: albumIds } })).map(album => [album.id, album.title || ""])
+    const albums = new Map(albumIds.length
+      ? (await rows("albums", "id,title,slug", { id: { _in: albumIds }, published: { _eq: true } })).map(album => [album.id, album])
       : []);
     const frames = shown.map(photo => ({
-      id: photo.id, albumId: photo.album_id, albumTitle: titles.get(photo.album_id) ?? "", file: photo.sdr_image,
+      id: photo.id, albumId: photo.album_id, albumTitle: albums.get(photo.album_id)?.title || "", file: photo.sdr_image,
+      ...(gallery ? { albumSlug: albums.get(photo.album_id)?.slug } : {}),
       caption: photo.caption || "", point: config.focus[photo.id] ?? [50, 50],
     }));
-    return { minSeconds: config.minSeconds, maxSeconds: config.maxSeconds, frames };
+    if (gallery) return { ...timing, ...await exhibition.gallery(config, frames) };
+    return { ...timing, frames };
   }
   async function save(input) {
     if (input == null) throw Object.assign(new Error("缺少首页设置。"), { statusCode: 400 });
@@ -121,7 +149,7 @@ function createHomePortfolio(request) {
         if (picked?.length === 0 && !before.has(Number(id))) continue;
         albumSelections[id] = picked;
       }
-      await request(singleton, { method: "PATCH", body: { home_portfolio: { ...config, albumSelections } } });
+      await request(singleton, { method: "PATCH", body: { home_portfolio: { ...config, albumSelections, curation: previous.curation } } });
     });
     return { config };
   }
@@ -162,6 +190,6 @@ function createHomePortfolio(request) {
     });
     return { photoIds };
   }
-  return { read, save, readSelection, saveSelection };
+  return { read, save, readSelection, saveSelection, editor, saveCuration, candidates: exhibition.candidates };
 }
 module.exports = { createHomePortfolio };

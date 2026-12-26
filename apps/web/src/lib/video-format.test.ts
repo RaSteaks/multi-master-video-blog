@@ -42,7 +42,9 @@ describe("source vs playback display", () => {
     vi.stubEnv("DIRECTUS_STATIC_TOKEN", "fixture");
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       if(String(url).includes("/auth/login")) return new Response(JSON.stringify({data:{access_token:"fixture",expires:3600000}}));
-      return new Response(JSON.stringify({data:[{id:1,slug:"fixture",published:true,masters:[{...master(1,"hdr10"), source_format:{...source,localPath:"/private"},source_probe_json:{filename:"/private/video.mxf"},notes:"private"}]}]}));
+      if (new URL(url).pathname === "/items/video_projects") return Response.json({ data: [{ id: 1, slug: "fixture", published: true, masters: [] }] });
+      return Response.json({ data: [{ ...master(1, "hdr10"), project_id: 1, file_url: "/private/original.mov", source_format: { ...source, localPath: "/private" },
+        source_probe_json: { filename: "/private/video.mxf" }, notes: "private" }] });
     }));
     const result=await getVideoProject("fixture");
     expect(result?.masters?.[0].source_format?.dolbyVision.storage).toEqual(["isxd"]);
@@ -52,12 +54,12 @@ describe("source vs playback display", () => {
 
 describe("master format labels for cards and the video header", () => {
   it("loads the Dolby fields needed to label a custom P8.4 master on a list card", async () => {
-    const custom = master(1, "custom", { hls_video_range: "HLG", dolby_profile: "8.4", dolby_rpu_present: true });
+    const custom = master(1, "custom", { project_id: 7, hls_video_range: "HLG", dolby_profile: "8.4", dolby_rpu_present: true });
     vi.stubEnv("DIRECTUS_STATIC_TOKEN", "fixture");
     vi.stubGlobal("fetch", vi.fn(async (url: string) => {
       const fields = new URL(url).searchParams.get("fields")?.split(",") ?? [];
-      const projected = Object.fromEntries(Object.entries(custom).filter(([key]) => fields.includes(`masters.${key}`)));
-      return Response.json({ data: [{ id: 7, masters: [projected] }] });
+      if (new URL(url).pathname === "/items/video_projects") return Response.json({ data: [{ id: 7, masters: [] }] });
+      return Response.json({ data: [Object.fromEntries(Object.entries(custom).filter(([key]) => fields.includes(key)))] });
     }));
     const [project] = await getVideoProjects();
     expect(masterFormatLabels(project.masters)).toEqual(["Dolby Vision"]);

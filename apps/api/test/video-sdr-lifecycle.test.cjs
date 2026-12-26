@@ -119,20 +119,21 @@ async function fixture(t) {
   t.after(() => fsp.rm(root, { recursive: true, force: true }));
   const source = await fsp.readFile(path.join(__dirname, "../src/server.cjs"), "utf8");
   const names = [
-    "httpError", "runProcess", "withLocalHlsInput", "probeMediaStreams", "probeVideo", "probeContainerColor", "prepareOutputDir", "assertInside", "safePathSegment",
-    "availableVideoSdrFilters", "quarantineStaleSdrMasters", "createDolbySdrMaster", "generateHls", "isHevcCodec",
+    "httpError", "runProcess", "withLocalHlsInput", "probeMediaStreams", "readMediaStreams", "probeVideo", "probeContainerColor", "prepareOutputDir", "assertInside", "safePathSegment",
+    "availableVideoSdrFilters", "quarantineStaleSdrMasters", "derivativeMetadata", "prepareSdrRendition", "createDolbySdrMaster", "generateHls", "isHevcCodec",
     "buildColorContract", "normalizePrimaries", "normalizeTransfer", "normalizeMatrix", "normalizeRange",
     "normalizeColorToken", "extractHdrStaticMetadata", "extractDolbyVisionMetadata", "firstDefined",
     "stringOrNull", "booleanOrFalse", "expectedVideoRange",
     "normalizeHlsVideoRange", "normalizeDolbyProfileVersion", "normalizeNumberLabel", "parseInteger", "validateColorContract", "validateHdrGamut",
     "compareColorContracts", "validateDolbyContract", "validateDolbyVisionUpload", "throwColorContractError", "finalizeHlsOutput", "writeMultivariantPlaylist",
-    "serializeHlsAttributeList", "stampHlsPlaylist", "writeVerificationReport", "inspectHlsMediaFiles",
+    "serializeHlsAttributeList", "stampHlsPlaylist", "writeVerificationReport", "inspectHlsMediaFiles", "verifyDirectRendition",
     "localHlsPath", "stripUriQuery", "parseHlsAttributeList", "inspectHlsPackage", "compareHlsVariantContracts", "prepareHlsPackageOutput", "copiedHlsVariants",
     "copiedHlsMasterTags", "rebaseHlsUri", "primaryMediaPlaylistPath", "parseVariantUris", "parseStreamInfoVariants",
-    "summarizeProbe", "createOrUpdateDirectusRecords", "findMastersByIdentity", "clearDefaultMasters",
+    "summarizeProbe", "saveVideoProject", "createOrUpdateDirectusRecords", "findMastersByIdentity", "clearDefaultMasters",
     "sha256File", "mediaUrlFromPath", "prettyCodec", "prettyColorSpace", "prettyTransferFunction",
     "defaultCodec", "defaultColorSpace", "defaultTransferFunction", "defaultLabel", "handleUpload", "handleUploadNow",
-    "resolveVideoUploadProject", "handleVideoUploadProjects", "identifyPairedSources", "inspectCompanionSdr", "saveCompanionSdr", "moveSourceFile",
+    "resolveVideoUploadProject", "replacementMaster", "handleVideoUploadProjects", "identifyPairedSources", "assignPairedSources", "companionMetadata", "inspectCompanionSdr", "prepareCompanion", "saveCompanionSdr",
+    "prepareVideoPrimary", "applyImfDelivery", "moveSourceFile", "validateProcessingPolicy", "parseDolbyProfileFiles",
     "normalizeUpload", "parseTags", "parseBoolean", "parseNullableInteger", "parseDecimal", "validateSlug"
   ];
   const declarations = names.map(name => {
@@ -145,6 +146,8 @@ async function fixture(t) {
   const context = vm.createContext({
     ...require("../../../shared/video-source-format.cjs"),
     ...require("../src/video-color-evidence.cjs"),
+    ...require("../src/video-content-check.cjs"),
+    newVideoProject: require("../src/video-projects.cjs").newVideoProject,
     ...sdr, ...hls, ...integrity, moveUploadFile: require("../src/resource-io.cjs").moveUploadFile, fs, fsp, path, spawn, setTimeout, clearTimeout, crypto, URLSearchParams,
     ROOT: root, REPO_ROOT: root, MEDIA_ROOT: root, FFMPEG_PATH: ffmpeg, FFPROBE_PATH: ffprobe,
     VIDEO_SDR_PROCESS_TIMEOUT_MS: 30000,
@@ -155,7 +158,8 @@ async function fixture(t) {
     videoUploads: { reserveLegacy: async () => () => {} }, MAX_LEGACY_UPLOAD_BYTES: 20 * 1024 * 1024,
     resourceLimits: require("../../../config/resource-profile.cjs").resolveResourceProfile({}),
     mediaContext: new (require("node:async_hooks").AsyncLocalStorage)(),
-    mediaThreadArgs: require("../src/resource-io.cjs").mediaThreadArgs, Buffer,
+    mediaThreadArgs: require("../src/resource-io.cjs").mediaThreadArgs,
+    mediaInputArgs: require("../src/resource-io.cjs").mediaInputArgs, Buffer,
     HDR_MASTER_TYPES: new Set(["hdr10", "hlg", "dolby_vision"]),
     MASTER_TYPES: new Set(["sdr", "hdr10", "hlg", "dolby_vision", "custom"]),
     SOURCE_KINDS: new Set(["embedded", "master_package", "hls_package"]),
@@ -163,7 +167,8 @@ async function fixture(t) {
     COLOR_REQUIRED_FIELDS: ["colorPrimaries", "colorTransfer", "matrixCoefficients", "colorRange", "pixelFormat", "bitDepth", "chromaLocation"],
     directusLogin: async () => "fixture-token",
     directusUploadFile: async () => null,
-    videoStorage: require("../src/video-storage.cjs").createVideoStorage({}),
+    videoWorkers: require("../src/video-workers.cjs").createVideoWorkers({ env: {}, root }),
+    videoStorage: require("../src/video-storage.cjs").createVideoStorage({ mediaRoot: root }),
     findProjectBySlug: async () => { throw new Error("Derivative must reuse the existing project"); },
     directusRequest: async (url, token, options) => {
       const parsed = new URL(url, "http://fixture.invalid");
@@ -326,6 +331,35 @@ test("HLS package input produces SDR and preserves an existing default unless no
   assert.ok(!(await fsp.readdir(sourceDir)).some(name => name.startsWith(".hls-read-")));
 });
 
+test("AES-128 HLS with a local key decodes on the primary and worker without enabling network input", async t => {
+  const { api, root } = await fixture(t);
+  const key = crypto.randomBytes(16);
+  const playlist = path.join(root, "media.m3u8");
+  for (const name of ["local.ts", "local.key"]) await fsp.writeFile(path.join(root, name), key);
+  await fsp.writeFile(path.join(root, "info"), "local.ts\nlocal.ts\n");
+  await execFile(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=96x64:r=6:d=1",
+    "-c:v", "libx264", "-f", "hls", "-hls_playlist_type", "vod", "-hls_key_info_file", "info", "media.m3u8"], { cwd: root });
+  const text = await fsp.readFile(playlist, "utf8");
+  assert.match(text, /METHOD=AES-128,URI="local.ts"/);
+  const decode = () => api.withLocalHlsInput(playlist, async input => {
+    const { stdout } = await api.runProcess(ffmpeg, ["-v", "error", "-i", path.basename(input),
+      "-frames:v", "6", "-f", "framemd5", "pipe:1"], { cwd: root });
+    return stdout.split("\n").filter(line => line.startsWith("0,"));
+  });
+  const frames = await decode();
+  assert.equal(frames.length, 6);
+  const worker = operation => api.mediaContext.run({ workerRoot: root }, operation);
+  for (const uri of ["local.ts", "local.key?v=2"]) {
+    await fsp.writeFile(playlist, text.replace("local.ts", uri));
+    assert.equal((await worker(() => api.probeVideo(playlist))).codec_name, "h264");
+    assert.deepEqual(await worker(decode), frames);
+    assert.deepEqual(await decode(), frames);
+  }
+  await fsp.writeFile(playlist, text.replace("local.ts", "https://example.invalid/external.key"));
+  await assert.rejects(worker(decode), /must use local files/);
+  assert.ok(!(await fsp.readdir(root)).some(file => file.startsWith(".hls-read-")));
+});
+
 test("copied HLS retains external audio groups, fixes variant declarations and rejects missing media", async t => {
   const { api, root } = await fixture(t);
   const input = await makeHlgFixture(api, root, false);
@@ -348,8 +382,15 @@ test("copied HLS retains external audio groups, fixes variant declarations and r
     "../video/media.m3u8?origin=fixture", ""
   ].join("\n"));
   const outputDir = path.join(root, "copied");
-  const output = await api.prepareHlsPackageOutput({ packageDir: sourceDir, sourcePath: sourceMaster }, outputDir);
+  const source = { packageDir: sourceDir, sourcePath: sourceMaster };
+  const probe = api.probeVideo;
+  const calls = [];
+  api.probeVideo = (...args) => { calls.push(args[0]); return probe(...args); };
+  const inspection = await api.inspectHlsPackage(source, input.metadata);
+  const output = await api.prepareHlsPackageOutput(source, outputDir, inspection.probes);
   const outputProbe = await api.probeVideo(output.mediaPlaylistPath);
+  assert.deepEqual(calls, [video.mediaPlaylistPath, output.mediaPlaylistPath]);
+  api.probeVideo = probe;
   const inspected = await api.writeMultivariantPlaylist(
     output.masterPlaylistPath, output.mediaPlaylistPath, input.contract, outputProbe, output.variants, output.masterTags
   );
@@ -362,6 +403,14 @@ test("copied HLS retains external audio groups, fixes variant declarations and r
   assert.match(playlist, /CODECS="hvc1\.2\.4\.L30\.90,mp4a\.40\.2"/);
   assert.doesNotMatch(playlist, /SUPPLEMENTAL-CODECS|INDEPENDENT-SEGMENTS/);
   assert.equal(inspected.length, 1);
+  const verification = { hlsVariants: inspected };
+  await api.mediaContext.run({ workerRoot: root, signal: AbortSignal.timeout(30000) }, () =>
+    api.verifyDirectRendition(sourceMaster, inspection.probe, {
+      playlistPath: output.masterPlaylistPath, outputProbe, verification
+    }, { packageDir: sourceDir, probes: inspection.probes }));
+  assert.equal(verification.content.video[0].uri, "video/media.m3u8?origin=fixture");
+  assert.equal(verification.content.audio.length, 1);
+  assert.equal(verification.content.audio[0].alternate, "audio/media.m3u8?origin=fixture");
   const sdr = await api.createDolbySdrMaster(input.metadata, sourceMaster, input.probe, input.contract, input.records);
   const sdrProbe = await api.probeVideo(path.join(root, sdr.fileUrl.replace("/media/", "")));
   assert.equal(sdrProbe.audio_streams[0]?.codec_name, "aac");
@@ -445,6 +494,38 @@ test("append resolves stable project identity and ignores stale project metadata
   await assert.rejects(api.resolveVideoUploadProject({ projectId: "7oops" }), /Invalid projectId/);
   api.directusRequest = async () => ({ data: null });
   await assert.rejects(api.resolveVideoUploadProject({ projectId: "7" }), /no longer exists/);
+});
+
+test("file replacement binds to one project and version and rechecks the target before publication", async t => {
+  const { api, root, masters } = await fixture(t);
+  const project = { id: 7, slug: "fixture", title: "Original" };
+  const target = masters[0];
+  Object.assign(target, { type: "sdr", label: "Cut", is_default: false, sort_order: 12, notes: "Keep" });
+  masters.push({ id: 11, project_id: 8, type: "sdr", label: "Cut" },
+    { id: 12, project_id: 7, type: "custom", processing_mode: "bilibili", is_default: true },
+    { id: 13, project_id: 7, type: "sdr", label: "Cut", hls_url: "/original.m3u8" });
+  const request = api.directusRequest;
+  api.directusRequest = (url, ...args) => url === "/items/video_projects/7" ? { data: project } : request(url, ...args);
+  const fields = { projectId: "7", masterType: "sdr", replaceMasterId: "10", isDefault: "true", overwrite: "true" };
+  await assert.rejects(api.resolveVideoUploadProject({ ...fields, replaceMasterId: "10x" }), { statusCode: 400 });
+  await assert.rejects(api.resolveVideoUploadProject({ ...fields, replaceMasterId: "11" }), { statusCode: 409 });
+  await assert.rejects(api.resolveVideoUploadProject({ ...fields, replaceMasterId: "12", masterType: "custom" }), { statusCode: 409 });
+  await assert.rejects(api.resolveVideoUploadProject({ ...fields, masterType: "hdr10" }), { statusCode: 409 });
+  const { metadata } = await api.resolveVideoUploadProject(fields);
+  const publish = () => api.createOrUpdateDirectusRecords(metadata, path.join(root, "source.mp4"),
+    path.join(root, "master.m3u8"), {}, {}, {}, { project, sourceHash: "new-source", sourceContract: {}, outputContract: {} });
+  target.project_id = 8;
+  await assert.rejects(publish(), { statusCode: 409 });
+  target.project_id = 7;
+  const { master } = await publish();
+  assert.equal(master.id, 10);
+  assert.equal(master.is_default, false);
+  assert.equal(master.label, "Cut");
+  assert.equal(master.sort_order, 12);
+  assert.equal(master.notes, "Keep");
+  assert.equal(masters.length, 4);
+  assert.equal(masters[2].is_default, true);
+  assert.equal(masters[3].hls_url, "/original.m3u8");
 });
 
 test("existing-project registration preserves omitted defaults on overwrite and respects explicit choices", async t => {
@@ -531,6 +612,24 @@ test("HDR overwrite quarantines stale automatic SDR even without conversion or w
       }
     }
   }
+});
+
+test("identical filenames reuse only their own source inspection and re-probe the delivered HLS", async t => {
+  const { api, root } = await fixture(t);
+  const input = await makeHlgFixture(api, root, false);
+  const sdrPath = path.join(root, "sdr.mp4");
+  const conversion = sdr.buildDolbySdrConversion(input.contract, new Set(["libplacebo"]));
+  await execFile(ffmpeg, sdr.buildSdrEncodeArgs(input.sourcePath, sdrPath, conversion));
+  const videos = [sdrPath, input.sourcePath].map(tempPath => ({ tempPath, filename: "take.mp4" }));
+  const calls = [];
+  const probe = api.probeVideo;
+  api.probeVideo = (...args) => { calls.push(args[0]); return probe(...args); };
+  const result = await api.prepareVideoPrimary({ fields: {}, files: { videos }, file: videos[0] },
+    { ...input.metadata, sourceKind: "embedded", mode: "copy" });
+  assert.equal(result.companionInput.probe.color_transfer, "bt709");
+  assert.equal(result.probe.color_transfer, "arib-std-b67");
+  assert.equal(result.finalized.verification.status, "ready");
+  assert.deepEqual(calls, [sdrPath, input.sourcePath, path.join(path.dirname(result.finalized.playlistPath), "media.m3u8")]);
 });
 
 test("paired SDR is verified and registered as a manual master without rewriting project or default", async t => {
@@ -632,17 +731,24 @@ test("project discovery requires upload authorization and bounds list results", 
   let response;
   api.sendJson = (res, code, body) => { response = { code, body }; };
   api.requireUploadAuth = () => { throw Object.assign(new Error("Unauthorized"), { statusCode: 401 }); };
-  await api.handleVideoUploadProjects({}, {}, new URL("http://fixture/uploads/video-projects"));
-  assert.equal(response.code, 401);
+  const req = { method: "GET" };
+  const res = { setHeader() {} };
+  await assert.rejects(api.handleVideoUploadProjects(req, res, new URL("http://fixture/uploads/video-projects")), { statusCode: 401 });
+  api.videoProjects = require("../src/video-projects.cjs").createVideoProjects({ request: route => api.directusRequest(route) });
   api.requireUploadAuth = () => {};
   api.directusRequest = async url => {
     const params = new URL(url, "http://fixture").searchParams;
+    if (url.startsWith("/items/video_masters?")) {
+      assert.equal(params.get("filter[project_id][_in]").split(",").length, 20);
+      return { data: [{ id: 42, project_id: 7, label: "Ready" }] };
+    }
     assert.equal(params.get("limit"), "21");
     assert.equal(params.get("offset"), "20");
     assert.equal(params.get("search"), "film");
     return { data: Array.from({ length: 21 }, (_, id) => ({ id: id + 1 })) };
   };
-  await api.handleVideoUploadProjects({}, {}, new URL("http://fixture/uploads/video-projects?page=2&search=film"));
+  await api.handleVideoUploadProjects(req, res, new URL("http://fixture/uploads/video-projects?page=2&search=film"));
+  assert.equal(response.body.projects[6].masters[0].id, 42);
   assert.equal(response.code, 200);
   assert.equal(response.body.projects.length, 20);
   assert.equal(response.body.hasMore, true);

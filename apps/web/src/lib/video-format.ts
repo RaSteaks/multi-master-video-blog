@@ -5,7 +5,7 @@ import { sanitizeSourceFormat, type SourceFormat } from "../../../../shared/vide
 export type { SourceFormat };
 type Lang = "zh" | "en";
 type PlaybackFormatMaster = Pick<VideoMaster, "type" | "hls_video_range"> &
-  Partial<Pick<VideoMaster, "dolby_profile" | "dolby_rpu_present">>;
+  Partial<Pick<VideoMaster, "dolby_profile" | "dolby_rpu_present" | "processing_mode" | "label">>;
 
 export function playbackFormat(master: PlaybackFormatMaster) {
   if (hasDolbySignal(master)) return "Dolby Vision";
@@ -20,6 +20,7 @@ const FORMAT_ORDER = ["SDR", "HDR10", "HLG", "Dolby Vision"];
  */
 export function masterFormatLabels(masters: ReadonlyArray<PlaybackFormatMaster> | null | undefined) {
   const labels = new Set((masters ?? []).map((master) => {
+    if (master.processing_mode === "bilibili") return master.label || "标准版";
     const label = playbackFormat(master);
     return label === "Custom" || label === "Unknown" ? "自定义" : label;
   }));

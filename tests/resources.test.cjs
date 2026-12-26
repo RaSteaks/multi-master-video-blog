@@ -99,8 +99,9 @@ test("video and film HTTP entries share admission and queued disconnects never s
     legacyUploadSlots: { acquire: async () => () => {} },
     videoUploads: { reserveLegacy: async () => () => {} }, MAX_LEGACY_UPLOAD_BYTES: 1024,
     mediaProcessingSlots: slots, requireUploadAuth() {}, requireAlbumAuth() {}, sendJson() {},
-    // Multipart reception now precedes shared processing admission.
-    parseMultipart: async () => ({}),
+    // Multipart reception and processor resolution precede shared admission.
+    videoWorkers: require("../apps/api/src/video-workers.cjs").createVideoWorkers({ root: os.tmpdir(), env: {} }),
+    parseMultipart: async () => ({ fields: {} }),
     handleUploadNow: () => new Promise(resolve => { finish = resolve; started(); }),
     handleAlbumRouteNow: async () => { filmCalls++; }
   });

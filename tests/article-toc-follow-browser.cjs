@@ -16,6 +16,10 @@ const items = Array.from({ length: SECTIONS }, (_, i) => ({
   id: `section-${i + 1}`,
   text: i % 3 === 0 ? `${String(i / 3 + 1).padStart(2, "0")} · 第 ${i + 1} 节：较长的章节标题会换行显示` : `第 ${i + 1} 节小标题`,
   level: i % 3 === 0 ? 2 : 3,
+  depth: i % 3 === 0 ? 0 : 1,
+  branch: `section-${i + 1}`,
+  chapter: `section-${i - i % 3 + 1}`,
+  kind: "heading", confidence: 1, minutes: 1,
 }));
 const report = { browser: "headless WebKit", checks: [], pageErrors: [] };
 let browser;
@@ -25,7 +29,8 @@ async function bundle() {
   fs.mkdirSync(build, { recursive: true });
   await esbuild.build({
     stdin: {
-      contents: `import React from "react"; import { createRoot, hydrateRoot } from "react-dom/client"; import { ArticleToc } from "./src/components/ArticleToc"; import { ArticleAnchors } from "./src/components/ArticleAnchors";
+      contents: `import React from "react"; import { createRoot, hydrateRoot } from "react-dom/client"; import { ArticleToc } from "./src/components/ArticleToc"; import { ArticleAnchors } from "./src/components/ArticleAnchors"; import { ArticleReadingAids } from "./src/components/ArticleReadingAids";
+        if (window.__MINUTES__) createRoot(document.getElementById("aids")).render(React.createElement(ArticleReadingAids, { items: window.__ITEMS__, minutes: window.__MINUTES__, languageMinutes: {}, articleId: 15 }));
         hydrateRoot(document.getElementById("toc-root"), React.createElement(ArticleToc, { label: "目录", items: window.__ITEMS__, collapsible: true }));
         createRoot(document.getElementById("anchors-root")).render(React.createElement(ArticleAnchors));`,
       resolveDir: web, loader: "tsx",
@@ -37,43 +42,50 @@ async function bundle() {
   await esbuild.build({
     stdin: {
       contents: `import React from "react"; import { renderToString } from "react-dom/server"; import { ArticleToc } from "./src/components/ArticleToc";
+        import { renderArticleMarkdown } from "./src/components/MarkdownContent";
+        import { readingMinutes } from "./src/lib/reading-time";
+        export function manuscript(source) {
+          const {items, body} = renderArticleMarkdown({ children: source });
+          return {items, minutes: readingMinutes(source), body: renderToString(body)};
+        }
         export const html = (items) => renderToString(React.createElement(ArticleToc, { label: "目录", items, collapsible: true }));`,
       resolveDir: web, loader: "tsx",
     },
-    bundle: true, jsx: "automatic", platform: "node", format: "cjs", outfile: path.join(build, "ssr.cjs"),
+    bundle: true, jsx: "automatic", platform: "node", format: "cjs", loader: { ".css": "empty" }, outfile: path.join(build, "ssr.cjs"),
     nodePaths: [path.join(root, "node_modules")], define: { "process.env.NODE_ENV": '"production"' },
     tsconfig: path.join(web, "tsconfig.json"), logLevel: "silent",
   });
 }
 
-function pageHtml(tocHtml) {
+function pageHtml(tocHtml, manuscript) {
   // GFM-style footnote (reference, footnote list, back-reference) and a cross-reference link.
   const extra = (i) => i === 2
     ? ' 参见脚注<sup><a href="#user-content-fn-1" id="user-content-fnref-1" data-footnote-ref>1</a></sup>。'
     : i === 34 ? ' 回看<a href="#section-8" id="cross-ref">第 8 节</a>。' : "";
-  const body = items.map((item, i) => `<h${item.level} id="${item.id}" tabindex="-1">${item.text}</h${item.level}>` +
+  const body = manuscript?.body ?? items.map((item, i) => `<h${item.level} id="${item.id}" tabindex="-1">${item.text}</h${item.level}>` +
     // Section 19 is long, so it has a resting stretch before its handoff zone.
     `<p>${"正文段落用于制造阅读距离。".repeat(i === 18 ? 90 : i % 2 ? 10 : 22)}${extra(i)}</p>`).join("") +
     '<section data-footnotes class="footnotes"><h2 class="sr-only">Footnotes</h2><ol><li id="user-content-fn-1"><p>脚注内容。 <a href="#user-content-fnref-1" data-footnote-backref>↩</a></p></li></ol></section>';
   return `<!doctype html><html lang="zh"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
     <link rel="stylesheet" href="/globals.css"><link rel="stylesheet" href="/client.css"></head><body>
     <header class="site-header"><a class="brand" href="/">Reference Room</a></header>
-    <main class="shell article-shell article-shell-with-toc"><div class="article-content-grid">
+    <div id="aids"></div><main class="shell article-shell article-shell-with-toc"><div class="article-content-grid">
       <aside class="article-toc" aria-label="Article table of contents" data-collapsible="true"><div id="toc-root">${tocHtml}</div></aside>
       <div class="content-glass"><header class="page-header"><h1>长目录测试文章</h1></header>
         <article class="markdown-body">${body}</article><div id="anchors-root"></div></div>
     </div></main><footer style="height:400px"></footer>
-    <script>window.__ITEMS__=${JSON.stringify(items)}</script><script src="/client.js"></script></body></html>`;
+    <script>window.__MINUTES__=${manuscript?.minutes ?? 0};window.__ITEMS__=${JSON.stringify(manuscript?.items ?? items)}</script><script src="/client.js"></script></body></html>`;
 }
 
 let ssrHtml = "";
+let enhancedHtml = "";
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, "http://127.0.0.1");
   const send = (body, type) => { res.writeHead(200, { "Content-Type": `${type}; charset=utf-8` }); res.end(body); };
   if (url.pathname === "/client.js") return send(fs.readFileSync(path.join(build, "client.js")), "text/javascript");
   if (url.pathname === "/client.css") return send(fs.readFileSync(path.join(build, "client.css")), "text/css");
   if (url.pathname === "/globals.css") return send(fs.readFileSync(path.join(web, "src/app/globals.css")), "text/css");
-  send(pageHtml(ssrHtml), "text/html");
+  send(url.pathname === "/enhanced" ? enhancedHtml : pageHtml(ssrHtml), "text/html");
 });
 
 function pass(name, value) {
@@ -236,10 +248,106 @@ let base;
 (async () => {
   fs.mkdirSync(output, { recursive: true });
   await bundle();
-  ssrHtml = require(path.join(build, "ssr.cjs")).html(items);
+  const renderer = require(path.join(build, "ssr.cjs"));
+  ssrHtml = renderer.html(items);
+  const source = Array.from({ length: 5 }, (_, i) => [
+    `# Chapter ${i}`, `## Part ${i}`, `#### Detail ${i}`,
+    `段落${i}。` + "我们记录了整个过程，也保留了途中遇到的各种问题。".repeat(30),
+  ].join("\n\n")).join("\n\n");
+  const manifest = renderer.manuscript(source);
+  enhancedHtml = pageHtml(renderer.html(manifest.items), manifest);
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   base = `http://127.0.0.1:${server.address().port}`;
   browser = await webkit.launch({ headless: true, ...(process.env.WEBKIT_EXECUTABLE ? { executablePath: process.env.WEBKIT_EXECUTABLE } : {}) });
+
+  {
+    const context = await browser.newContext({ viewport: { width: 960, height: 720 }, reducedMotion: "reduce" });
+    const p = await context.newPage();
+    page = p;
+    p.on("pageerror", error => report.pageErrors.push(error.message));
+    await p.goto(base + "/enhanced");
+    const tick = p.getByRole("navigation", { name: "阅读进度章节" });
+    await tick.waitFor();
+    assert.equal(await tick.locator("a").count(), 5);
+    await p.locator('a[data-toc-id="detail-0"]').waitFor({ state: "hidden" });
+    await tick.getByRole("link", { name: "Chapter 2", exact: true }).click();
+    await p.waitForFunction(() => location.hash === "#chapter-2");
+    await p.waitForFunction(() => document.querySelector('[aria-current="location"]')?.dataset.tocId === "chapter-2");
+    await p.keyboard.press("j");
+    await p.waitForFunction(() => document.activeElement.id === "part-2");
+    await p.locator('a[data-toc-id="detail-2"]').waitFor({ state: "visible" });
+    assert.equal(await p.locator('a[data-toc-id="detail-1"]').isVisible(), false);
+    await p.keyboard.press("k");
+    await p.waitForFunction(() => document.activeElement.id === "chapter-2");
+    pass("Chapter ticks, keyboard jumps and deep branch expansion use the rendered outline");
+
+    await p.waitForFunction(() => location.hash === "#chapter-2" && JSON.parse(localStorage.getItem("article-reading:v1:15"))?.sectionId === "chapter-2");
+    await p.evaluate(() => scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" }));
+    await p.waitForFunction(() => location.hash === "#chapter-2" && localStorage.getItem("article-reading:v1:15") === null);
+    pass("Reading after a chapter jump updates the bookmark and reaching the end clears it");
+
+    await p.goto(base + "/enhanced");
+    await tick.waitFor();
+    const paragraph = p.locator("#detail-2 + p");
+    const position = await paragraph.evaluate(el => {
+      const bounds = el.getBoundingClientRect();
+      const line = parseFloat(getComputedStyle(el).scrollMarginTop);
+      window.scrollTo({ top: bounds.top + scrollY - line + bounds.height * .43, behavior: "instant" });
+      return { id: el.id, fingerprint: el.dataset.fingerprint, line };
+    });
+    await p.waitForFunction(fp => {
+      const saved = JSON.parse(localStorage.getItem("article-reading:v1:15"));
+      return saved?.fingerprint === fp && Math.abs(saved.fraction - .43) < .02;
+    }, position.fingerprint);
+    await p.goto(base);
+    await p.goto(base + "/enhanced");
+    const resume = p.getByRole("button", { name: "继续阅读：Detail 2" });
+    await resume.waitFor();
+    assert.equal(await p.evaluate(() => scrollY), 0);
+    await resume.click();
+    const fraction = await paragraph.evaluate((el, line) => (line - el.getBoundingClientRect().top) / el.offsetHeight, position.line);
+    assert.ok(Math.abs(fraction - .43) < .03, `restored paragraph fraction ${fraction}`);
+    const link = paragraph.getByRole("link", { name: "复制段落链接" });
+    await link.focus();
+    await p.waitForFunction(() => document.activeElement?.matches(".paragraph-link:focus")
+      && getComputedStyle(document.activeElement).opacity === "1");
+    assert.equal(await link.getAttribute("href"), "#" + position.id);
+    await link.click();
+    await p.getByRole("status").filter({ hasText: /已复制段落链接|可从地址栏复制段落链接/ }).waitFor();
+    await p.goto(base + "/enhanced#chapter-2");
+    await tick.waitFor();
+    assert.equal(await resume.count(), 0);
+    await p.emulateMedia({ reducedMotion: "no-preference" });
+    // Wait for WebKit to apply the changed motion preference and finish the
+    // prior native fragment landing before measuring a separate fast scroll.
+    await p.waitForFunction(() => !matchMedia("(prefers-reduced-motion: reduce)").matches
+      && document.querySelector('a[aria-current="location"]')?.dataset.tocId === "chapter-2");
+    const badge = p.locator('span[aria-hidden="true"][data-visible="true"]').filter({ hasText: "Chapter 4" });
+    await p.evaluate(() => {
+      const heading = document.getElementById("chapter-4");
+      const line = parseFloat(getComputedStyle(heading).scrollMarginTop);
+      // Cross the reading line by four pixels, as in readTo, so subpixel
+      // scroll rounding cannot leave the previous chapter active.
+      scrollTo({top: scrollY + heading.getBoundingClientRect().top - line + 4, behavior:"instant"});
+    });
+    await badge.waitFor({ timeout: 2000 });
+    await badge.waitFor({ state: "hidden" });
+    pass("Fast scrolling briefly shows the current chapter");
+    pass("Local resume prompts before restoring a paragraph fraction; paragraph links are focusable; fragments skip resume");
+    await context.close();
+  }
+
+  {
+    const context = await browser.newContext({ javaScriptEnabled: false, viewport: { width: 390, height: 844 } });
+    const p = await context.newPage();
+    await p.goto(base + "/enhanced");
+    const deep = p.getByRole("link", { name: /Detail 3/ });
+    assert.ok(await deep.isVisible());
+    await deep.click();
+    assert.ok(p.url().endsWith("#detail-3"));
+    pass("Without JavaScript, deep mobile TOC entries remain visible and navigate natively");
+    await context.close();
+  }
 
   {
     const { context, page: p } = await newPage({ width: 1280, height: 900 });

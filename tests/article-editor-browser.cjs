@@ -231,6 +231,7 @@ async function main(fixture) {
     assert.ok(await preview.getByText("后续段落。").isVisible());
     report.checks.push({ name: "inline-and-display-math", status: "passed" });
     if (fixture) {
+      await verifyInferenceReport(page, editor, preview, report);
       await verifyFolderImport(page, fixture, report);
       report.checks.push({ name: "folder-import-recovery-preview-and-draft-save-with-library-checks", status: "passed" });
       // Reverse direction in the same production fixture: the other original
@@ -296,6 +297,76 @@ async function main(fixture) {
   }
 }
 
+async function verifyInferenceReport(page, editor, preview, report) {
+  const manuscript = name => fs.readFile(path.join(__dirname, "../apps/web/src/lib/__fixtures__/messy-articles", name + ".md"), "utf8");
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.getByRole("button", { name: "分栏", exact: true }).click();
+  const body = await manuscript("coastal-translation");
+  const code = "```js\n" + Array.from({ length: 45 }, (_, i) => "line " + i).join("\n") + "\n```";
+  const source = body + "\n\n" + code;
+  await editor.fill(source);
+  const panel = preview.locator("[data-inference-report]");
+  const toggle = panel.locator(":scope > summary");
+  const section = label => panel.locator("details").filter({ has: page.locator("summary", { hasText: label }) });
+  const capture = name => preview.screenshot({ path: path.join(output, "report-" + name + ".png") });
+  await preview.locator("details[data-reading-fold=code]").waitFor();
+  await toggle.scrollIntoViewIfNeeded();
+  assert.equal(await panel.getAttribute("open"), null);
+  await capture("collapsed");
+  await toggle.focus();
+  await toggle.press("Enter");
+  await section("双语配对").locator("summary").click();
+  await section("双语配对").getByRole("button").first().waitFor();
+  await capture("bilingual");
+  await toggle.press("Space");
+  await page.waitForFunction(() => !document.querySelector("[data-inference-report]").open);
+  await toggle.click();
+  await section("内容折叠").locator("summary").click();
+  const row = section("内容折叠").locator("li", { hasText: "长代码" });
+  await row.getByRole("button", { name: /长代码/ }).click();
+  assert.equal(await editor.evaluate(el => el.selectionStart), source.indexOf(code));
+  assert.ok(await preview.locator("pre[data-report-highlight]").isVisible());
+  await row.getByRole("button", { name: "保持原样", exact: true }).click();
+  await preview.locator("details[data-reading-fold=code]").waitFor({ state: "detached" });
+  assert.equal(await editor.inputValue(), source.replace(code, "<!-- keep -->\n" + code));
+  await section("已保持原样").locator("summary").click();
+  await section("已保持原样").getByRole("button", { name: "取消保持原样" }).click();
+  await preview.locator("details[data-reading-fold=code]").waitFor();
+  assert.equal(await editor.inputValue(), source);
+  await page.setViewportSize({ width: 820, height: 780 });
+  await toggle.scrollIntoViewIfNeeded();
+  await page.getByRole("region", { name: "Markdown 正文", exact: true }).screenshot({ path: path.join(output, "report-narrow-split.png") });
+  await page.getByRole("button", { name: "预览", exact: true }).click();
+  await editor.evaluate(el => el.setSelectionRange(0, 0));
+  if (!await section("内容折叠").evaluate(el => el.open)) await section("内容折叠").locator("summary").click();
+  await row.getByRole("button", { name: /长代码/ }).click();
+  await page.waitForFunction(() => document.activeElement?.matches("pre[data-report-highlight]"));
+  assert.equal(await editor.evaluate(el => el.selectionStart), 0);
+  await row.getByRole("button", { name: "保持原样", exact: true }).click();
+  await preview.locator("details[data-reading-fold=code]").waitFor({ state: "detached" });
+  assert.equal(await editor.inputValue(), source.replace(code, "<!-- keep -->\n" + code));
+  await page.getByRole("button", { name: "分栏", exact: true }).click();
+  await editor.focus();
+  await editor.press(process.platform === "darwin" ? "Meta+z" : "Control+z");
+  await preview.locator("details[data-reading-fold=code]").waitFor();
+  assert.equal(await editor.inputValue(), source, "preview-only override participates in textarea undo");
+  const raw = page.getByRole("checkbox", { name: "原样显示" });
+  await raw.check();
+  await panel.getByText(/原样显示中，折叠、修正和语言模式均已关闭/).first().waitFor();
+  assert.equal(await preview.locator("details[data-reading-fold=code]").count(), 0);
+  assert.ok(await section("目录与标题").isVisible());
+  await raw.uncheck();
+  await editor.fill(await manuscript("html-heavy"));
+  await section("已移除的 HTML").locator("summary").click();
+  await section("已移除的 HTML").getByRole("button", { name: /iframe/ }).waitFor();
+  await toggle.scrollIntoViewIfNeeded();
+  await capture("html-heavy");
+  await section("已移除的 HTML").getByRole("button", { name: /iframe/ }).click();
+  assert.ok(await preview.locator("[data-removed-html=iframe][data-report-highlight]").isVisible());
+  await toggle.click();
+  report.checks.push({ name: "inference-report-disclosure-jumps-override-undo-and-as-is", status: "passed" });
+}
+
 async function verifyRemoteGallery(page, fixture) {
   const original = fixture.collections.files.find(file => file.filename_download === "album-original.png");
   const bytes = await fs.readFile(path.join(fixture.temp, "图文稿", "sdr", "图 1.png"));
@@ -313,6 +384,9 @@ async function verifyRemoteGallery(page, fixture) {
     method: "POST", headers: { Authorization: `Bearer ${fixture.token}` }, body: form
   });
   assert.equal(seed.status, 201, await seed.text());
+  // The preceding album scenario signs in. This scenario starts as an anonymous
+  // reader and then checks each authorization path against the same fixture media.
+  await page.context().clearCookies();
   await page.goto(fixture.url + "/write", { waitUntil: "networkidle" });
   const gallery = page.getByRole("region", { name: "远程图库" });
   assert.equal(await gallery.count(), 0);
@@ -587,7 +661,9 @@ async function verifyFolderImport(page, fixture, report) {
   const doc = path.join(root, "notes", "色彩笔记.md");
   const original = [
     "# 色彩笔记", '![日光](<../sdr/图 1.png> "原图")', "![暮色][hdr]", "![对照](../sdr/图%201.png)",
-    '[hdr]: <../hdr/图 1.png>', "`![示例](example.png)`",
+    '[hdr]: <../hdr/图 1.png>', "`![示例](example.png)`", '> 引用里的控件 <button>不显示',
+    '<img width="180" src="../sdr/图%201.png" alt="HTML 配图">',
+    '<button><img src="../unused.png"></button>',
   ].join("\n\n");
   await fs.writeFile(doc, original);
   await page.setViewportSize({ width: 1280, height: 900 });
@@ -610,11 +686,11 @@ async function verifyFolderImport(page, fixture, report) {
   await confirm.getByRole("button", { name: "替换正文" }).click();
   const preview = page.getByRole("region", { name: "文章预览", exact: true });
   const images = preview.getByRole("img");
-  await images.nth(2).waitFor();
+  await images.nth(3).waitFor();
   assert.deepEqual(await images.evaluateAll(async imgs => Promise.all(imgs.map(async img => {
     await img.decode();
     return [img.alt, img.naturalWidth, img.src.startsWith("blob:")];
-  }))), [["日光", 180, true], ["暮色", 240, true], ["对照", 180, true]]);
+  }))), [["日光", 180, true], ["暮色", 240, true], ["对照", 180, true], ["HTML 配图", 180, true]]);
   assert.equal(await page.getByText("正文已引用", { exact: true }).count(), 2);
   assert.equal(await images.first().getAttribute("title"), "原图");
   assert.equal(fixture.collections.files.length, 0);
@@ -674,8 +750,11 @@ async function verifyFolderImport(page, fixture, report) {
   assert.equal(post.published, false);
   assert.equal(fixture.collections.files.length, 2);
   const persisted = Array.from(post.content.matchAll(/\/api\/assets\/([\w-]+)/g), match => match[1]);
-  assert.equal(persisted.length, 3);
+  assert.equal(persisted.length, 4);
   assert.equal(persisted[0], persisted[2]);
+  assert.equal(persisted[0], persisted[3]);
+  assert.ok(post.content.includes(`<img width="180" src="/api/assets/${persisted[0]}" alt="HTML 配图">`));
+  assert.ok(post.content.includes('<button><img src="../unused.png"></button>'), "discarded HTML never creates an attachment");
   assert.notEqual(persisted[0], persisted[1]);
   assert.ok(post.content.includes("原图") && post.content.includes("`![示例](example.png)`"));
   assert.ok(post.content.replace(/\r\n/g, "\n").includes(literalExample), "Saving keeps attachment examples literal");
@@ -687,7 +766,7 @@ async function verifyFolderImport(page, fixture, report) {
   assert.equal(await editor.inputValue(), post.content.replace(/\r\n/g, "\n"));
   await page.waitForFunction(() => {
     const imgs = document.querySelectorAll('[aria-label="文章预览"] img');
-    return imgs.length === 3 && [...imgs].every(img => img.complete && img.naturalWidth > 0);
+    return imgs.length === 4 && [...imgs].every(img => img.complete && img.naturalWidth > 0);
   });
   const exampleDraft = new FormData();
   exampleDraft.set("title", "附件代码示例");

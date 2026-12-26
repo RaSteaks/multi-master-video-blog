@@ -12,6 +12,8 @@
     "test": "npm run test:web && npm run test:node && npm run test:api",
     "dev": "npm run dev:web",
     "dev:api": "npm --workspace @multi-master-video-blog/api run dev",
+    "package:video-worker": "node scripts/package-video-worker.cjs",
+    "start:video-worker": "node apps/api/src/server.cjs --video-worker",
     "start:api": "npm --workspace @multi-master-video-blog/api run start",
     "api:start": "node scripts/service-control.cjs api start",
     "api:stop": "node scripts/service-control.cjs api stop",

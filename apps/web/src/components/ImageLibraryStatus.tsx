@@ -15,10 +15,19 @@ const labels = {
   unavailable: "暂未确认，提交时会再核对",
 };
 
+const englishLabels = {
+  checking: "Checking the library…",
+  existing: "Matching original found",
+  missing: "No matching original",
+  guest: "Sign in or enter a token to check the library",
+  unauthorized: "Check your session or token",
+  unavailable: "Couldn't check the library",
+};
+
 export function ImageLibraryStatus({ file, maxBytes }: {
   file: File; maxBytes: number;
 }) {
-  const { version, token, authorized, denied, denyAccess, registerMatch, galleryId } = useImageLibrary();
+  const { version, token, authorized, denied, denyAccess, registerMatch, galleryId, lang } = useImageLibrary();
   const eligible = file.size > 0 && file.size <= maxBytes;
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<{
@@ -70,12 +79,18 @@ export function ImageLibraryStatus({ file, maxBytes }: {
   useEffect(() => { if (previewId) return registerMatch(previewId); }, [previewId, registerMatch]);
   if (!eligible) return null;
   const state = denied ? "unauthorized" : current?.state ?? (authorized ? "checking" : "guest");
+  const messages = lang === "en" ? englishLabels : labels;
+  // Video covers are checked for reference only. Saving keeps the video's own storage policy.
+  const label = state === "unavailable" && version.scope === "video" && lang === "zh"
+    ? "暂时无法核对图库" : messages[state];
   return (
     <span className={styles.status} data-state={state}>
-      <span role="status" aria-label={`${file.name} 的图库核对结果`} aria-atomic="true">
-        {previewId ? <a href={`#${galleryId}-${previewId}`}>{labels[state]}</a> : labels[state]}
+      <span role="status" aria-label={lang === "en" ? `Library check for ${file.name}` : `${file.name} 的图库核对结果`} aria-atomic="true">
+        {previewId ? <a href={`#${galleryId}-${previewId}`}>{label}</a> : label}
       </span>
-      {state === "unavailable" && <button type="button" onClick={() => setAttempt(value => value + 1)}>重新核对</button>}
+      {state === "unavailable" && <button type="button" onClick={() => setAttempt(value => value + 1)}>
+        {lang === "en" ? "Check again" : "重新核对"}
+      </button>}
     </span>
   );
 }

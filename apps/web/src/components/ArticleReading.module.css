@@ -99,3 +99,75 @@
     display: none;
   }
 }
+
+.minutes {
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: .7em;
+  font-weight: 400;
+}
+
+.ticks {
+  display: none;
+}
+
+.ticks[data-measured="true"] {
+  display: block;
+  position: fixed;
+  inset: 0 12px auto;
+  height: 2px;
+  z-index: 52;
+  pointer-events: none;
+}
+
+.ticks a {
+  position: absolute;
+  top: 0;
+  width: 22px;
+  height: 12px;
+  transform: translateX(-50%);
+  pointer-events: auto;
+}
+
+.ticks a::after {
+  content: "";
+  display: block;
+  margin: auto;
+  width: 2px;
+  height: 5px;
+  background: var(--text-secondary);
+}
+
+.ticks a:hover::after, .ticks a:focus-visible::after {
+  height: 10px;
+  background: var(--accent-readable);
+}
+
+.fastChapter, .resume, .copyStatus:not(:empty) {
+  position: fixed;
+  z-index: 53;
+  max-width: min(80vw, 32rem);
+  padding: .55rem .85rem;
+  border-radius: var(--radius-sm);
+  background: var(--surface, #24262b);
+  color: var(--text);
+  box-shadow: 0 3px 18px #0004;
+}
+
+.fastChapter {
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  text-align: center;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+.fastChapter[data-visible="true"] { opacity: 1; }
+.resume, .copyStatus:not(:empty) { bottom: max(24px, env(safe-area-inset-bottom)); left: 50%; transform: translateX(-50%); }
+.resume { display: flex; align-items: center; }
+.resume button { color: inherit; background: transparent; border: 0; padding: .4rem; font: inherit; cursor: pointer; }
+.copyStatus:empty { position: absolute; }
+@media (prefers-reduced-motion: reduce) { .fastChapter { display: none; } }
+@media print { .ticks[data-measured], .resume, .fastChapter, .copyStatus { display: none; } }

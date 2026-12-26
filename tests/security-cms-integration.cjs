@@ -159,10 +159,13 @@ async function port() {
     const project = await request("/items/video_projects", "POST", { title: "Video fixture", slug: "film", published: true });
     await request("/items/video_masters", "POST", { project_id: project.id, label: "SDR", type: "sdr",
       hls_url: "/media/film/sdr/v1/master.m3u8", status: "ready", verification_status: "ready", is_default: true });
+    // Exercise the legacy NOT NULL upgrade with an existing published HLS version.
+    await request("/fields/video_masters/hls_url", "PATCH", { meta: { required: true }, schema: { is_nullable: false } });
     const media = path.join(dir, "media"); await fsp.mkdir(path.join(media, "film/sdr/v1"), { recursive: true });
     await fsp.writeFile(path.join(media, "film/sdr/v1/master.m3u8"), "#EXTM3U\n");
     const apiChild = start("api", [path.join(root, "apps/api/src/server.cjs")], { PORT: String(apiPort),
-      DIRECTUS_EMAIL: env.ADMIN_EMAIL, DIRECTUS_PASSWORD: env.ADMIN_PASSWORD, UPLOAD_API_TOKEN: "fixture-upload",
+      // Next is the only proxy in this isolated fixture and rewrites the upstream Host.
+      TRUST_PROXY: "true", DIRECTUS_EMAIL: env.ADMIN_EMAIL, DIRECTUS_PASSWORD: env.ADMIN_PASSWORD, UPLOAD_API_TOKEN: "fixture-upload",
       ARTICLE_API_TOKEN: "fixture-article", MEDIA_ROOT: media, FILM_SCAN_ROOT: path.join(dir, "film-private"),
       VIDEO_UPLOAD_ROOT: path.join(dir, "video-private"), FFMPEG_PATH: "/opt/homebrew/bin/ffmpeg", FFPROBE_PATH: "/opt/homebrew/bin/ffprobe" });
     await ready(api + "/health", apiChild);
@@ -171,6 +174,58 @@ async function port() {
     assert.equal((await fetch(cms + `/assets/${file.id}`)).status, 403);
     checks.push("Anonymous CMS collections/files denied; public health is minimal");
     const headers = { Authorization: "Bearer fixture-upload" };
+    const cover = await require("sharp")({ create: { width: 160, height: 90, channels: 3, background: "#588a79" } }).png().toBuffer();
+    const legacyLink = new FormData();
+    legacyLink.set("title", "Legacy link");
+    legacyLink.set("slug", "legacy-link");
+    legacyLink.set("published", "false");
+    legacyLink.set("url", "https://www.bilibili.com/video/BV1B7411m7LV/?spm_id_from=share");
+    legacyLink.set("cover", new Blob([cover], { type: "image/png" }), "video-cover.png");
+    const legacyResponse = await fetch(api + "/uploads/video-links", { method: "POST", headers, body: legacyLink });
+    const legacy = await legacyResponse.json();
+    assert.equal(legacyResponse.status, 201, JSON.stringify(legacy));
+    const legacyMasters = await request(`/items/video_masters?filter[project_id][_eq]=${legacy.project.id}`);
+    assert.equal(legacyMasters.length, 1);
+    assert.equal(legacyMasters[0].hls_url, "");
+    assert.equal(legacyMasters[0].file_url, "https://www.bilibili.com/video/BV1B7411m7LV/");
+    assert.equal(legacyMasters[0].verification_status, null);
+    assert.equal(legacyMasters[0].processing_mode, "bilibili");
+    assert.ok(legacy.project.cover_image);
+    checks.push("A legacy NOT NULL manifest field accepts one Bilibili version and its cover without inventing a playlist");
+
+    // Simulate a one-way installation. The saved link remains readable even if
+    // Directus cannot expand the reverse alias. Upgrade also restores nested writes.
+    await request("/relations/video_masters/project_id", "PATCH", { meta: { one_field: null } });
+    const oldLink = await fetch(api + "/uploads/video-projects?id=" + legacy.project.id, { headers });
+    assert.equal(oldLink.status, 200);
+    assert.equal((await oldLink.json()).projects[0].masters[0].url, legacyMasters[0].file_url);
+    await command("video-versions-upgrade", [path.join(root, "scripts/setup-directus-schema.cjs"), "--video-versions-only"]);
+    assert.equal((await request("/relations/video_masters/project_id")).meta.one_field, "masters");
+    checks.push("A one-way project relation still reads the saved BV page and the narrow upgrade restores its inverse");
+    const hlsField = await request("/fields/video_masters/hls_url");
+    assert.equal(hlsField.schema.is_nullable, true);
+    assert.equal(hlsField.meta.required, false);
+    const link = new FormData();
+    link.set("projectId", String(project.id));
+    link.set("label", "公开版");
+    link.set("url", "https://www.bilibili.com.evil.invalid/video/BV1B7411m7LV");
+    const register = () => fetch(api + "/uploads/video-links", { method: "POST", headers, body: link });
+    assert.equal((await fetch(api + "/uploads/video-links", { method: "POST", body: link })).status, 401);
+    assert.equal((await register()).status, 400);
+    link.set("url", "www.bilibili.com/video/BV1B7411m7LV/?p=2&t=16&spm_id_from=share");
+    const registered = await register();
+    assert.equal(registered.status, 201, await registered.text());
+    assert.equal((await register()).status, 409);
+    const versions = await request(`/items/video_masters?filter[project_id][_eq]=${project.id}&sort=id`);
+    assert.equal(versions.length, 2);
+    assert.equal(versions[0].hls_url, "/media/film/sdr/v1/master.m3u8");
+    assert.equal(versions[0].is_default, 1); // SQLite stores Directus booleans as integers.
+    assert.equal(versions[1].file_url, "https://www.bilibili.com/video/BV1B7411m7LV/?p=2&t=16");
+    assert.equal(versions[1].hls_url, null);
+    assert.equal(versions[1].verification_status, null);
+    assert.equal(versions[1].processing_mode, "bilibili");
+    checks.push("Existing HLS survives the schema upgrade; authorized, canonical Bilibili versions need no HLS");
+    await verifyVideoEditing({ api, headers, request, authorRequest, project, versions, checks });
     const listing = await (await fetch(api + "/albums/manage", { headers })).json();
     assert.equal(listing.albums[0].photoCount, 1); assert.equal(listing.albums[0].photos.length, 0);
     const detail = await (await fetch(api + `/albums/${album.id}/manage`, { headers })).json();
@@ -213,6 +268,21 @@ async function port() {
     assert.equal((await savePicks([])).status, 200);
     assert.deepEqual((await (await fetch(api + "/home-portfolio")).json()).frames, []);
     assert.equal((await savePicks(null)).status, 200);
+    const curation = api + "/home-curation";
+    const saved = await (await fetch(curation, { headers })).json();
+    const candidates = await (await fetch(curation + "?section=photos&q=Edited", { headers })).json();
+    assert.ok(candidates.items.some(item => item.id === detail.album.photos[0].id && item.albumSlug === album.slug));
+    const originalGallery = (await (await fetch(api + "/home-portfolio")).json()).frames;
+    const curated = { ...saved.config, photos: { mode: "manual", ids: [picked] }, profile: { intro: "Curation fixture" } };
+    const pinned = await fetch(curation, { ...patch(curated), headers: { ...headers, "Content-Type": "application/json" } });
+    assert.equal(pinned.status, 200, await pinned.text());
+    const gallery = await (await fetch(api + "/home-portfolio?gallery=1")).json();
+    assert.deepEqual(gallery.frames.map(frame => frame.id), [picked]);
+    assert.deepEqual((await (await fetch(api + "/home-portfolio")).json()).frames, originalGallery);
+    assert.deepEqual((await (await fetch(curation, { headers })).json()).config, curated);
+    const resetCuration = await fetch(curation, { ...patch(saved.config), headers: { ...headers, "Content-Type": "application/json" } });
+    assert.equal(resetCuration.status, 200);
+    checks.push("Real Directus round-trips home curation, photo search, publication and an independent avatar selection");
     checks.push("Album author picks persist, deduplicate and filter the home feed; a saved empty list overrides old whole-album enrollment");
     const contactFrameSizes = {};
     const transforms = require("../config/directus-asset-presets.json").map(async preset => {
@@ -269,6 +339,23 @@ async function port() {
       method: "POST", headers: { "Content-Type": "application/json", ...auth }, body: JSON.stringify(body)
     });
     const articleHeaders = { "X-Article-Token": "fixture-article" };
+    const videoLibrary = api + "/uploads/image-library";
+    assert.equal((await fetch(videoLibrary)).status, 401);
+    assert.equal((await fetch(videoLibrary, { headers: articleHeaders })).status, 401);
+    const videoPage = await fetch(videoLibrary, { headers });
+    assert.equal(videoPage.status, 200);
+    assert.match(videoPage.headers.get("cache-control"), /private, no-store/);
+    assert.deepEqual((await videoPage.json()).ids.sort(), [legacy.project.cover_image, scanFile.id, file.id].sort());
+    const coverDescriptor = { size: cover.length, mimeType: "image/png", preview: true,
+      sha256: require("node:crypto").createHash("sha256").update(cover).digest("hex") };
+    assert.deepEqual(await (await checkImage("uploads", coverDescriptor, headers)).json(),
+      { exists: true, previewId: legacy.project.cover_image });
+    assert.equal((await checkImage("uploads", coverDescriptor, articleHeaders)).status, 401);
+    assert.equal((await checkImage("uploads", { ...coverDescriptor, size: 13 * 1024 ** 2 }, headers)).status, 413);
+    const coverThumb = api + `/assets/${legacy.project.cover_image}?key=album-thumb-sm`;
+    assert.equal((await fetch(coverThumb)).status, 404);
+    assert.equal((await fetch(coverThumb, { headers })).status, 200);
+    checks.push("Video authors can browse and match private project covers alongside album images without exposing unrelated files");
     for (const [scope, auth, wrongAuth] of [["articles", articleHeaders, headers], ["albums", headers, articleHeaders]]) {
       const libraryUrl = api + `/${scope}/image-library`;
       assert.equal((await fetch(libraryUrl)).status, 401);
@@ -470,6 +557,9 @@ async function port() {
     }
     const missing = await addPhoto(cold, "before-restore", emptyAlbum.id);
     await detachObject(missing.sdrImage);
+    const missingThumb = api + `/assets/${missing.sdrImage}?key=album-thumb-sm`;
+    assert.equal((await fetch(missingThumb, { headers })).status, 404);
+    assert.equal((await fetch(missingThumb, { headers: { Authorization: "Bearer invalid" } })).status, 401);
     assert.deepEqual(await checkBytes(warm), { exists: false });
     const other = await addPhoto(warm, "same-size-new-bytes", emptyAlbum.id);
     assert.notEqual(other.sdrImage, missing.sdrImage);
@@ -509,6 +599,7 @@ async function port() {
     const reads = await verifyGalleryPaging(cms, token, request);
     checks.push(`Restricted CMS gallery fills its first page in ${reads} reads across 40 private images, and continues through insertions, deletions and legacy files`);
     if (process.env.HOLD_FIXTURE === "1") {
+      await request("/items/video_projects", "POST", { title: "Empty project", slug: "empty-project", published: true });
       const web = `http://127.0.0.1:${webPort}`;
       // Its own build folder and tsconfig keep a developer's running next dev untouched.
       const webDir = path.join(output, "../web");
@@ -533,6 +624,112 @@ async function port() {
     await close();
   }
 })().catch(error => { console.error(error); process.exitCode = 1; });
+
+async function verifyVideoEditing({ api, headers, request, authorRequest, project, versions, checks }) {
+  // A rejected first version must not leave a publicly listed project.
+  await request("/fields/video_masters/label", "PATCH", { meta: { validation: { label: { _neq: "Refused version" } } } });
+  const first = new FormData();
+  first.set("title", "Link only");
+  first.set("slug", "link-only");
+  first.set("published", "true");
+  first.set("label", "Refused version");
+  first.set("url", "https://www.bilibili.com/video/BV1B7411m7LV/?p=2");
+  const createLink = () => fetch(api + "/uploads/video-links", { method: "POST", headers, body: first });
+  assert.equal((await createLink()).status, 400);
+  assert.deepEqual(await request("/items/video_projects?filter[slug][_eq]=link-only"), []);
+  first.set("label", "Main");
+  const createdResponse = await createLink();
+  const created = await createdResponse.json();
+  assert.equal(createdResponse.status, 201, JSON.stringify(created));
+  assert.equal(created.master.project_id, created.project.id);
+  assert.equal(created.master.file_url, first.get("url"));
+  const lookupVideo = id => authorRequest("/uploads/video-projects?id=" + id, {});
+  assert.equal((await fetch(api + "/uploads/video-projects")).status, 401);
+  const savedProject = (await lookupVideo(created.project.id)).projects[0];
+  assert.equal(savedProject.masters.length, 1);
+  assert.equal(savedProject.masters[0].url, first.get("url"));
+  assert.equal(savedProject.masters[0].playable, true);
+  checks.push("Link-only projects and first versions commit together and are readable by project ID");
+
+  const editPath = api + "/uploads/video-projects/" + project.id;
+  const editVideo = body => fetch(editPath, { method: "PATCH", headers: { ...headers, "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  const otherId = created.master.id;
+  const localId = versions[0].id, linkId = versions[1].id;
+  assert.equal((await fetch(editPath, { method: "PATCH" })).status, 401);
+  assert.equal((await editVideo({ slug: "changed" })).status, 400);
+  assert.equal((await editVideo({ title: " " })).status, 400);
+  assert.equal((await editVideo({ versions: [{ id: otherId, label: "Wrong project" }] })).status, 409);
+  assert.equal((await editVideo({ defaultMasterId: otherId })).status, 400);
+  assert.equal((await editVideo({ defaultMasterId: [localId] })).status, 400);
+  assert.equal((await editVideo({ title: "Invalid form", versions: null })).status, 400);
+  assert.equal((await editVideo({ versions: [{ id: linkId, url: "https://example.com/" }] })).status, 400);
+  assert.equal((await editVideo({ versions: [{ id: localId, url: first.get("url") }] })).status, 400);
+  assert.equal((await editVideo({ versions: [{ id: linkId, label: "SDR" }] })).status, 409);
+  const mixedBefore = (await lookupVideo(project.id)).projects[0];
+  assert.equal(mixedBefore.masters[0].url, undefined);
+  assert.equal((await editVideo({ title: "Should roll back", defaultMasterId: linkId,
+    versions: [{ id: linkId, label: "Refused version" }] })).status, 400);
+  assert.deepEqual((await lookupVideo(project.id)).projects[0], mixedBefore);
+  await request("/fields/video_masters/label", "PATCH", { meta: { validation: null } });
+  const change = new FormData();
+  change.set("title", "Film · updated");
+  change.set("tags", "video, color");
+  change.set("description", "Updated description");
+  change.set("category", "Test");
+  change.set("versions", JSON.stringify([{ id: linkId, label: "New cut", url: first.get("url") + "&t=34.7&spm=test" }]));
+  change.set("defaultMasterId", String(linkId));
+  const changed = await fetch(editPath, { method: "PATCH", headers, body: change });
+  const edited = await changed.json();
+  assert.equal(changed.status, 200, JSON.stringify(edited));
+  assert.equal(edited.project.slug, "film");
+  assert.equal(edited.project.title, "Film · updated");
+  assert.equal(edited.project.description, "Updated description");
+  assert.deepEqual(edited.project.tags, ["video", "color"]);
+  assert.equal(edited.project.category, "Test");
+  assert.deepEqual(edited.project.masters.map(v => [v.id, v.label, v.is_default]),
+    [[localId, "SDR", false], [linkId, "New cut", true]]);
+  assert.equal(edited.project.masters[1].url, first.get("url") + "&t=34");
+  assert.deepEqual((await lookupVideo(project.id)).projects[0], edited.project);
+  const numericTag = await editVideo({ tags: "2026", defaultMasterId: localId });
+  assert.equal(numericTag.status, 200);
+  assert.deepEqual((await numericTag.json()).project.tags, ["2026"]);
+  const updatedMasters = await request(`/items/video_masters?filter[project_id][_eq]=${project.id}&sort=id`);
+  assert.equal(updatedMasters[0].hls_url, versions[0].hls_url);
+  assert.equal(updatedMasters[1].verification_status, null);
+  assert.deepEqual(updatedMasters.map(v => v.is_default), [1, 0]);
+  assert.deepEqual((await lookupVideo(created.project.id)).projects[0], savedProject);
+  checks.push("Authenticated video edits keep IDs, protect other projects and HLS, switch defaults and roll back rejected edits");
+
+  first.set("projectId", String(created.project.id));
+  first.set("label", "Second cut");
+  first.set("isDefault", "true");
+  const appended = await createLink();
+  assert.equal(appended.status, 201);
+  const newVersion = await appended.json();
+  assert.deepEqual(newVersion.project.masters.map(version => version.label), ["Main", "Second cut"]);
+  assert.ok(newVersion.project.masters[1].is_default);
+  first.set("label", "Third cut");
+  assert.equal((await createLink()).status, 201);
+  const refreshed = (await lookupVideo(created.project.id)).projects[0];
+  assert.deepEqual(refreshed.masters.map(version => version.is_default), [false, false, true]);
+  checks.push("Appending a default returns the refreshed versions and clears previous defaults without detaching any rows");
+
+  const updateLink = () => fetch(api + "/uploads/video-projects/" + created.project.id, {
+    method: "PATCH", headers: { ...headers, "Content-Type": "application/json" },
+    body: JSON.stringify({ versions: [{ id: otherId, url: first.get("url") }], defaultMasterId: otherId })
+  });
+  await request("/items/video_masters/" + otherId, "PATCH", { file_url: "https://outside.invalid/", verification_status: "quarantine" });
+  const held = (await lookupVideo(created.project.id)).projects[0].masters[0];
+  assert.equal(held.playable, false);
+  assert.equal(held.url, undefined);
+  assert.equal((await updateLink()).status, 400);
+  await request("/items/video_masters/" + otherId, "PATCH", { verification_status: null });
+  assert.equal((await lookupVideo(created.project.id)).projects[0].masters[0].url, "");
+  const repaired = await updateLink();
+  assert.equal(repaired.status, 200);
+  assert.deepEqual((await repaired.json()).project.masters.map(row => row.is_default), [true, false, false]);
+  checks.push("A malformed link can be repaired and selected in one edit while quarantined versions stay blocked");
+}
 
 async function verifyGalleryPaging(cms, admin, request) {
   const { createDirectusClient } = require("../apps/api/src/directus-client.cjs");

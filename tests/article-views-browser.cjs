@@ -7,13 +7,17 @@ const { startFixture } = require("./helpers/create-menu-fixture.cjs");
 async function main() {
   const showDrafts = process.argv.includes("--preview");
   const name = showDrafts ? "article-views-preview" : "article-views";
+  let secondaryReads;
   const fixture = await startFixture({ name, showDrafts, production: process.argv.includes("--production"),
+    beforeCmsRead: url => {
+      if (url.pathname === "/items/analytics_items" || url.searchParams.get("fields") === "id,title,slug") return secondaryReads?.promise;
+    },
     cmsPort: showDrafts ? 18231 : 18221, apiPort: showDrafts ? 18232 : 18222, webPort: showDrafts ? 13231 : 13221 });
   let browser, page;
   const requests = [];
   try {
     Object.assign(fixture.collections.posts[0], {
-      content: "字".repeat(2400), category: "摄影", tags: ["光线"],
+      content: "字".repeat(2300) + "\n\n## 结语\n\n结束。", category: "摄影", tags: ["光线"],
       created_at: "2026-11-30T22:05:00", updated_at: "2026-12-02T12:00:00",
     });
     fixture.collections.posts.push({ id: 2, title: "第二篇", slug: "second", published: !showDrafts, content: [
@@ -26,6 +30,27 @@ async function main() {
       fixture.collections.analytics_items.push({ id: 1, item_key: "post:2", view_count: 1247, last_event_id: 0 });
     }
     browser = await webkit.launch({ headless: true });
+    if (!showDrafts) {
+      // Force the count and neighbours into separate segments after the article.
+      const noScript = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 390, height: 844 },
+        extraHTTPHeaders: { "cache-control": "no-cache" } });
+      secondaryReads = Promise.withResolvers();
+      try {
+        await noScript.goto(fixture.url + "/posts/second", { waitUntil: "commit" });
+        await noScript.locator("article.markdown-body").waitFor({ timeout: 6000 });
+        secondaryReads.resolve();
+        await noScript.waitForLoadState("load");
+        assert.equal(await noScript.getByText("1,247 次阅读", { exact: true }).isVisible(), true);
+        assert.equal(await noScript.getByText(/… 次阅读/).isVisible(), false);
+        assert.equal(await noScript.locator('.article-neighbours a[href="/posts/fixture-post"]').isVisible(), true);
+        assert.equal(await noScript.getByRole("link", { name: "全部文章", exact: true }).isVisible(), true);
+        await noScript.screenshot({ path: path.join(fixture.output, "no-script.png"), fullPage: true });
+      } finally {
+        secondaryReads.resolve();
+        secondaryReads = undefined;
+        await noScript.close();
+      }
+    }
     page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
     page.on("request", request => {
       if (new URL(request.url()).pathname === "/api/analytics/events") requests.push(request.postDataJSON());
@@ -52,6 +77,12 @@ async function main() {
     assert.notEqual(faces.figure, faces.line);
     assert.match(faces.figure, /mono/i);
     await page.locator(".article-header").screenshot({ path: path.join(fixture.output, "desktop.png") });
+    // Nearly all six minutes precede the only heading. The header and resume
+    // eligibility must agree even though the TOC lists a one-minute chapter.
+    await page.locator("article.markdown-body > p").first().evaluate(p => {
+      window.scrollTo({ top: scrollY + p.getBoundingClientRect().top + p.offsetHeight / 2, behavior: "instant" });
+    });
+    await page.waitForFunction(() => JSON.parse(localStorage.getItem("article-reading:v1:1"))?.fraction > 0);
 
     if (!showDrafts) {
       // A failed write retains history and leaves the visit eligible to retry.
@@ -65,6 +96,8 @@ async function main() {
     const table = page.getByRole("region", { name: "表格内容" });
     assert.ok(await table.evaluate(el => el.scrollWidth > el.clientWidth));
     await page.getByRole("link", { name: "数据说明" }).focus();
+    await page.keyboard.press("Tab");
+    assert.ok(await page.locator("article p .paragraph-link").first().evaluate(el => el === document.activeElement));
     await page.keyboard.press("Tab");
     assert.ok(await table.evaluate(el => el === document.activeElement && el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none"));
     // Hold the native key through the scroll animation so the last column is reachable.

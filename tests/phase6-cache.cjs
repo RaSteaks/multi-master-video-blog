@@ -32,12 +32,12 @@ async function main() {
     const response = await fetch(origin, { signal: AbortSignal.timeout(15_000) });
     assert.equal(response.status, 200);
     const html = await response.text();
-    const count = html.match(/<span>文章计数<\/span><data value="(\d+)">\1<\/data>/);
+    const count = html.match(/<span>文章计数<\/span>(?:<!--\$-->)?<data value="(\d+)">\1<\/data>/);
     assert.ok(count, "Expected the labelled article count in the server-rendered collection link.");
     return Number(count[1]);
   }
-  async function invalidate(collection) {
-    const response = await fetch(`${origin}/internal/revalidate`, { method: "POST", headers: { "Content-Type": "application/json", "x-revalidate-secret": env.REVALIDATE_SECRET }, body: JSON.stringify({ collection, event: "items.update", key: 1 }) });
+  async function invalidate(collection, trigger = { event: "items.update", key: 1 }) {
+    const response = await fetch(`${origin}/internal/revalidate`, { method: "POST", headers: { "Content-Type": "application/json", "x-revalidate-secret": env.REVALIDATE_SECRET }, body: JSON.stringify({ collection, ...trigger }) });
     assert.equal(response.status, 200);
   }
   try {
@@ -83,9 +83,59 @@ async function main() {
     observeRead = undefined;
     pass("metadata and page share the same request-scoped album load");
 
+    const cold = { headers: { "cache-control": "no-cache" }, signal: AbortSignal.timeout(15000) };
+    fixture.collections.video_projects.push({ id: 19, title: "视频样本", slug: "sample-video", published: true, masters: [] });
+    reads.length = 0;
+    observeRead = url => reads.push(url);
+    const video = await fetch(fixture.url + "/videos/sample-video", cold);
+    assert.ok((await video.text()).includes("视频样本"));
+    assert.equal(reads.filter(url => url.searchParams.get("filter[slug][_eq]") === "sample-video").length, 1);
+    fixture.collections.video_projects.pop();
+    pass("uncached video metadata and player share a single CMS detail read");
+
+    // Block both secondary queries until the corresponding main content is streamed.
+    for (const [route, marker, secondary] of [
+      ["/", 'id="home-title"', url => url.searchParams.has("aggregate[count]")],
+      ["/posts/fixture-post", "post-reading article-shell", url => url.pathname === "/items/analytics_items" || url.searchParams.get("fields") === "id,title,slug"],
+    ]) {
+      const gate = Promise.withResolvers();
+      const blocked = new Set();
+      observeRead = url => {
+        if (!secondary(url)) return;
+        blocked.add(url.pathname);
+        return gate.promise;
+      };
+      try {
+        const response = await fetch(fixture.url + route, { ...cold, signal: AbortSignal.timeout(8000) });
+        assert.equal(response.headers.get("x-accel-buffering"), "no");
+        let html = "";
+        for await (const chunk of response.body) {
+          html += Buffer.from(chunk).toString();
+          if (html.includes(marker)) gate.resolve();
+        }
+        assert.ok(html.includes(marker));
+        assert.equal(blocked.size, route === "/" ? 3 : 2);
+      } finally { gate.resolve(); }
+    }
+    pass("profile and article stream before counts and neighbours");
+
+    reads.length = 0;
+    observeRead = url => reads.push(url);
+    fixture.unavailableCollections.add("posts");
+    try {
+      const failed = await fetch(fixture.url + "/posts", { headers: cold.headers });
+      await failed.text();
+      assert.equal(reads.filter(url => url.pathname === "/items/posts").length, 1);
+    } finally { fixture.unavailableCollections.clear(); }
+    pass("an unavailable list does not retry with a different sort");
+    observeRead = undefined;
+
     await verifyStreamedStrip(fixture, read => { observeRead = read; });
     pass("the home stage stays still for populated, empty and failed strips; category links are available without JavaScript");
 
+    // This fixture reuses a fixed origin, but its CMS starts empty on each
+    // run. Keep compilation artifacts, not last run's published/deleted rows.
+    await fs.rm(path.join(output, "build/cache/fetch-cache"), { recursive: true, force: true });
     const build = await run("npm", ["run", "build:web"], "build.log");
     assert.equal(await new Promise(resolve => build.on("exit", resolve)), 0);
     const manifest = JSON.parse(await fs.readFile(path.join(output, "build/prerender-manifest.json"), "utf8"));
@@ -119,6 +169,76 @@ async function main() {
     }
     assert.ok(recovered);
     pass("post webhook invalidation and recovered CMS refresh the cached homepage counts");
+
+    const marker = "WebhookFixtureSite";
+    fixture.collections.external_projects.push({ id: 1, title: marker, url: "https://example.invalid/site",
+      published: true, preview_enabled: false, open_mode: "external" });
+    await invalidate("external_projects");
+    assert.ok((await (await fetch(origin)).text()).includes(marker), "the first request sees the published project");
+    fixture.collections.external_projects[0].published = false;
+    await invalidate("external_projects");
+    assert.ok(!(await (await fetch(origin)).text()).includes(marker), "the first request drops the withdrawn project");
+    fixture.collections.external_projects.pop();
+    pass("project events refresh the contact strip on the next request, including withdrawal");
+    const videoRow = { id: 25, title: "OldVideoTitle", slug: "repaired-video", published: true, masters: [] };
+    fixture.collections.video_projects.push(videoRow);
+    const detail = async () => (await fetch(origin + "/videos/repaired-video")).text();
+    const videoList = async () => (await fetch(origin + "/videos")).text();
+    await invalidate("video_projects");
+    assert.ok((await detail()).includes("还没有版本"));
+    assert.ok((await videoList()).includes("OldVideoTitle"));
+    const link = { id: 40, project_id: 25, type: "custom", label: "Web cut", status: "ready",
+      verification_status: null, processing_mode: "bilibili", file_url: "https://www.bilibili.com/video/BV1B7411m7LV/?p=2" };
+    fixture.collections.video_masters.push(link);
+    await invalidate("video_masters", { event: "video_masters.items.create", key: link.id });
+    assert.match(await detail(), /player\.bilibili\.com[^"]*p=2/);
+    assert.ok((await videoList()).includes("Web cut"));
+    // A nested Directus update may notify just video_projects, without a separate child event.
+    link.file_url = link.file_url.replace("p=2", "p=3");
+    videoRow.title = "ChangedVideoTitle";
+    await invalidate("video_projects", { event: "video_projects.items.update", key: videoRow.id });
+    const changedVideo = await detail();
+    assert.ok(changedVideo.includes("ChangedVideoTitle"));
+    assert.match(changedVideo, /player\.bilibili\.com[^"]*p=3/);
+    assert.ok(!(await videoList()).includes("OldVideoTitle"));
+    videoRow.published = false;
+    await invalidate("video_projects", { event: "items.update", key: videoRow.id, payload: { published: false } });
+    assert.doesNotMatch(await detail(), /ChangedVideoTitle|BV1B7411m7LV/);
+    assert.ok(!(await videoList()).includes("ChangedVideoTitle"));
+    fixture.collections.video_projects.pop();
+    fixture.collections.video_masters.pop();
+    pass("video webhooks refresh a previously empty player, nested source edits, titles and withdrawals immediately");
+
+
+    const curationUrl = fixture.apiUrl + "/home-curation";
+    const authorHeaders = { "X-Upload-Token": fixture.token, "Content-Type": "application/json" };
+    const initial = await (await fetch(curationUrl, { headers: authorHeaders })).json();
+    const curated = { ...initial.config, posts: { mode: "manual", ids: [1] },
+      summaries: { 1: "PinnedArticleSummary" }, profile: { intro: "CuratedProfile" } };
+    async function saveExhibit(config) {
+      const saved = await fetch(curationUrl, { method: "PATCH", headers: authorHeaders, body: JSON.stringify(config) });
+      assert.equal(saved.status, 200, await saved.text());
+      await invalidate("site_settings");
+      return (await fetch(origin)).text();
+    }
+    const home = await saveExhibit(curated);
+    assert.ok(home.includes("CuratedProfile") && home.includes("PinnedArticleSummary"));
+    const restored = await saveExhibit(initial.config);
+    assert.ok(!restored.includes("CuratedProfile") && !restored.includes("PinnedArticleSummary"));
+    pass("site settings invalidate curated profile and article selections on the first production request");
+
+    for (const event of ["posts.items.delete", "items.delete"]) {
+      const slug = event === "items.delete" ? "generic-delete" : "scoped-delete";
+      const post = { id: 3, slug, title: "Removed", published: true, content: "DeletedPostMarker" };
+      fixture.collections.posts.push(post);
+      const read = async () => (await fetch(origin + "/posts/" + slug)).text();
+      assert.ok((await read()).includes(post.content));
+      fixture.collections.posts.pop();
+      await invalidate("posts", { event, keys: [post.id], payload: [post.id] });
+      assert.ok(!(await read()).includes(post.content), event + " must expire the cached article immediately");
+    }
+    pass("collection-scoped and generic delete events remove the article on the first request");
+
     await verifyInsecureClipboard(origin);
     pass("real insecure HTTP origin reports missing Clipboard API without an uncaught error");
     report.passed = true;

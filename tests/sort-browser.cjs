@@ -1,5 +1,6 @@
 const assert = require("node:assert/strict");
 const http = require("node:http");
+const path = require("node:path");
 const playwright = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 const { startFixture } = require("./helpers/create-menu-fixture.cjs");
 
@@ -300,6 +301,37 @@ async function main() {
     await fixture.restartApi({ ARTICLE_API_TOKEN: "" });
     pass("arranging articles needs an author session, not the separate publishing token");
 
+
+    // Pages are sorted independently from the upload picker's complete list.
+    albums.length = 1;
+    albums[0].sort_order = 0;
+    const albumCard = page.locator("main .content-card");
+    for (let id = 2; id <= 102; id++) {
+      albums.push({ ...albums[0], id, title: "相簿" + id, slug: "album-" + id, published: id !== 102 });
+    }
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto(fixture.url + "/albums", { waitUntil: "networkidle" });
+    const seen = new Set();
+    for (let number = 1; number <= 5; number++) {
+      const links = await albumCard.evaluateAll(nodes => nodes.map(node => node.getAttribute("href")));
+      assert.equal(links.length, number === 5 ? 5 : 24);
+      links.forEach(link => seen.add(link));
+      if (number < 5) {
+        await page.getByRole("link", { name: "下一页" }).click();
+        await page.waitForURL(fixture.url + "/albums?page=" + (number + 1));
+        await page.getByText("第 " + (number + 1) + " 页", { exact: true }).waitFor();
+      }
+    }
+    assert.equal(seen.size, 101);
+    assert.ok(seen.has("/albums/fixture-album") && !seen.has("/albums/album-102"));
+    assert.equal(await page.locator('main a[rel="next"]').count(), 0);
+    await page.screenshot({ path: path.join(fixture.output, "album-last-page.png"), fullPage: true });
+    await page.goto(fixture.url + "/albums?page=5&dialog=upload", { waitUntil: "networkidle" });
+    const targets = page.getByLabel("目标相簿").locator("option");
+    assert.equal(await targets.count(), 101);
+    assert.equal(await targets.first().textContent(), "相簿101");
+    assert.equal(await targets.last().textContent(), "验收相簿");
+    pass("101 published albums span distinct pages and the upload dialog still offers every public target");
     assert.deepEqual(errors, []);
   } finally {
     await browser?.close();

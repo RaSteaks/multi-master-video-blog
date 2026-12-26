@@ -1,0 +1,253 @@
+.laboratory { color: #f1f5f9; }
+.laboratory [data-stage] { height: 100dvh; }
+.laboratory [data-stage] > header { padding-bottom: 0; }
+.laboratory header h2 { line-height: 1.28; font-size: clamp(1.6rem, min(3.2vw, 5.6svh), 3.8rem); }
+.laboratory header a { text-shadow: 0 1px 4px #060c14, 0 0 12px #060c14; }
+@media (prefers-reduced-motion: no-preference) {
+  .laboratory { --rest: 130svh; --stay: 44svh; --leave: 100svh; }
+}
+
+/* The line between the two rooms while the lab is wiped in. */
+.laboratory [data-wipe]::after {
+  content: "";
+  position: absolute;
+  z-index: 3;
+  inset: 0 auto 0 -3px;
+  width: 3px;
+  background: #ffbc7a;
+  transform: translateX(var(--wipe));
+  pointer-events: none;
+}
+
+.bench {
+  position: absolute;
+  inset: 0;
+  container-type: size;
+  touch-action: pan-y pinch-zoom;
+  --span: min(100cqw, 166cqh);
+  --x: 63.9cqw;
+  --y: 47cqh;
+}
+/* The 1.4 m negative includes overscan. Keep content, fallback and the
+   camera's projected housing on the same principal point at every crop. */
+.bench [data-scene="lab"] {
+  width: calc(1.4 * var(--span));
+  left: var(--x);
+  top: var(--y);
+  translate: -63.9% -46%;
+}
+/* A fractional origin makes the browser resample the engraved controls
+   before the shader takes over. Keep both axes on the same pixel grid. */
+@supports (width: round(32px, 16px)) {
+  .bench [data-scene="lab"] {
+    --plate: round(calc(1.4 * var(--span)), 16px);
+    width: var(--plate);
+    left: round(calc(var(--x) - .639 * var(--plate)), 1px);
+    top: round(calc(var(--y) - .46 * var(--plate) * 9 / 16), 1px);
+    translate: none;
+  }
+}
+.laboratory[data-zoom] .bench [data-state] > picture {
+  transform-origin: 63.9% 46%;
+  transform: translate(var(--pan-x, 0px), var(--pan-y, 0px)) scale(var(--wall-zoom, 1));
+}
+.laboratory[data-zoom] .bench [data-state] > picture:last-of-type {
+  transform: translate(var(--pan-x, 0px), var(--pan-y, 0px)) scale(var(--zoom, 1));
+}
+.bench > canvas {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  pointer-events: none; opacity: 0;
+}
+.bench[data-moving] > canvas { opacity: 1; }
+.bench[data-moving] [data-state] > picture:last-of-type { visibility: hidden; }
+.glass {
+  position: absolute;
+  container-type: inline-size;
+  opacity: var(--signal-picture, 1);
+  background: #070c12;
+  isolation: isolate;
+}
+.picture, .chart, .chart svg, .open { position: absolute; inset: 0; width: 100%; height: 100%; }
+.picture [data-preview-state] {
+  width: 100%; height: 100%;
+  background: transparent;
+  border-radius: 0;
+}
+.picture [data-preview-state] > img { position: relative; display: block; }
+/* Leave enough of a narrow website visible below its own navigation. */
+@container (max-width: 465px) {
+  .picture iframe { width: 125%; height: 125%; transform: scale(.8); }
+}
+.chart {
+  background: #121d2b;
+  color: #e1e9ed;
+  text-align: center;
+  font: 500 clamp(.75rem, 1.15vw, 1.32rem)/1.45 var(--font-mono);
+}
+.chart span {
+  position: absolute; inset: 75% 10% 0;
+  align-content: center; overflow: hidden;
+  white-space: nowrap; text-overflow: ellipsis;
+}
+.open { -webkit-user-drag: none; }
+.bench .open:focus-visible { outline: 3px solid #ffbc7a; outline-offset: 3px; }
+.open:hover { box-shadow: inset 0 0 0 2px #ffbc7a; }
+
+.details {
+  position: absolute;
+  inset: max(102px, 18.5cqh) calc(100% - var(--x) + .34 * var(--span)) auto var(--edge);
+  bottom: calc(100% - var(--y) - .15 * var(--span));
+  display: flex; flex-direction: column; justify-content: center; align-items: flex-start;
+  container: details / size;
+  opacity: var(--controls, 1);
+}
+.copy, .choices { width: 100%; min-width: 0; }
+.copy p, .details h3 { margin: 0; }
+.copy .group, .choices button span:last-child {
+  overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.copy .group {
+  color: #c6d6e6; margin-bottom: .5rem;
+  font-size: clamp(.84rem, 1.04vw, 1.09rem); line-height: 1.5;
+}
+.details h3, .description {
+  display: -webkit-box; -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere;
+}
+.details h3 {
+  max-width: 100%;
+  font-size: clamp(1.42rem, 2.35vw, 2.9rem);
+  font-weight: 640; line-height: 1.3; letter-spacing: -.02em;
+  text-wrap: balance;
+}
+.bench[data-count="1"] h3 { font-size: clamp(1.8rem, 3.35vw, 4.1rem); }
+.copy .address {
+  color: #bdcddd;
+  margin-top: .48rem;
+  font: 400 clamp(.78rem, .9vw, 1rem)/1.5 var(--font-mono);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+  overflow: hidden; overflow-wrap: anywhere;
+}
+.copy .description {
+  font-size: clamp(.93rem, 1.13vw, 1.25rem); line-height: 1.72;
+  margin-top: 1rem; color: #dde5ec;
+}
+.actions { display: flex; align-items: center; justify-content: space-between; width: 100%; }
+.actions, .details > .action { margin-top: clamp(18px, 3.2svh, 38px); }
+.bench .action {
+  display: inline-flex; align-items: center; gap: .95em;
+  min-height: 46px; padding: .72em 1.14em;
+  color: #121d29; background: #eef2f4; border-radius: 4px;
+  font: 620 clamp(.93rem, 1.06vw, 1.12rem)/1.3 var(--font-sans);
+  white-space: nowrap;
+}
+.bench .action:is(:hover,:focus-visible) { background: #ffcb9a; outline-color: #ffcb9a; }
+.actions > div { font-size: .84rem; gap: .35rem; }
+.actions button[aria-label] { border: 1px solid #d2e5f666; font: 500 1.4rem/1 var(--font-sans); }
+.choices { margin-top: clamp(16px, 3.5svh, 48px); }
+.bench .choices button {
+  width: 100%; min-height: 44px; border-top: 1px solid #c2d8ec38;
+  display: flex; align-items: center; gap: 1rem;
+  font-size: clamp(.89rem, 1.11vw, 1.14rem);
+  color: #dce6ee; text-align: left;
+}
+.choices button span:first-child { color: #acbfd1; font: 500 .84em/1.4 var(--font-mono); }
+.choices button:is(:focus-visible, :hover) span:last-child { text-decoration: underline; text-underline-offset: .24em; }
+@media (prefers-reduced-motion: no-preference) {
+  .picture { animation: tune .26s ease-out; }
+  .action span { transition: transform .18s ease-out; }
+  .action:hover span { transform: translateX(3px); }
+}
+@keyframes tune { from { opacity: .2; } }
+
+@media (max-height: 500px) and (min-aspect-ratio: 1/1) {
+  .laboratory { --edge: 5vw; }
+  .laboratory header h2 { font-size: 1.35rem; }
+  .laboratory [data-stage] > header { padding-top: 8px; }
+  .details { top: 58px; bottom: max(1.2rem, calc(100% - var(--y) - .19 * var(--span))); }
+}
+
+/* The monitor stays landscape on a phone. Reframe the shot around it and
+   let the shelf fall off into the same dark surround as the caption. */
+@media (max-aspect-ratio: 1/1) {
+  .bench {
+    --headroom: max(84px, 14.6cqh);
+    /* The last two rows need full touch targets above the floating tools. */
+    --span: min(157cqw, 106cqh, max(140px, (100cqh - var(--headroom) - 226px) / .54));
+    --x: 50cqw;
+    --y: calc(var(--headroom) + .19 * var(--span));
+  }
+  .laboratory [data-stage] > header { padding-top: clamp(14px, 4.2svh, 58px); }
+  .details {
+    inset: calc(var(--y) + .35 * var(--span)) var(--edge) max(70px, env(safe-area-inset-bottom)) var(--edge);
+    justify-content: flex-start;
+  }
+  .details h3, .bench[data-count="1"] h3 { font-size: clamp(1.6rem, 5.9vw, 2.4rem); }
+  .choices { display: flex; gap: 5%; }
+  .bench .choices button { min-width: 0; gap: .62rem; }
+  .actions { max-width: 390px; }
+}
+@media (max-aspect-ratio: 3/4) and (min-height: 680px) {
+  .bench[data-count="1"], .bench[data-count="0"] {
+    --headroom: 18cqh;
+  }
+  .laboratory [data-stage] > header { padding-top: 5.5svh; }
+  .bench[data-count="1"] .details { justify-content: center; padding-bottom: 4svh; }
+}
+@media (min-width: 800px) and (max-aspect-ratio: 1/1) {
+  .bench { --span: min((100cqw - 136px) / .56, 106cqh); }
+}
+@container details (max-width: 280px) {
+  .actions > div > span { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .bench .action { gap: .56rem; padding-inline: .84rem; }
+}
+@container details (max-width: 207px) {
+  .actions > div { display: none; }
+}
+@container details (max-height: 460px) {
+  .details h3 { -webkit-line-clamp: 2; }
+  .copy .description { -webkit-line-clamp: 2; }
+  .actions, .details > .action, .choices { margin-top: 16px; }
+}
+@container details (max-height: 370px) {
+  .details h3 { font-size: min(1.62rem, 5svh); }
+  .copy .description { margin-top: .58rem; }
+  .copy .group { margin-bottom: .25rem; }
+  .copy .address { margin-top: .25rem; }
+  .actions, .details > .action, .choices { margin-top: .68rem; }
+}
+@container details (max-height: 332px) {
+  .copy .description { -webkit-line-clamp: 1; }
+  .details h3, .bench[data-count="1"] h3 { font-size: 1.44rem; }
+}
+@container details (max-height: 282px) {
+  .bench:not([data-count="1"]) .description { display: none; }
+  .details h3 { -webkit-line-clamp: 1; }
+  .copy .group { display: none; }
+}
+@container details (max-height: 220px) {
+  .actions, .details > .action, .choices { margin-top: .38rem; }
+  .copy .address { margin-top: .12rem; }
+}
+@container details (max-height: 196px) {
+  .details h3, .bench[data-count="1"] h3 { font-size: 1.22rem; }
+  .choices { display: flex; gap: .5rem; }
+  .copy .address { -webkit-line-clamp: 1; }
+  .bench .choices button { min-width: 0; gap: .32rem; }
+}
+@container details (max-height: 161px) {
+  .copy .description { display: none; }
+  .actions, .details > .action, .choices { margin-top: .2rem; }
+}
+/* A single site without a description can use the space normally taken
+   by the selectors. Leave room for a second line after the domain. */
+@container details (min-height: 138px) {
+  .bench[data-count="1"] .copy:has(.address:last-child) h3 {
+    font-size: clamp(1.55rem, min(5svh, max(2rem, 3.35vw)), 4.1rem);
+  }
+  .bench[data-count="1"] .address:last-child { -webkit-line-clamp: 2; margin-top: .375rem; }
+  .bench[data-count="1"] .copy:has(.address:last-child) + .actions { margin-top: clamp(.8rem, 2.6svh, 2rem); }
+}
+@media (scripting: none) {
+  .choices, .actions > div { display: none; }
+}
