@@ -91,7 +91,7 @@ function createWorkerManager({ root, platform, files, processEnv, readUnit, wait
         port, healthUrl: live ? origin + "/v1/health" : "等待启动", unitState: unit?.ActiveState,
         error: !live && running ? "未收到节点就绪信号，请检查日志。" : null, startup,
         lastContact: live?.lastContact, active: live?.active ?? 0, capacity: live?.capacity, tasks: live?.tasks || [],
-        capabilities: live?.capabilities || lastProbe, origin: live ? origin : null };
+        build: live?.build, capabilities: live?.capabilities || lastProbe, origin: live ? origin : null };
     } catch (error) {
       return { ...service, running: false, healthy: false, unitState: "unknown", error: error.message, startup, capabilities: lastProbe };
     }
@@ -231,7 +231,7 @@ function createWorkerManager({ root, platform, files, processEnv, readUnit, wait
     } else if (action === "check" && JOB_ID.test(input.id)) {
       method = "POST";
       route = input.id + "/check";
-      body = {};
+      body = { diagnose: true };
     } else if (action === "remove" && JOB_ID.test(input.id)) {
       method = "DELETE";
       route = input.id;
@@ -267,16 +267,19 @@ function createWorkerManager({ root, platform, files, processEnv, readUnit, wait
     }
     if (action === "list") {
       if (!Array.isArray(result?.origins) || !Array.isArray(result.servers)) throw conflict("请先升级本站 Upload API。");
-      return { origins: result.origins, defaultId: result.defaultId,
+      return { origins: result.origins, defaultId: result.defaultId, primaryBuild: result.primaryBuild,
         servers: result.servers.map(({ id, origin, name, enabled, uploadOrigin }) => ({ id, origin, name, enabled, uploadOrigin })) };
     }
     if (action === "default" && result?.defaultId === input.id) return { message: "已切换默认处理服务器。已排队的任务保持原分配。" };
     if (action === "remove" && result?.servers?.every(server => server.id !== input.id)) return { message: "已移除节点，仍保留允许地址。" };
     if (["connect", "local", "check"].includes(action) && JOB_ID.test(result?.id) && result.capabilities &&
         (action !== "check" || result.id === input.id) && (!body.setDefault || result.defaultId === result.id)) {
-      const { active, capacity, maxBytes, vulkan, zscale, latencyMs, direct } = result.capabilities;
-      return { message: action === "check" ? "连接正常。" : "已验证并配对节点。" + (body.setDefault ? "新上传默认使用此节点。" : ""),
-        id: result.id, capabilities: { active, capacity, maxBytes, vulkan, zscale, latencyMs, direct } };
+      const { active, capacity, maxBytes, vulkan, zscale, aac, latencyMs, direct, build, primaryBuild,
+        compatibility, features, protocol, delivery, primaryProbe } = result.capabilities;
+      let message = "已验证并配对节点。" + (body.setDefault ? "新上传默认使用此节点。" : "");
+      if (action === "check") message = compatibility === "incompatible" ? "节点不兼容，请核对协议和媒体工具。" : "连接正常。";
+      return { message, id: result.id, capabilities: { active, capacity, maxBytes, vulkan, zscale, aac, latencyMs, direct,
+        build, primaryBuild, compatibility, features, protocol, delivery, primaryProbe } };
     }
     throw conflict("未确认节点操作结果，请刷新连接列表后再试。");
   }

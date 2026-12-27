@@ -105,6 +105,10 @@ uploads. Browser paths have the `/api` prefix. Use JSON for registration and cha
 - `POST /uploads/video-workers/:id/check` returns the primary-to-worker health
   request time in `latencyMs`, `active`, `capacity`, `maxBytes` and filter capabilities.
   The startup test exercises Vulkan with libplacebo. It does not measure GPU throughput.
+  Pass `{"diagnose":true}` to inspect a selection without waking queued jobs. This
+  also returns `compatibility: "incompatible"` with version information for a
+  reachable but incompatible peer. Normal checks, pairing and setting a default
+  still reject such a node. A connection or authentication failure remains an error.
 - `PUT /uploads/video-workers/:id/token` tests and rotates a credential with
   `{token}`, preserving the ID used by queued jobs.
 - `PUT /uploads/video-workers/default` selects the default with `{id}`. Use
@@ -117,7 +121,7 @@ the operator's session and server role.
 
 - `GET /uploads/video-workers/connections` returns the effective origins, each
   registration's control address, optional browser `uploadOrigin`, enabled state
-  and the current default ID.
+  and the current default ID, plus the running API's `primaryBuild`.
 - `PUT /uploads/video-workers/connect` accepts `name`, `origin`, optional
   `setDefault` and either `code` or `token`. The API checks the authorized
   origin and name before exchanging a code with `POST /v1/pair`. It tests
@@ -138,6 +142,32 @@ because renaming a member could break an IMF or HLS reference. The primary
 rejects unsupported paths before receiving resumable file bytes. In relay mode
 it identifies IMF sources before dispatch. For direct uploads it inspects the
 returned original package before importing the renditions.
+
+### Version and feature negotiation
+
+Authenticated `GET /v1/health` reports `protocol`, `delivery`, `build`, code
+`features`, and runtime `capabilities`. The API combines these in the
+`capabilities` object returned by a connection check. `primaryBuild` and
+`build` contain the respective runtime commit, modification flag and package
+version. Unknown values are null. Git identity has no effect on admission.
+
+The baseline is `video-blog/1` with working FFmpeg and FFprobe. An incomplete
+feature set is `partial`. A `full` report covers the advertised checks, subject
+to the source and job limits. The API returns effective support for
+`multiAudio`, `contentVerification`, `directUpload`, `sdrTranscode`, `hdrToSdr`,
+`dolbyVision`, `imf`, `batchTransfer` and `longPolling`. New direct uploads
+require `video-blog/delivery/1`, confirmed direct upload and content checks, and a
+configured browser ingress. The picker checks the selected node. The API enforces
+the same manifest requirements before reserving a new resumable session.
+
+When multi-track support is unconfirmed, `primaryProbe` indicates whether the
+primary can check loose video inputs with FFprobe. The primary checks every
+such source before relay admission and refuses multiple tracks or inconclusive
+probes. Without FFprobe these jobs are blocked at session creation. A current
+worker can handle files without media tools on the primary. The worker checks
+the actual streams, conversion filters and encoders before generating HLS.
+Existing direct sessions retain their original node and delivery contract.
+The primary still validates returned reports, hashes and playlists.
 
 ### Primary relay
 

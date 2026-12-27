@@ -38,6 +38,8 @@ async function main() {
   const secret = crypto.randomBytes(32).toString("hex");
   try {
     for (const dir of ["config", "shared", "apps/api/src"]) await fs.cp(dir, path.join(root, dir), { recursive: true });
+    const buildFile = path.join(root, "apps/api/worker-build.json");
+    await fs.writeFile(buildFile, JSON.stringify({ commit: "b".repeat(40), version: "1.2.3", modified: false }));
     await fs.symlink(path.resolve("node_modules"), path.join(root, "node_modules"), "junction");
     await fs.mkdir(path.dirname(config), { recursive: true });
     await fs.mkdir(path.join(root, "logs"));
@@ -401,15 +403,25 @@ async function main() {
     assert.equal(await page.locator("#linkSecret").inputValue(), "");
     await row.getByText("测试连接").click();
     await page.locator("#linkMessage").filter({ hasText: /连接正常.*ms.*任务 0\/1/ }).waitFor();
+    await row.locator(".link-report summary").filter({ hasText: /完全兼容.*bbbbbbbb.*已是上游版本/ }).waitFor();
     await row.getByText("设为默认").click();
     await confirm.click();
     await page.locator("#linkDefault").filter({ hasText: "工作室 GPU" }).waitFor();
-    await links.locator("summary").click();
+    await links.locator(":scope > summary").click();
     await page.waitForFunction(() => !document.querySelector("#linkCode").value);
-    await links.locator("summary").click();
+    await links.locator(":scope > summary").click();
     assert.ok(await page.locator("#linkInviteResult").isHidden());
     await row.getByText("测试连接").click();
     await page.locator("#linkMessage").filter({ hasText: "连接正常" }).waitFor();
+    // Simulate a pull-only update. The running worker must still report its
+    // original revision until the actual process is restarted.
+    await fs.writeFile(buildFile, JSON.stringify({ commit: "c".repeat(40), version: "1.2.4", modified: false }));
+    await links.getByRole("button", { name: "检查全部节点" }).click();
+    await page.locator("#linkMessage").filter({ hasText: "已检查 2 个节点" }).waitFor();
+    assert.equal(await links.locator(".link-report summary").filter({ hasText: /完全兼容.*bbbbbbbb/ }).count(), 2);
+    await row.locator(".link-report summary").click();
+    await row.locator("dl").filter({ hasText: /video-blog\/1.*多音轨保留支持.*内容校验支持/ }).waitFor();
+    pass("All nodes report the running package revision and verified media capabilities after a disk-only update");
     const publicData = await (await page.request.get(url + "/api/worker/connections")).text();
     const history = await fs.readFile(path.join(root, "logs/service-operation.json"), "utf8");
     const storage = await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]));
@@ -479,6 +491,8 @@ async function main() {
     assert.equal(await workerControl(root), null);
     await start.click();
     await startReady();
+    assert.equal((await workerControl(root)).build.commit, "c".repeat(40));
+    await card.getByText("cccccccc", { exact: true }).waitFor();
     await stop.click();
     await confirm.click();
     await page.locator('[data-card="worker"] [data-action="start"]:enabled').waitFor();

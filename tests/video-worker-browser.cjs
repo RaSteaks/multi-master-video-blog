@@ -3,6 +3,8 @@
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs/promises");
+const http = require("node:http");
+const { once } = require("node:events");
 const { execFileSync } = require("node:child_process");
 const path = require("node:path");
 const { webkit, firefox } = require("playwright");
@@ -249,6 +251,72 @@ async function main() {
     assert.ok(!(await updated.text()).includes(rotated));
     await recovery.getByText(/连接正常/).waitFor();
     pass("A failed job can rotate the credential on its recovery screen without changing workers");
+    // Temporarily serve the pre-feature health contract on the same origin.
+    // The API has no local FFprobe and must not send even a job manifest.
+    await fixture.stopWorker();
+    const unexpected = [];
+    let protocol = "video-blog/1";
+    const previous = http.createServer((req, res) => {
+      if (req.url !== "/v1/health") { unexpected.push(req.url); return res.writeHead(404).end(); }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ protocol, capacity: 1, active: 0, maxBytes: 1024 ** 3,
+        capabilities: { ffmpeg: true, ffprobe: true } }));
+    });
+    previous.listen(Number(new URL(fixture.workerOrigin).port), "127.0.0.1");
+    await once(previous, "listening");
+    const limited = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    try {
+      await limited.goto(fixture.url);
+      await limited.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
+      const servers = limited.getByRole("combobox", { name: "视频处理服务器", exact: true });
+      await servers.selectOption(workerId);
+      await limited.getByText(/无法确认此节点能保留全部音轨/).waitFor();
+      assert.equal(await limited.getByRole("combobox", { name: "素材上传路径" }).count(), 0);
+      await limited.getByLabel("标题", { exact: true }).fill("Legacy worker");
+      await limited.locator('input[type="file"]').first().setInputFiles(fixture.video);
+      assert.ok(await limited.getByRole("button", { name: "上传视频", exact: true }).isDisabled());
+      assert.ok(await limited.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await limited.locator(".upload-panel").filter({ hasText: "无法确认此节点" }).screenshot({
+        path: path.join(fixture.output, "limited-worker.png"), mask: [limited.locator('input[type="password"]')] });
+      for (const uploadPath of ["direct", undefined]) {
+        const route = "video-sessions/" + crypto.randomUUID();
+        const denied = await call(route, "PUT", { ...manifest, fields: { ...manifest.fields, processingServerId: workerId, uploadPath } });
+        assert.equal(denied.status, 422);
+        assert.match((await denied.json()).error, uploadPath ? /直收/ : /音轨/);
+        assert.equal((await call(route)).status, 404);
+      }
+      protocol = "video-blog/2";
+      await servers.selectOption("local");
+      await servers.selectOption(workerId);
+      await limited.getByRole("alert").filter({ hasText: "节点不兼容" }).waitFor();
+      assert.ok(await limited.getByRole("button", { name: "上传视频", exact: true }).isDisabled());
+      // A slow diagnostic must not trap the author on an offline selection.
+      await servers.selectOption("local");
+      const held = Promise.withResolvers();
+      await limited.route("**/video-workers/*/check", async route => {
+        await held.promise;
+        await route.abort();
+      }, { times: 1 });
+      const started = limited.waitForRequest("**/video-workers/*/check");
+      await servers.selectOption(workerId);
+      await started;
+      try { await servers.selectOption("local", { timeout: 2500 }); }
+      finally { held.resolve(); }
+      await limited.locator('.upload-actions button[type="submit"]:enabled').waitFor();
+      assert.equal(await servers.inputValue(), "local");
+      protocol = "video-blog/1";
+      await retry.click();
+      await page.locator(".upload-status.error").filter({ hasText: "无法确认此节点能保留全部音轨" }).waitFor();
+      await retry.waitFor();
+      assert.deepEqual(unexpected, []);
+      assert.equal(fixture.stats.patches.length, patches);
+      pass("The picker and API block unsafe legacy routes, and a downgrade leaves queued sources retryable");
+    } finally {
+      await limited.close();
+      previous.closeAllConnections();
+      await new Promise(resolve => previous.close(resolve));
+    }
+    await fixture.startWorker(rotated);
     // Reserve the only slot for another primary. The queued request may
     // retry its manifest, but must not transfer any source until admitted.
     const workerHeaders = { Authorization: "Bearer " + rotated, "Content-Type": "application/json" };

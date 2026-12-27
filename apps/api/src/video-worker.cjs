@@ -7,7 +7,8 @@ const path = require("node:path");
 const { pipeline } = require("node:stream/promises");
 const { lockSpool } = require("./video-spool.cjs");
 const { openDirectInbox } = require("./video-direct-worker.cjs");
-const { PROTOCOL, DELIVERY, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative,
+const { runningBuild } = require("./video-worker-build.cjs");
+const { PROTOCOL, DELIVERY, WORKER_FEATURES, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative,
   BATCH_LIMIT, streamFiles, receiveFiles } = require("./video-worker-protocol.cjs");
 
 // The worker token never leaves the node during code pairing. Issue a
@@ -119,6 +120,8 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
   let closing = false;
   let invitation, lastContact;
   const active = () => jobs.size + direct.active();
+  // A Manager re-probe can change the available codecs without a restart.
+  const processJob = (job, signal) => compute(job, signal, capabilities);
   try {
     // Only reap directories we marked ourselves, while exclusively owning this spool.
     for (const name of await fsp.readdir(root)) {
@@ -133,7 +136,7 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
     if (!capabilities.ffmpeg || !capabilities.ffprobe) throw new Error("Worker requires FFmpeg and FFprobe.");
     direct = await openDirectInbox({
       root: path.join(env.VIDEO_WORKER_ROOT, "direct"), mediaRoot: root, maxBytes, capacity, timeout, now,
-      parseManifest, compute, sha256File, readJsonBody, sendJson, canRun: () => !closing && active() < capacity,
+      parseManifest, compute: processJob, sha256File, readJsonBody, sendJson, canRun: () => !closing && active() < capacity,
       collect: (job, prepared) => collectOutputs(job, prepared, sha256File, maxOutput)
     });
   } catch (error) {
@@ -152,14 +155,14 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
     job.busy = true;
     job.state = "processing";
     try {
-      const prepared = await compute(job, job.controller.signal);
+      const prepared = await processJob(job, job.controller.signal);
       job.result = await collectOutputs(job, prepared, sha256File, maxOutput);
       job.state = "ready";
     } catch (error) {
       // Raw FFmpeg stderr, server paths and credentials stay on the worker.
       console.error(`[worker] ${job.id}: ${error.message.slice(0, 1500)}`);
       job.state = "failed";
-      job.code = error.statusCode === 422 && error.verificationErrors?.length ? "verification" : "processing";
+      job.code = error.workerIssue || (error.statusCode === 422 && error.verificationErrors?.length ? "verification" : "processing");
     } finally {
       job.busy = false;
       for (const wake of job.waiters) wake();
@@ -194,7 +197,8 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
     lastContact = now();
     try {
       if (req.url === "/v1/health" && req.method === "GET") {
-        return sendJson(res, 200, { protocol: PROTOCOL, delivery: DELIVERY, capabilities, active: active(), capacity, maxBytes });
+        return sendJson(res, 200, { protocol: PROTOCOL, delivery: DELIVERY, build: runningBuild, features: WORKER_FEATURES,
+          capabilities, active: active(), capacity, maxBytes });
       }
       if (req.url.startsWith("/v1/direct/")) return await direct.handle(req, res);
       if (req.url === "/v1/jobs" && req.method === "POST") {
@@ -316,7 +320,7 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
       const { openWorkerControl } = require("./video-worker-control.cjs");
       closeControl = await openWorkerControl(managerRoot, {
         status: () => ({ pid: process.pid, ready: server.listening && !closing, active: active(), capacity,
-          storageRoot: env.VIDEO_WORKER_ROOT,
+          storageRoot: env.VIDEO_WORKER_ROOT, build: runningBuild,
           host: env.HOST, port: server.address()?.port ?? Number(env.PORT), tls, capabilities, maxBytes, lastContact,
           tasks: [...jobs.values()].map(job => ({ id: job.id, state: job.state, created: job.created })).concat(direct.tasks()) }),
         invite: () => {

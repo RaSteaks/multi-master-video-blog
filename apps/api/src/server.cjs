@@ -88,7 +88,7 @@ const {
 } = require("./video-sdr.cjs");
 const { hashDolbyRpu, compareHdrMetadata } = require("./video-integrity.cjs");
 const { checkMediaContent, checkCopiedDisplay } = require("./video-content-check.cjs");
-const { validateHlsPaths } = require("./video-worker-protocol.cjs");
+const { validateHlsPaths, supportedFeatures, WORKER_FEATURES, workerFailure } = require("./video-worker-protocol.cjs");
 const { readVideoSampleEntries, videoBitDepth, probeElementaryColor, colorEvidence } = require("./video-color-evidence.cjs");
 const { audioCodecFromProbe, hlsAttributesFromProbe, videoCodecFromProbe } = require("./hls-metadata.cjs");
 const { inspectImfPackage, imfPackageRelativePath, hashImfPackage, applyImfColor, buildImfEncode, validateImfOutput } = require("./imf.cjs");
@@ -163,7 +163,8 @@ const ARTICLE_API_TOKEN =
 const ARTICLE_USES_UPLOAD_TOKEN = !configuredArticleApiToken && Boolean(UPLOAD_API_TOKEN);
 const MEDIA_ROOT = path.resolve(ROOT, env.MEDIA_ROOT || "../../media");
 const VIDEO_UPLOAD_ROOT = path.resolve(env.VIDEO_UPLOAD_ROOT || path.join(MEDIA_ROOT, "..", ".private-media", "video-uploads"));
-const videoWorkers = createVideoWorkers({ env, root: VIDEO_UPLOAD_ROOT });
+const videoWorkers = createVideoWorkers({ env, root: VIDEO_UPLOAD_ROOT,
+  canProbeAudio: () => commandAvailable(FFPROBE_PATH), probeAudio: countRelayAudioTracks });
 const contentArchive = createContentArchive({ config: sharedStorageConfig,
   journalRoot: path.join(VIDEO_UPLOAD_ROOT, "..", "content-archive"),
   request: async route => directusRequest(route, await directusLogin()) });
@@ -687,6 +688,24 @@ async function commandAvailable(command) {
   } catch {
     return false;
   }
+}
+
+// Only older relays need a primary-side probe. Do not trust file extensions,
+// browser metadata or the old node's first-track-only HLS output.
+async function countRelayAudioTracks(source) {
+  try {
+    const { stdout } = await runProcess(FFPROBE_PATH, ["-v", "error", "-protocol_whitelist", "file,pipe",
+      "-show_entries", "stream=codec_type", "-of", "json", source], { timeoutMs: 30000 });
+    const { streams } = JSON.parse(stdout);
+    if (streams?.some(stream => stream.codec_type === "video")) {
+      return streams.filter(stream => stream.codec_type === "audio").length;
+    }
+  } catch (error) {
+    if (mediaContext.getStore()?.signal?.aborted) throw error;
+    // Neither the local path nor FFprobe stderr belongs in a public task.
+    throw workerFailure("audioProbe");
+  }
+  throw workerFailure("audioProbe");
 }
 
 async function parseMultipart(req) {
@@ -8381,7 +8400,7 @@ function applyImfDelivery(metadata) {
   metadata.notes = [metadata.notes, "IMF RGB → HDR10 playback; Dolby Vision dynamic metadata is retained only in the source package."].filter(Boolean).join("\n");
 }
 
-async function prepareVideoPrimary(parsed, metadata, onFormat = () => {}) {
+async function prepareVideoPrimary(parsed, metadata, { onFormat = () => {}, tools, requireSdr } = {}) {
   const paired = await identifyPairedSources(parsed, metadata);
   if (metadata.sourceKind !== "master_package") validateProcessingPolicy(metadata);
   const packageInfo =
@@ -8418,6 +8437,19 @@ async function prepareVideoPrimary(parsed, metadata, onFormat = () => {}) {
     throwColorContractError(sourceErrors);
   }
 
+  // Pair order, IMF, gamut and audio streams are only authoritative after
+  // probing. Reject a missing tool before generating even the first rendition.
+  if (tools) {
+    const features = supportedFeatures(WORKER_FEATURES, tools);
+    const needsSdr = requireSdr && !companionInput && HDR_MASTER_TYPES.has(metadata.masterType);
+    const needsAudio = ((!hlsInspection || needsSdr) && probe.audio_streams?.length) || companionInput?.probe.audio_streams?.length;
+    if ((imf && !features.imf) || (metadata.masterType === "dolby_vision" && !features.dolbyVision) ||
+        (needsSdr && !features.hdrToSdr) || (needsAudio && !tools.aac)) throw workerFailure("encoder");
+    if (metadata.mode === "transcode") {
+      const gpu = buildSdrTranscodeFilter(sourceContract).startsWith("libplacebo=");
+      if (!tools.libx264 || (gpu ? !tools.libplacebo || !tools.vulkan : !tools.zscale)) throw workerFailure("encoder");
+    }
+  }
   const outputDir = await prepareOutputDir(metadata);
   const imfPlayback = imf ? await prepareImfPlayback(imf, metadata, probe, outputDir) : null;
   const hlsOutput = imfPlayback ? null :
@@ -8439,7 +8471,17 @@ async function prepareVideoPrimary(parsed, metadata, onFormat = () => {}) {
 // listing a compiled Vulkan backend alone says nothing about the installed driver.
 async function workerCapabilities() {
   const [ffmpeg, ffprobe] = await Promise.all([commandAvailable(FFMPEG_PATH), commandAvailable(FFPROBE_PATH)]);
+  // An operator may have replaced FFmpeg before requesting another probe.
+  videoSdrFiltersPromise = null;
   const filters = ffmpeg ? await availableVideoSdrFilters() : new Set();
+  const codecs = {};
+  if (ffmpeg) {
+    for (const [option, names] of [["-encoders", ["libx264", "libx265", "aac"]], ["-decoders", ["hevc", "jpeg2000"]]]) {
+      const { stdout } = await runProcess(FFMPEG_PATH, ["-hide_banner", option], { timeoutMs: 5000 });
+      const available = new Set(Array.from(stdout.matchAll(/^\s*[VA][A-Z.]{5}\s+(\w+)\s/gm), match => match[1]));
+      for (const name of names) codecs[name] = available.has(name);
+    }
+  }
   let vulkan = false, device = "", software = false;
   if (filters.has("libplacebo")) {
     try {
@@ -8451,7 +8493,7 @@ async function workerCapabilities() {
       software = /llvmpipe|lavapipe|swiftshader|software rasterizer/i.test(device) || /Device \d+ selected: [^\r\n]+\(cpu\)/i.test(stderr);
     } catch (error) { console.warn("[worker] Vulkan/libplacebo unavailable:", error.message.slice(0, 500)); }
   }
-  return { ffmpeg, ffprobe, vulkan, device, software, libplacebo: filters.has("libplacebo"), zscale: filters.has("zscale") };
+  return { ffmpeg, ffprobe, ...codecs, vulkan, device, software, libplacebo: filters.has("libplacebo"), zscale: filters.has("zscale") };
 }
 
 function workerRendition(probe, sourceContract, finalized) {
@@ -8526,7 +8568,7 @@ async function verifyDirectRendition(source, probe, finalized, options = {}) {
   finalized.verification.content = report;
 }
 
-async function computeVideoJob(job) {
+async function computeVideoJob(job, tools) {
   const files = { videos: [], masterPackage: [] };
   for (const file of job.files) {
     file.filename = file.field === "masterPackage" ? file.originalName : safeFileName(file.originalName);
@@ -8538,7 +8580,7 @@ async function computeVideoJob(job) {
   const parsed = { fields: job.fields, files, file: files.videos[0] };
   const metadata = normalizeUpload({ ...job.fields, title: "Worker", slug: job.id });
   metadata.storageTargetId = "local";
-  const main = await prepareVideoPrimary(parsed, metadata);
+  const main = await prepareVideoPrimary(parsed, metadata, { tools, requireSdr: job.direct && job.generateSdr });
   if (job.direct) {
     await verifyDirectRendition(main.imfPlayback?.playbackPath || main.sourcePath, main.imfPlayback?.probe || main.probe,
       main.finalized, {
@@ -8779,7 +8821,7 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
     const processor = parsed.fields.processingServerId || "local";
     const { packageInfo, imf, imfPlayback, hlsInspection, sourcePath, rawProbe, probe,
       sourceContract, dolbySidecar, finalized, companionInput, remoteSdr } = processor === "local"
-      ? await prepareVideoPrimary(parsed, metadata, onFormat)
+      ? await prepareVideoPrimary(parsed, metadata, { onFormat })
       : await receiveWorkerVideo(processor, parsed, metadata, { generateSdr: !existingProject, checkpoint, pendingImports, onFormat });
     const sourceHash = imf ? await hashImfPackage(packageInfo.files) : undefined;
     // Once publication starts a lost response may already have a CMS owner.
@@ -8890,6 +8932,7 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
     const payload = {
       status: "error",
       error: error.message,
+      ...(error.workerIssue && { workerIssue: error.workerIssue }),
       sourceFormat: sanitizeSourceFormat(error.sourceFormat) || uploadSourceFormat,
       verificationErrors: error.verificationErrors || null
     };
@@ -9198,7 +9241,7 @@ async function handleRequest(req, res) {
     sendJson(res, 200, result);
     // A successful re-pair or manual check can wake a waiting upload
     // immediately. The normal queue still owns admission and project locks.
-    if (result.capabilities && !result.capabilities.busy) void videoUploads.drain();
+    if (!input?.diagnose && result.capabilities && !result.capabilities.busy) void videoUploads.drain();
     return;
   }
 
@@ -9221,14 +9264,9 @@ async function handleRequest(req, res) {
       if (worker) body.fields.processingServerId = worker.id;
       sendJson(res, 201, await videoUploads.create(id, body, async manifest => {
         if (!worker) return;
-        const status = await videoWorkers.check(worker).catch(error => {
-          throw httpError(422, error.message);
+        await videoWorkers.preflight(worker, manifest.fields, manifest.files).catch(error => {
+          throw httpError(error.statusCode === 413 ? 413 : 422, error.message);
         });
-        if (manifest.fields.uploadPath === "direct" && (!videoWorkers.acceptsDirect(worker) || !status.direct)) {
-          throw httpError(422, "请先升级处理节点并在主站 Manager 配置直收地址。");
-        }
-        const workerBytes = manifest.files.reduce((sum, file) => sum + (file.field === "cover" ? 0 : file.size), 0);
-        if (workerBytes > status.maxBytes) throw httpError(413, "本次上传超过处理服务器的容量限制。");
       }));
     } else if (req.method === "GET" && !action) sendJson(res, 200, await videoUploads.progress(id));
     else if (req.method === "GET" && fileIndex !== undefined) sendJson(res, 200, videoUploads.receipts(id, Number(fileIndex)));
@@ -9339,7 +9377,7 @@ if (probeMode) {
   delete process.env.VIDEO_WORKER_TOKEN;
   startVideoWorker({ env, readJsonBody, sendJson, sha256File, probe: workerCapabilities,
     managerRoot: process.argv.includes("--managed") ? REPO_ROOT : undefined,
-    compute: (job, signal) => mediaContext.run({ signal, workerRoot: job.folder }, () => computeVideoJob(job))
+    compute: (job, signal, tools) => mediaContext.run({ signal, workerRoot: job.folder }, () => computeVideoJob(job, tools))
   }).catch(error => {
     console.error("[worker] Startup failed:", error.message);
     process.exitCode = 1;

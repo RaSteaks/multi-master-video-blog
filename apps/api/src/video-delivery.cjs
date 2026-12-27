@@ -6,7 +6,7 @@ const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const { setTimeout: pause } = require("node:timers/promises");
 const { saveJournal, linkOrCopy } = require("./video-spool.cjs");
-const { DELIVERY, CONTENT_LIMITS, JOB_ID, fail, validRelative, batches, receiveFiles, sourceDigests } = require("./video-worker-protocol.cjs");
+const { DELIVERY, CONTENT_LIMITS, JOB_ID, fail, workerFailure, validRelative, batches, receiveFiles, sourceDigests } = require("./video-worker-protocol.cjs");
 
 const hash = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
@@ -217,7 +217,6 @@ async function retrieveDirect({ direct, inputs, files, folder, request, metadata
   const jobSignal = AbortSignal.any([AbortSignal.timeout(timeout), ...(signal ? [signal] : [])]);
   const job = "/v1/direct/" + direct.id;
   const status = { signal: jobSignal, limit: 24 * 1024 ** 2 };
-  await checkpoint("remote_processing");
   let progress = await request(job + "/run", { ...status, method: "POST", json: { generateSdr, attempt: direct.attempt } });
   while (progress?.state === "processing") {
     // A healthy long poll consumes this interval itself. Bound requests
@@ -231,6 +230,7 @@ async function retrieveDirect({ direct, inputs, files, folder, request, metadata
   // drain reattaches to the same sealed inbox with the same attempt ID.
   if (progress?.state === "sealed") throw Object.assign(fail(503, "节点正在恢复。"), { workerTemporary: true });
   if (progress?.state !== "ready") {
+    if (progress?.code === "encoder") throw workerFailure("encoder");
     if (progress?.code === "journal") throw fail(507, "节点无法保存任务日志。请检查工作盘空间和权限，再重试处理。");
     throw fail(422, progress?.code === "verification" ? "节点内容校验未通过，未发布。请检查原片及节点报告。" : "节点处理失败，原片已保留。");
   }

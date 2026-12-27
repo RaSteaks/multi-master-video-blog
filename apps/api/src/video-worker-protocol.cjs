@@ -2,15 +2,42 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const { pipeline } = require("node:stream/promises");
+const { workerMessages } = require("../../../shared/video-worker-compatibility.cjs");
 
 const PROTOCOL = "video-blog/1";
 const DELIVERY = "video-blog/delivery/1";
+// Additive features travel separately from the wire versions. A missing
+// declaration on an older peer is unknown, never a positive capability.
+const WORKER_FEATURES = Object.freeze({
+  multiAudio: true, directUpload: true, contentVerification: true, hdrToSdr: true, dolbyVision: true,
+  imf: true, sdrTranscode: true, batchTransfer: true, longPolling: true
+});
 const DIRECT_CHUNK = 1024 ** 2;
 // The primary enforces the same acceptance limits recorded by the decoder.
 const CONTENT_LIMITS = { maxSkew: .002, minPsnr: 24, minCorrelation: .72 };
 const WORKER_IDLE_MS = 15 * 60_000;
 const JOB_ID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const fail = (statusCode, message) => Object.assign(new Error(message), { statusCode });
+
+function workerFailure(issue) {
+  return Object.assign(fail(issue === "size" ? 413 : 422, workerMessages.zh[issue]), { workerIssue: issue });
+}
+
+function supportedFeatures(declared, tools) {
+  const features = Object.fromEntries(Object.keys(WORKER_FEATURES).map(key =>
+    [key, typeof declared?.[key] === "boolean" ? declared[key] : null]));
+  function requires(...values) {
+    if (values.includes(false)) return false;
+    return values.every(value => value === true) ? true : null;
+  }
+  const gpu = requires(tools.libplacebo, tools.vulkan);
+  features.imf = requires(features.imf, tools.jpeg2000, tools.zscale, tools.libx265);
+  features.dolbyVision = requires(features.dolbyVision, tools.hevc);
+  features.hdrToSdr = requires(features.hdrToSdr, gpu, tools.libx264);
+  const sdrFilter = tools.zscale === true || gpu === true || (tools.zscale === false && gpu === false ? false : null);
+  features.sdrTranscode = requires(features.sdrTranscode, tools.libx264, sdrFilter);
+  return features;
+}
 
 function validToken(value) {
   return typeof value === "string" && /^[a-zA-Z0-9_-]{32,256}$/.test(value) && !value.startsWith("__REPLACE");
@@ -162,5 +189,6 @@ async function sourceDigests(filename, size, signal) {
   return hash.digest();
 }
 
-module.exports = { PROTOCOL, DELIVERY, DIRECT_CHUNK, CONTENT_LIMITS, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative, validateHlsPaths,
-  BATCH_LIMIT, batches, streamFiles, receiveFiles, chunkRoot, sourceDigests };
+module.exports = { PROTOCOL, DELIVERY, WORKER_FEATURES, supportedFeatures, workerFailure, DIRECT_CHUNK, CONTENT_LIMITS,
+  WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative, validateHlsPaths, BATCH_LIMIT, batches, streamFiles, receiveFiles,
+  chunkRoot, sourceDigests };

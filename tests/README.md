@@ -32,6 +32,12 @@ libplacebo/Vulkan、对应编解码器及 Dolby RPU 支持。能力不足应报�
 删掉测试或改为无条件跳过。Windows 进程测试在非 Windows 平台明确跳过；Docker
 Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 
+## 节点版本兼容性
+
+- 在 `apps/api` 运行 `node --test test/video-workers.test.cjs`，验证协议冲突、未上报能力、旧节点中转前的真实音轨检查、编码器及交付恢复。媒体工具要求同上。
+- 在仓库根目录运行 `node --test tests/manager-repo.test.cjs`，使用临时本地 Git 仓库验证节点更新提示，覆盖纯 Web 变更、节点更新、未知提交和工作区修改。
+- 依次运行下方的 `node tests/manager-worker-browser.cjs` 和 `node tests/video-worker-browser.cjs`，两者使用相同的本机测试端口。前者检查多节点版本和仅更新磁盘后的运行版本，后者验证无本地 FFprobe 时的旧节点拦截、升级后的原任务重试及双音轨交付。
+
 ## 单元与服务测试归属
 
 | 目录 | 保留的行为覆盖 |

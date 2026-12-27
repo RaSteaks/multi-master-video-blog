@@ -14,6 +14,16 @@ function workerStyles() {
     #workerLinks .link-bar, #workerLinks .link-row { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 16px; }
     #workerLinks .link-row { border-bottom: 1px solid var(--line); padding-block: 12px; }
     #workerLinks .link-row > div { min-width: 0; }
+    #workerLinks .link-report { flex-basis: 100%; font-size: 13px; line-height: 1.6; }
+    #workerLinks .link-report:empty { display: none; }
+    #workerLinks .link-report summary { cursor: pointer; }
+    #workerLinks .link-report strong { color: var(--warn); }
+    #workerLinks .link-report[data-level=full] strong { color: var(--ok); }
+    #workerLinks .link-report[data-level=incompatible] strong { color: var(--bad); }
+    #workerLinks .link-report dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 196px), 1fr));
+      gap: 8px 16px; margin: 8px 0; padding: 12px; background: var(--surface-2); border-radius: var(--radius-sm); }
+    #workerLinks .link-report dt { color: var(--muted); }
+    #workerLinks .link-report dd { margin: 0; }
     #workerLinks .link-direct { flex: 1 0 100%; display: grid; grid-template-columns: minmax(0, 1fr) auto;
       gap: 8px; align-items: end; background: var(--surface-2); padding: 12px; border-radius: var(--radius-sm); }
     #workerLinks .link-direct p { grid-column: 1 / -1; }
@@ -47,9 +57,11 @@ function workerSection(role) {
       <div class="link-bar"><h3 id="linkDefault">主站处理分配</h3>
         <div class="worker-tools">
           <button class="button" type="button" id="linkReload">刷新连接</button>
+          <button class="button" type="button" id="linkCheckAll" hidden>检查全部节点</button>
           <button class="button" type="button" id="linkReset" hidden>改用主服务器</button>
         </div>
       </div>
+      <p class="link-note" id="linkVersions" hidden></p>
       <div id="linkServers"></div>
       <form id="linkForm" autocomplete="off">
         <div class="link-fields">
@@ -101,6 +113,7 @@ function mountWorkerConnections(videoWorkerOrigin) {
   const origin = el("Origin");
   const secret = el("Secret");
   let list, loading = false, expiry;
+  const reports = new Map();
   const worker = () => state?.services.find(service => service.id === "worker");
   const local = () => worker()?.healthy && worker().origin?.startsWith("http://") ? worker().origin : "";
 
@@ -163,8 +176,75 @@ function mountWorkerConnections(videoWorkerOrigin) {
     el("Hint").textContent = hint;
   }
 
+  function version(build) {
+    const revision = build?.commit?.slice(0, 8) || "提交未知";
+    return (build?.version ? "v" + build.version + " · " : "") + revision + (build?.modified ? "（有修改）" : "");
+  }
+
+  function showReport(result) {
+    const report = reports.get(result.id);
+    if (!report) return;
+    const info = result.capabilities;
+    const level = info.compatibility;
+    const labels = { full: "完全兼容", partial: "部分兼容", incompatible: "不兼容" };
+    const updates = { current: "已是上游版本", available: "有节点更新", unchanged: "节点运行文件无变更",
+      ahead: "节点领先上游", diverged: "提交历史已分叉，请核对分支", unverified: "请核对节点本地修改" };
+    const update = result.update;
+    const details = document.createElement("details");
+    const summary = document.createElement("summary");
+    const badge = document.createElement("strong");
+    badge.textContent = labels[level] || "兼容性未知";
+    report.dataset.level = level || "unknown";
+    const hint = update ? updates[update.state] || "更新状态未知" : "待检查更新";
+    summary.append(badge, "节点 " + version(info.build) + " · " + hint);
+    const grid = document.createElement("dl");
+    function fact(name, value) {
+      const group = document.createElement("div");
+      const title = document.createElement("dt");
+      title.textContent = name;
+      const data = document.createElement("dd");
+      data.textContent = value;
+      group.append(title, data);
+      grid.append(group);
+    }
+    fact("主站 API", version(info.primaryBuild));
+    fact("通信协议", info.protocol || "未知");
+    fact("交付协议", info.delivery || "未报告");
+    if (level && level !== "incompatible") {
+      const support = value => value == null ? "未知" : value ? "支持" : "不支持";
+      fact("往返耗时 / 任务占用", info.latencyMs + " ms · " + info.active + "/" + info.capacity);
+      fact("Vulkan / zscale", support(info.vulkan) + " / " + support(info.zscale));
+      fact("AAC 编码", support(info.aac));
+      fact("节点直收", support(info.direct));
+      fact("多音轨保留", support(info.features.multiAudio));
+      fact("内容校验", support(info.features.contentVerification));
+      fact("SDR 转码", support(info.features.sdrTranscode));
+      fact("HDR 转 SDR", support(info.features.hdrToSdr));
+      fact("Dolby Vision", support(info.features.dolbyVision));
+      fact("IMF", support(info.features.imf));
+      fact("批量传输 / 长轮询", support(info.features.batchTransfer) + " / " + support(info.features.longPolling));
+    }
+    if (update?.target) fact("主站上游", update.target.slice(0, 8));
+    if (update?.lastFetchedAt) fact("上次获取上游", new Date(update.lastFetchedAt).toLocaleString());
+    details.append(summary, grid);
+    const note = document.createElement("p");
+    note.className = "link-note";
+    if (level === "incompatible") note.textContent = "暂不能接收新任务。请检查节点协议及 FFmpeg / FFprobe。";
+    else if (!level) note.textContent = "请先升级主站 API 以检查版本和处理能力。";
+    else if (!info.features.multiAudio) note.textContent = info.primaryProbe
+      ? "中转时主站会核对音轨，多音轨素材需要升级节点。" : "主站无法核对音轨，上传视频文件前请升级节点。";
+    else if (level === "partial") note.textContent = "部分能力不可用或未经确认，请展开查看并核对节点版本和媒体工具。";
+    if (update?.state === "available") note.textContent += "等待任务完成后，在处理机的 Manager 中核对并更新节点。";
+    report.replaceChildren(details, note);
+  }
+
   function showList(data) {
     list = data;
+    reports.clear();
+    el("CheckAll").hidden = !list.servers.some(item => item.enabled);
+    el("Versions").hidden = el("CheckAll").hidden;
+    el("Versions").textContent = "主站 API 运行版本 " + version(list.primaryBuild) +
+      "。节点版本与主站上次获取的上游提交比较。要刷新上游，请先在 Source repository 点击 Check for updates。";
     const current = list.servers.find(item => item.id === list.defaultId);
     el("Default").textContent = current && !current.enabled
       ? "默认节点 " + current.name + " 已停用，请恢复地址或切换处理服务器"
@@ -246,6 +326,12 @@ function mountWorkerConnections(videoWorkerOrigin) {
       button(item.enabled ? "更新配对" : "恢复地址", () => select(item.origin));
       if (current !== item) button("移除", () => submit({ action: "remove", id: item.id }, "移除 " + item.name + " 的登记和凭据？已发布的视频保持不变。"));
       row.append(identity, controls);
+      if (item.enabled) {
+        const report = document.createElement("div");
+        report.className = "link-report";
+        reports.set(item.id, report);
+        row.append(report);
+      }
       rows.append(row);
     }
     fields();
@@ -263,20 +349,24 @@ function mountWorkerConnections(videoWorkerOrigin) {
     if (loading || (question && !await confirmAction(question, "确认"))) return;
     await run(async () => {
       if (body.action === "local" || body.action === "connect") secret.value = "";
+      if (body.action === "check") reports.get(body.id)?.replaceChildren();
       const result = await call("connections", body);
       const info = result.capabilities;
-      const details = info ? [
+      const incompatible = info?.compatibility === "incompatible";
+      const details = info && !incompatible ? [
         info.latencyMs + " ms", "任务 " + info.active + "/" + info.capacity,
         "上限 " + Number((info.maxBytes / 1024 ** 3).toFixed(2)) + " GiB",
-        info.vulkan ? "Vulkan + libplacebo" : "Vulkan 不可用", info.zscale ? "zscale" : "",
+        info.vulkan == null ? "Vulkan 未知" : info.vulkan ? "Vulkan + libplacebo" : "Vulkan 不可用", info.zscale ? "zscale" : "",
         info.direct ? "支持节点直收" : "仅支持中转"
       ].filter(Boolean).join(" · ") : "";
       if (body.action !== "check") {
         form.reset();
         showList(await call("connections"));
       }
+      if (info) showReport(result);
       const item = list?.servers.find(server => server.id === result.id);
-      message((item ? item.name + " " : "") + result.message + details, info && !info.vulkan ? "warn" : "ok");
+      const warning = info && (!info.vulkan || info.compatibility === "partial");
+      message((item ? item.name + " " : "") + result.message + details, incompatible ? "bad" : warning ? "warn" : "ok");
     }, feedback);
   }
 
@@ -284,6 +374,7 @@ function mountWorkerConnections(videoWorkerOrigin) {
     if (!form || !panel.open) return;
     return run(async () => {
       list = null;
+      el("CheckAll").hidden = el("Versions").hidden = true;
       el("Servers").replaceChildren();
       el("Origins").replaceChildren();
       el("Default").textContent = "主站处理分配";
@@ -326,6 +417,22 @@ function mountWorkerConnections(videoWorkerOrigin) {
   }
   if (form) {
     el("Reload").onclick = reload;
+    el("CheckAll").onclick = () => run(async () => {
+      // Keep each result beside its node, even when another worker is offline.
+      const pending = reports.entries();
+      let failed = 0;
+      await Promise.all(Array.from({ length: Math.min(3, reports.size) }, async () => {
+        for (const [id, report] of pending) {
+          report.textContent = "检查中…";
+          try { showReport(await call("connections", { action: "check", id })); }
+          catch (error) {
+            failed++;
+            report.textContent = error.name === "TimeoutError" ? "检查超时，请单独重试。" : error.message;
+          }
+        }
+      }));
+      message("已检查 " + reports.size + " 个节点。" + (failed ? failed + " 个未能连接。" : ""), failed ? "warn" : "ok");
+    });
     el("Reset").onclick = () => submit({ action: "default", id: "local" }, "将新上传切回主服务器处理？");
     if (el("Local")) el("Local").onclick = () => {
       if (!local()) return message("请先启动同机回环节点。使用 HTTPS 时按证书域名填写。", "warn");

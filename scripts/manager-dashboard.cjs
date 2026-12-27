@@ -2646,6 +2646,12 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
         return workerManager.connection(api, body, fetch);
       };
       const result = body.action === "check" ? await run() : await withOperation("worker:" + body.action, run);
+      if (body.action === "check") {
+        // Git or deployment status can be unavailable even for a healthy
+        // worker. Never turn a completed pairing into an ambiguous failure.
+        const repo = await repoStatus().catch(() => ({ available: false }));
+        result.update = await repoUpdater.workerUpdate(result.capabilities.build, repo);
+      }
       sendJson(res, 200, { ok: true, ...result });
       return;
     }
@@ -4405,6 +4411,7 @@ function html(csrfToken = "") {
         const result = ok => caps ? (ok ? "可用" : "未通过") : "待检测";
         const device = !caps ? "待检测" : caps.software ? "软件 Vulkan" : caps.device || "未识别设备";
         facts = [fact("PID", pids), fact("任务 / 并发", item.running ? item.active + " / " + item.capacity : "—"),
+          fact("运行版本", item.build?.commit ? item.build.commit.slice(0, 8) + (item.build.modified ? " · 有修改" : "") : "未报告"),
           fact("开机自启", item.startup?.enabled == null ? "未知" : item.startup.enabled ? "已开启" : "已关闭"),
           fact("GPU", device), fact("Vulkan + libplacebo", result(caps?.vulkan)), fact("zscale", result(caps?.zscale)),
           fact("FFmpeg", result(caps?.ffmpeg)), fact("FFprobe", result(caps?.ffprobe))];

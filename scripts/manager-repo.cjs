@@ -293,6 +293,33 @@ function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform
     }
   }
 
+  // Compare a running worker with the primary's last fetched upstream. The
+  // peer supplies no ref names, repository URLs or instructions to fetch.
+  async function workerUpdate(build, repo) {
+    const target = repo.upstreamHead?.hash;
+    if (!repo.available || !COMMIT_ID.test(target)) return { state: "unknown" };
+    const result = { target, lastFetchedAt: repo.lastFetchedAt, state: "unknown" };
+    const commit = build?.commit;
+    if (typeof commit !== "string" || !COMMIT_ID.test(commit)) return result;
+    if (build.modified !== false) return { ...result, state: "unverified" };
+    if (commit === target) return { ...result, state: "current" };
+    try {
+      if (!await isAncestor(commit, target)) {
+        return { ...result, state: await isAncestor(target, commit) ? "ahead" : "diverged" };
+      }
+      const files = await changedFiles(commit, target);
+      const dependencies = await dependencyImpact(files, commit, target);
+      const affected = dependencies.root || dependencies.api || files.some(file =>
+        file.startsWith("apps/api/src/") || file.startsWith("shared/") || file.startsWith("config/") ||
+        file.startsWith("deployment/video-worker/") || file === "scripts/package-video-worker.cjs");
+      return { ...result, state: affected ? "available" : "unchanged" };
+    } catch {
+      // Shallow clones and commits built on another branch may lack history.
+      // Connection and capability checks are independent of Git availability.
+      return result;
+    }
+  }
+
   function fetchUpdates() {
     return logged("fetch", true, async () => {
       const before = await status();
@@ -387,7 +414,7 @@ function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform
     });
   }
 
-  return { status, fetch: fetchUpdates, prepare, fastForward };
+  return { status, fetch: fetchUpdates, prepare, fastForward, workerUpdate };
 }
 
 function gitError(args, error, stderr, timeout) {

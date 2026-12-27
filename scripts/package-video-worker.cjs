@@ -4,6 +4,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
+const { runningBuild } = require("../apps/api/src/video-worker-build.cjs");
 const exec = promisify(execFile);
 const root = path.resolve(__dirname, "..");
 
@@ -28,6 +29,7 @@ async function main() {
       await fs.mkdir(path.dirname(path.join(temp, file)), { recursive: true });
       await fs.copyFile(path.join(root, file), path.join(temp, file));
     }
+    await fs.writeFile(path.join(temp, "apps/api/worker-build.json"), JSON.stringify(runningBuild) + "\n");
     for (const name of ["worker.env.example", "video-blog-worker.service", "nginx.conf.example", "start-worker.ps1", "README.md"]) {
       await fs.copyFile(path.join(root, "deployment/video-worker", name), path.join(temp, name));
     }

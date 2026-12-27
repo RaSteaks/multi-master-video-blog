@@ -47,6 +47,27 @@ function sandbox(t) {
   return { dir, env, git, write, author, checkout, publish, updater };
 }
 
+test("worker update hints compare running builds with fetched history without triggering an update", async t => {
+  const f = sandbox(t);
+  const repo = f.updater();
+  const initial = f.git(f.checkout, "rev-parse", "HEAD");
+  const build = { commit: initial, modified: false };
+  const page = f.publish({ "apps/web/src/page.tsx": "new homepage\n" });
+  const compare = async value => (await repo.workerUpdate(value, await repo.status())).state;
+  assert.equal(await compare(build), "current");
+  await repo.fetch();
+  assert.equal(await compare(build), "unchanged");
+  const worker = f.publish({ "apps/api/src/video-worker.cjs": "updated relay\n" });
+  await repo.fetch();
+  assert.equal(await compare({ commit: page, modified: false }), "available");
+  assert.equal(await compare({ commit: worker, modified: false }), "current");
+  assert.equal(await compare({ ...build, modified: true }), "unverified");
+  assert.equal(await compare({ commit: "d".repeat(40), modified: false }), "unknown");
+  assert.equal(await compare({ commit: "--help" }), "unknown");
+  assert.equal(await compare(null), "unknown");
+  assert.equal(f.git(f.checkout, "rev-parse", "HEAD"), initial);
+});
+
 // Real Git, signatures, controller, journal and lock. Only the machine-level
 // operations are replaced, so the same checkout can survive a Manager reload.
 async function windowsRollout(t) {

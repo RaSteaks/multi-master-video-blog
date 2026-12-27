@@ -5,6 +5,9 @@
 *.sh text eol=lf
 deployment/linux/** text eol=lf
 
+# Preserve the running revision in native releases built by git archive.
+apps/api/src/video-worker-build.cjs export-subst
+
 # Binary assets: never normalize or diff as text.
 *.png binary
 *.jpg binary

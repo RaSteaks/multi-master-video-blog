@@ -1,15 +1,16 @@
 "use client";
 
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { withDeadline } from "@/lib/abort-deadline";
 import { authorHeaders, observeAuthorResponse } from "@/lib/author-session";
 import type { Lang } from "./UploadPageClient";
+import type { WorkerCheck } from "../../../../shared/video-worker-compatibility.cjs";
 import styles from "./VideoWorkerPicker.module.css";
 
 type VideoWorker = { id: string; name: string; enabled: boolean; direct?: boolean };
 export type VideoWorkers = { defaultId: string; servers: VideoWorker[]; configured: boolean };
-type Check = { vulkan: boolean; libplacebo: boolean; zscale: boolean; busy: boolean; maxBytes: number };
-type ResponseData = VideoWorkers & { origins?: string[]; id?: string; capabilities?: Check; error?: string };
+export type WorkerInspection = { id: string; check: WorkerCheck | null };
+type ResponseData = VideoWorkers & { origins?: string[]; id?: string; capabilities?: WorkerCheck; error?: string };
 
 const text = {
   zh: {
@@ -22,7 +23,9 @@ const text = {
     failed: "无法连接处理服务器，请核对地址和令牌。", removed: "已移除节点，已发布视频保持不变。", saved: "已保存默认处理服务器。",
     ready: "连接正常", busy: "节点忙", cpu: "未通过 Vulkan 滤镜检测，HDR 转 SDR 可能失败。", max: "单任务上限",
     useDefault: "设为默认处理服务器", lost: "原节点已不可用，请重新选择。", allowed: "只能添加 Manager 已允许的地址。",
-    restore: "此任务已绑定原节点。请在 Manager 恢复允许的地址，重启 API 后刷新本页。"
+    restore: "此任务已绑定原节点。请在 Manager 恢复允许的地址，重启 API 后刷新本页。",
+    upgrade: "主站尚未提供兼容性检查。请升级 API 后重新检查，或使用主服务器处理。",
+    incompatible: "节点不兼容。请核对协议及 FFmpeg / FFprobe。", partial: "部分兼容", full: "完全兼容"
   },
   en: {
     label: "Video processing server", local: "Primary server (local)", disabled: "Disabled", preferred: "Default", connect: "Add server address",
@@ -34,16 +37,19 @@ const text = {
     failed: "Could not reach the worker. Check the URL and token.", removed: "Worker removed. Published videos are unchanged.", saved: "Default processing server saved.",
     ready: "Connected", busy: "Busy", cpu: "The Vulkan filter check failed. HDR to SDR conversion may fail.", max: "Job limit",
     useDefault: "Use as the default processing server", lost: "This worker is unavailable. Choose another server.", allowed: "Only addresses allowed in Manager can be added.",
-    restore: "This job is tied to its original worker. Restore its allowed address in Manager, restart the API and reload."
+    restore: "This job is tied to its original worker. Restore its allowed address in Manager, restart the API and reload.",
+    upgrade: "Update the primary API to check compatibility, or choose the primary for processing.",
+    incompatible: "Incompatible worker. Check the protocol and FFmpeg / FFprobe.", partial: "Partially compatible", full: "Fully compatible"
   }
 };
 
 export const localWorkers: VideoWorkers = { servers: [], defaultId: "local", configured: false };
 
-export function VideoWorkerPicker({ token, lang, workers, selected, onSelect, onSettings, onBusy }: {
+export function VideoWorkerPicker({ token, lang, workers, selected, onSelect, onSettings, onBusy, onCheck }: {
   token: string; lang: Lang; workers: VideoWorkers; selected: string;
   // Omit onSelect during recovery. Only connection checks and credential rotation are safe for a pinned job.
   onSelect?: (id: string) => void; onSettings: (value: VideoWorkers) => void; onBusy: (busy: boolean) => void;
+  onCheck?: (inspection: WorkerInspection) => void;
 }) {
   const t = text[lang];
   const uid = useId();
@@ -55,30 +61,46 @@ export function VideoWorkerPicker({ token, lang, workers, selected, onSelect, on
   const [preferred, setPreferred] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [rotating, setRotating] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [pending, setPending] = useState<"inspect" | "manage" | null>(null);
+  const busy = pending !== null;
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const request = useRef<AbortController | null>(null);
+  const justPaired = useRef<string | null>(null);
   const current = workers.servers.find(server => server.id === selected);
   const unavailable = selected !== "local" && !current?.enabled;
 
-  useEffect(() => () => { request.current?.abort(); onBusy(false); }, [onBusy]);
+  // Check only the selected worker. Recovery stays pinned to its original
+  // session and must remain accessible even if a new upload would be blocked.
+  const inspect = useEffectEvent(() => { void manage("inspect"); });
+  useEffect(() => {
+    if (onCheck && current?.enabled && justPaired.current !== selected) inspect();
+    else setPending(null);
+    justPaired.current = null;
+    return () => {
+      request.current?.abort();
+      request.current = null;
+      onBusy(false);
+    };
+  }, [current?.enabled, selected, token, onBusy, onCheck]);
 
   function select(id: string) {
     setConfirm(false); setRotating(false); setSecret(""); setMessage(""); setError(""); onSelect?.(id);
   }
 
-  async function manage(action: "load" | "add" | "test" | "default" | "remove" | "rotate") {
+  async function manage(action: "load" | "add" | "test" | "inspect" | "default" | "remove" | "rotate") {
     if (request.current) return;
     const controller = new AbortController();
     request.current = controller;
-    setMessage(""); setError(""); setBusy(true); onBusy(true);
+    const checking = action === "test" || action === "inspect";
+    setMessage(""); setError(""); setPending(action === "inspect" ? "inspect" : "manage"); onBusy(true);
     const endpoints = {
-      load: ["GET", ""], add: ["POST", ""], test: ["POST", `/${selected}/check`],
+      load: ["GET", ""], add: ["POST", ""], test: ["POST", `/${selected}/check`], inspect: ["POST", `/${selected}/check`],
       rotate: ["PUT", `/${selected}/token`], default: ["PUT", "/default"], remove: ["DELETE", `/${selected}`]
     };
     const [method, path] = endpoints[action];
     let body: string | undefined;
+    if (action === "inspect") body = JSON.stringify({ diagnose: true });
     if (action === "add") body = JSON.stringify({ name, origin, token: secret.trim(), setDefault: preferred });
     if (action === "rotate") body = JSON.stringify({ token: secret.trim() });
     if (action === "default") body = JSON.stringify({ id: selected });
@@ -90,8 +112,10 @@ export function VideoWorkerPicker({ token, lang, workers, selected, onSelect, on
       observeAuthorResponse(response.status, token);
       const data: ResponseData = await response.json();
       if (controller.signal.aborted) return;
+      const check = data.capabilities;
+      if (checking) onCheck?.({ id: selected, check: response.ok && check?.compatibility ? check : null });
       if (!response.ok) { setError(data.error || t.failed); return; }
-      if (action !== "test") onSettings({ defaultId: data.defaultId, servers: data.servers, configured: data.configured });
+      if (!checking) onSettings({ defaultId: data.defaultId, servers: data.servers, configured: data.configured });
       if (action === "load") {
         setOrigins(data.origins || []);
         if (data.origins?.length === 1) setOrigin(data.origins[0]);
@@ -99,27 +123,36 @@ export function VideoWorkerPicker({ token, lang, workers, selected, onSelect, on
       if (action === "remove") { select(data.defaultId); setMessage(t.removed); }
       if (action === "default") setMessage(t.saved);
       if ((action === "add" || action === "rotate") && data.id) {
+        if (data.id !== selected && check?.compatibility) justPaired.current = data.id;
         select(data.id); setName(""); setOrigin(""); setPreferred(false); setOpen(false);
+        onCheck?.({ id: data.id, check: check?.compatibility ? check : null });
       }
-      const check = data.capabilities;
+      if ((checking || action === "add" || action === "rotate") && onCheck && !check?.compatibility) { setError(t.upgrade); return; }
+      if (check?.compatibility === "incompatible") { setError(t.incompatible); return; }
       if (check) {
-        const report = [check.busy ? t.busy : t.ready, check.vulkan ? "Vulkan + libplacebo" : t.cpu,
+        const report = [check.busy ? t.busy : t.ready, t[check.compatibility],
+          check.vulkan != null && (check.vulkan ? "Vulkan + libplacebo" : t.cpu),
           check.zscale ? "zscale" : "", `${t.max} ${Number((check.maxBytes / 1024 ** 3).toFixed(2))} GiB`];
         setMessage(report.filter(Boolean).join(" · "));
       }
     } catch {
-      if (!controller.signal.aborted) setError(t.failed);
+      if (!controller.signal.aborted) {
+        if (checking) onCheck?.({ id: selected, check: null });
+        setError(t.failed);
+      }
     } finally {
-      if (action === "add" || action === "rotate") setSecret("");
-      request.current = null;
-      setBusy(false); onBusy(false);
+      if (request.current === controller) {
+        if (action === "add" || action === "rotate") setSecret("");
+        request.current = null;
+        setPending(null); onBusy(false);
+      }
     }
   }
 
   return <div className={styles.panel}>
     {onSelect && <div className={styles.row}>
       <label>{t.label}
-        <select aria-label={t.label} value={selected} disabled={busy} onChange={event => select(event.target.value)}>
+        <select aria-label={t.label} value={selected} disabled={pending === "manage"} onChange={event => select(event.target.value)}>
           <option value="local">{t.local}{workers.defaultId === "local" ? " · " + t.preferred : ""}</option>
           {!current && selected !== "local" && <option disabled value={selected}>{t.lost}</option>}
           {workers.servers.map(server => <option key={server.id} value={server.id}>

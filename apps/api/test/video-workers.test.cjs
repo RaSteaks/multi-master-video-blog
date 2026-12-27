@@ -211,13 +211,15 @@ async function peer(t, timeout) {
   const root = await directory(t);
   const token = crypto.randomUUID();
   const state = { id: crypto.randomUUID(), cleanup: 0, calls: 0, mismatch: false, redirect: false, outputs: [],
+    health: { protocol: PROTOCOL, features: { multiAudio: true }, capabilities: { ffmpeg: true, ffprobe: true },
+      capacity: 1, active: 0, maxBytes: 2000 },
     created: 0, uploads: 0, runs: 0, polls: 0, responses: [] };
   const server = http.createServer(async (req, res) => {
     state.calls++;
     const json = data => { res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify(data)); };
     if (req.headers.authorization !== "Bearer " + token) { res.writeHead(401); res.end(); return; }
     if (state.redirect) { res.writeHead(302, { Location: "/not-allowed" }); res.end(); return; }
-    if (req.url === "/v1/health") return json({ protocol: PROTOCOL, capabilities: { ffmpeg: true, ffprobe: true }, capacity: 1, active: 0, maxBytes: 2000 });
+    if (req.url === "/v1/health") return json(state.health);
     if (req.method === "DELETE") { state.cleanup++; return json({ removed: true }); }
     if (req.url === "/v1/jobs") {
       let text = ""; for await (const chunk of req) text += chunk;
@@ -269,6 +271,95 @@ async function peer(t, timeout) {
   });
   return { root, config, manager, add, transfer, state, input };
 }
+
+test("diagnostics separate runtime revisions, code features, delivery and actual media tools", async t => {
+  const { state, config, input } = await peer(t);
+  const manager = createVideoWorkers({ ...config, env: { ...config.env, VIDEO_WORKER_DIRECT_ORIGINS: input.origin } });
+  const health = state.health;
+  health.build = { commit: "a".repeat(40), version: "1.2.3", modified: false, path: "/private" };
+  health.delivery = DELIVERY;
+  health.features = { multiAudio: true, directUpload: true, contentVerification: true, imf: true,
+    sdrTranscode: true, dolbyVision: true, hdrToSdr: true, batchTransfer: true, longPolling: true, secret: input.token };
+  Object.assign(health.capabilities, { jpeg2000: true, zscale: true, vulkan: true, libplacebo: true,
+    libx264: true, libx265: true, hevc: true, aac: true });
+  const { id, capabilities } = await manager.manage("POST", "", input);
+  assert.equal(capabilities.compatibility, "full");
+  assert.deepEqual(capabilities.build, { commit: health.build.commit, version: "1.2.3", modified: false });
+  assert.ok(!JSON.stringify(capabilities).includes(input.token));
+  const worker = manager.resolve(id);
+  const fields = { uploadPath: "direct", sourceKind: "embedded", masterType: "hdr10" };
+  const files = [{ field: "video", name: "source.mp4", size: 2000 }, { field: "cover", size: 1 }];
+  await manager.preflight(worker, fields, files);
+  await assert.rejects(manager.preflight(worker, fields, [{ ...files[0], size: 2001 }]), { statusCode: 413 });
+  health.capabilities.vulkan = false;
+  await assert.rejects(manager.preflight(worker, fields, files), /SDR/);
+  await manager.preflight(worker, { ...fields, projectId: "5" }, files);
+  health.capabilities.libx265 = false;
+  await assert.rejects(manager.preflight(worker, { sourceKind: "master_package" },
+    [{ field: "masterPackage", name: "film/ASSETMAP.xml", size: 12 }]), /IMF/);
+  health.features.contentVerification = "true";
+  health.build.commit = input.token;
+  const limited = await manager.check(worker);
+  assert.equal(limited.compatibility, "partial");
+  assert.equal(limited.direct, false);
+  assert.equal(limited.build.commit, null);
+  assert.equal(limited.features.contentVerification, null);
+  await assert.rejects(manager.preflight(worker, fields, files), /直收/);
+  health.features.contentVerification = true;
+  health.delivery = "video-blog/delivery/2";
+  await assert.rejects(manager.preflight(worker, fields, files), /直收/);
+  const direct = { id: crypto.randomUUID() };
+  await assert.rejects(manager.directUploads.grant({ fields: { ...fields, processingServerId: id }, files, direct },
+    "https://primary.example.com"), { workerIssue: "resumeDirect" });
+  await assert.rejects(manager.process(id, { direct, checkpoint: async () => {} }), { workerIssue: "resumeDirect" });
+  assert.deepEqual([state.runs, state.uploads], [0, 0]);
+  await manager.preflight(worker, { sourceKind: "embedded" }, files);
+  health.protocol = "video-blog/2";
+  const report = await manager.manage("POST", id + "/check", { diagnose: true });
+  assert.equal(report.capabilities.compatibility, "incompatible");
+  await assert.rejects(manager.manage("PUT", "default", { id }), /协议/);
+  await assert.rejects(manager.check(worker), /协议/);
+  assert.equal(state.created, 0);
+});
+
+test("an old relay must prove single-track input locally before admission, then upgrade without re-pairing", async t => {
+  const { state, config, root, input, manager, add } = await peer(t);
+  const { id } = await add();
+  const api = loadServer(root, ffmpeg, ffprobe);
+  const mixed = createVideoWorkers({ ...config, canProbeAudio: () => api.commandAvailable(ffprobe), probeAudio: api.countRelayAudioTracks });
+  await mixed.init();
+  const metadata = { sourceKind: "embedded", masterType: "sdr", mode: "copy" };
+  const files = [];
+  for (const count of [1, 2]) {
+    const tempPath = path.join(root, count + ".mp4");
+    await promisify(execFile)(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:duration=0.25",
+      "-f", "lavfi", "-i", "sine=duration=0.25", "-map", "0:v", "-map", "1:a", ...(count === 2 ? ["-map", "1:a"] : []),
+      "-c:v", "libx264", "-c:a", "aac", tempPath]);
+    files.push({ field: "video", originalName: "movie.mp4", tempPath, size: (await fs.stat(tempPath)).size });
+  }
+  state.health.maxBytes = 1024 ** 2;
+  await manager.preflight(manager.resolve(id), metadata, files);
+  delete state.health.features;
+  const legacy = await manager.check(manager.resolve(id));
+  assert.equal(legacy.features.multiAudio, null);
+  assert.equal(legacy.primaryProbe, false);
+  await assert.rejects(manager.preflight(manager.resolve(id), metadata, files), /音轨/);
+  const playlist = [{ field: "masterPackage", name: "folder/master.m3u8", size: 96 }];
+  const hls = { sourceKind: "hls_package", mode: "copy", masterType: "hdr10" };
+  await assert.rejects(mixed.preflight(mixed.resolve(id), hls, playlist), { workerIssue: "audioUnknown" });
+  await mixed.preflight(mixed.resolve(id), { ...hls, projectId: "10" }, playlist);
+  await manager.preflight(manager.resolve(id), { ...hls, masterType: "sdr" }, playlist);
+  const submit = inputs => mixed.process(id, { files: inputs, metadata, generateSdr: false, folder: root, checkpoint: async () => {} });
+  await assert.rejects(submit([files[1]]), /多条音轨/);
+  await assert.rejects(submit([files[0], { ...files[1], field: "sdrVideo" }]), /多条音轨/);
+  await assert.rejects(submit([{ ...files[0], tempPath: path.join(root, "missing.mp4") }]), /FFprobe/);
+  assert.deepEqual([state.created, state.uploads, state.runs], [0, 0, 0]);
+  await submit([files[0]]);
+  state.health.features = { multiAudio: true };
+  await submit([files[1]]);
+  assert.deepEqual([state.created, state.uploads, state.runs], [2, 2, 2]);
+  assert.equal(mixed.resolve(id).origin, input.origin);
+});
 
 test("one-time pairing expires, preserves the node ID and keeps both credentials private", async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "worker-invite-"));
@@ -600,7 +691,7 @@ test("failed imports roll back only this attempt's package, sources and renditio
   assert.match(await fs.readFile(published.playlist, "utf8"), /#EXTM3U/);
 });
 
-async function directCompute(t, kind, type, mode, source) {
+async function directCompute(t, kind, type, mode, source, tools) {
   const root = await directory(t);
   const api = loadServer(root, ffmpeg, ffprobe);
   const id = crypto.randomUUID();
@@ -615,8 +706,19 @@ async function directCompute(t, kind, type, mode, source) {
   }
   return api.mediaContext.run({ workerRoot: folder, signal: AbortSignal.timeout(90000) },
     () => api.computeVideoJob({ id, folder, files, direct: true, generateSdr: true,
-      fields: { sourceKind: kind, masterType: type, mode } }));
+      fields: { sourceKind: kind, masterType: type, mode } }, tools));
 }
+
+test("a direct job stops before packaging if the actual media requires an unavailable HDR conversion", async t => {
+  let work;
+  const source = async folder => {
+    work = folder;
+    return [{ field: "video", name: "take.mp4", path: path.join(__dirname, "fixtures/dolby-p84-amve.mp4") }];
+  };
+  await assert.rejects(directCompute(t, "embedded", "dolby_vision", "copy", source,
+    { hevc: true, libx264: true, libplacebo: true, vulkan: false }), { workerIssue: "encoder" });
+  assert.equal((await fs.readdir(work, { recursive: true })).some(name => name.endsWith(".m3u8")), false);
+});
 
 test("direct Dolby Vision delivery checks both the RPU-preserving HLS and rendered SDR reference", async t => {
   const result = await directCompute(t, "embedded", "dolby_vision", "copy", async () => [

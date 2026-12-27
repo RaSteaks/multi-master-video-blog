@@ -186,7 +186,7 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
       await save({ ...record, state: "ready", delivery, paths });
     } catch (error) {
       console.error("[worker] Direct processing failed", id, String(error.message).slice(0, 600));
-      const failed = { ...record, state: "failed", code: error.statusCode === 422 ? "verification" : "processing" };
+      const failed = { ...record, state: "failed", code: error.workerIssue || (error.statusCode === 422 ? "verification" : "processing") };
       try { await save(failed); }
       catch (writeError) {
         // If even the failure journal cannot be saved, end the live wait.

@@ -6,6 +6,7 @@ import { useDroppedFiles } from "@/lib/dropped-files";
 import { withDeadline } from "@/lib/abort-deadline";
 import { authorHeaders, canAuthorize, observeAuthorResponse, useAuthorSession } from "@/lib/author-session";
 import { parseBilibiliVideo } from "../../../../shared/bilibili-video.cjs";
+import { workerJobIssue, workerMessages, type WorkerIssue } from "../../../../shared/video-worker-compatibility.cjs";
 import { dismissAuthorTask } from "@/lib/author-tasks";
 import { AuthorCredential } from "@/components/AuthorCredential";
 import { denyImageLibraryAccess, ImageLibraryProvider, RemoteImageGallery } from "./RemoteImageGallery";
@@ -14,7 +15,7 @@ import { MAX_IMAGE_BYTES } from "@/lib/markdown-import";
 import { IMAGE_LIBRARY_UPDATED } from "@/lib/image-library";
 import type { Lang, VideoFormMode } from "@/components/UploadPageClient";
 import { VideoProjectEditor } from "./VideoProjectEditor";
-import { VideoWorkerPicker, localWorkers, type VideoWorkers } from "./VideoWorkerPicker";
+import { VideoWorkerPicker, localWorkers, type VideoWorkers, type WorkerInspection } from "./VideoWorkerPicker";
 import { SLUG_MAX_LENGTH, SLUG_PATTERN, sanitizeSlugInput, slugify, slugifyFileName, timestampSlug } from "@/lib/slug";
 import { VideoProjectPicker, type UploadProject } from "./VideoProjectPicker";
 import { VideoFormatInfo } from "./VideoFormatInfo";
@@ -50,6 +51,7 @@ type SdrUpload = {
 
 type UploadResponse = {
   status: string;
+  workerIssue?: WorkerIssue;
   processingInterrupted?: boolean;
   sourceFormat?: SourceFormat | null;
   master?: { id?: number; type: string; project_id?: number; processing_mode?: string; file_url?: string };
@@ -504,10 +506,16 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const [selectedWorker, setSelectedWorker] = useState<string>();
   const [relayWorker, setRelayWorker] = useState<string>();
   const [workerBusy, setWorkerBusy] = useState(false);
+  const [inspection, setInspection] = useState<WorkerInspection>();
   const processorId = selectedWorker ?? workers.defaultId;
-  const supportsDirect = workers.servers.some(item => item.id === processorId && item.enabled && item.direct);
+  const worker = workers.servers.find(item => item.id === processorId && item.enabled);
+  const check = worker && inspection?.id === worker.id && inspection.check?.compatibility !== "incompatible"
+    ? inspection.check : null;
+  const processorAvailable = processorId === "local" || Boolean(check);
+  // The registry knows the ingress address, not whether this live process can
+  // verify a delivery. Keep an explicit relay choice across credential changes.
+  const supportsDirect = worker?.direct && check?.direct;
   const direct = supportsDirect && processorId !== relayWorker;
-  const processorAvailable = processorId === "local" || workers.servers.some(item => item.id === processorId && item.enabled);
   const [targetFailed, setTargetFailed] = useState(false);
   const [targetRetry, setTargetRetry] = useState(0);
   const [masterType, setMasterType] = useState("sdr");
@@ -533,6 +541,21 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   useDroppedFiles("video", selectSourceFiles);
   const embeddedPair = sourceKind === "embedded" && Boolean(video && sdrVideo);
   const isHdr = ["hdr10", "hlg", "dolby_vision"].includes(masterType);
+  // Check exactly the inputs that will be submitted, including both members
+  // of an embedded pair. Covers stay on the primary and use a separate limit.
+  const mediaFiles: { field: string; file: File; name: string; size: number }[] = [];
+  if (sdrVideo && (embeddedPair || (sourceKind !== "embedded" && isHdr && pairedSdr))) {
+    mediaFiles.push({ field: embeddedPair ? "video" : "sdrVideo", file: sdrVideo, name: sdrVideo.name, size: sdrVideo.size });
+  }
+  if (sourceKind === "embedded" && video) mediaFiles.push({ field: "video", file: video, name: video.name, size: video.size });
+  if (sourceKind === "master_package" || sourceKind === "hls_package") {
+    for (const file of masterPackageFiles) {
+      mediaFiles.push({ field: "masterPackage", file, name: file.webkitRelativePath || file.name, size: file.size });
+    }
+  }
+  const issue = check && workerJobIssue(check, {
+    sourceKind, masterType, mode, uploadPath: direct ? "direct" : undefined
+  }, mediaFiles, !appendProject);
   const storageTarget = target && targets.includes(target) ? target : targets[0];
   const credential = token.trim() || (author.author ? author.csrf : "");
   const recoveryWorker = session?.canRetryProcessing || session?.offsetsUnavailable ? session.fields.processingServerId : undefined;
@@ -544,6 +567,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
 
   useEffect(() => {
     setSelectedWorker(undefined);
+    setInspection(undefined);
     setWorkers(localWorkers);
   }, [credential]);
 
@@ -706,7 +730,9 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       setMessage(successMessage(payload));
     } else if (current.state === "failed" || current.state === "interrupted") {
       setState("error"); setResult(current.result);
-      setMessage(current.state === "interrupted" ? copy.uncertain : current.error || copy.error);
+      const issue = current.result?.workerIssue;
+      const reason = issue && workerMessages[lang][issue];
+      setMessage(current.state === "interrupted" ? copy.uncertain : reason || current.error || copy.error);
     } else if (current.state === "canceled") { setState("paused"); setMessage(copy.canceled); }
     else if (current.state === "receiving") { setState("paused"); setMessage(copy.reselect); }
     else { setState(current.state); setMessage(copy[current.state]); }
@@ -842,7 +868,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         t.sourceModes[1]
       : null;
   const hasFile = sourceKind === "embedded" ? Boolean(video) : masterPackageFiles.length > 0;
-  const sourceReady = linked ? Boolean(parsedLink && label.trim()) : Boolean(hasFile && storageTarget && processorAvailable && !workerBusy);
+  const sourceReady = linked ? Boolean(parsedLink && label.trim()) : Boolean(hasFile && storageTarget && processorAvailable && !workerBusy && !issue);
   // A link needs no storage target. Use the default cover limit if settings are unavailable.
   const checkingCoverLimit = cover && !targets.length && !targetFailed;
   const slugInvalid = Boolean(slug.trim() && !SLUG_PATTERN.test(slug.trim()));
@@ -978,9 +1004,6 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
 
     const form = new FormData();
     if (appendProject && selectedProject) form.append("projectId", String(selectedProject.id));
-    // Embedded pairs use the same multipart field, matching the single source picker.
-    if (embeddedPair && sdrVideo) form.append("video", sdrVideo);
-    else if (sourceKind !== "embedded" && isHdr && pairedSdr && sdrVideo) form.append("sdrVideo", sdrVideo);
     if (cover) form.append("cover", cover);
     form.append("title", title.trim());
     form.append("slug", slug.trim());
@@ -1001,18 +1024,7 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
     if (workers.configured || workers.servers.length) form.append("processingServerId", processorId);
     if (direct) form.append("uploadPath", "direct");
     form.append("sourceKind", sourceKind);
-    if (sourceKind === "embedded" && video) {
-      form.append("video", video);
-    }
-
-    if (sourceKind === "master_package" || sourceKind === "hls_package") {
-      for (const file of masterPackageFiles) {
-        const relativePath =
-          (file as File & { webkitRelativePath?: string })
-            .webkitRelativePath || file.name;
-        form.append("masterPackage", file, relativePath);
-      }
-    }
+    for (const item of mediaFiles) form.append(item.field, item.file, item.name);
 
     form.append("dolbyXmlClipName", dolbyXmlClipName.trim());
     form.append("masterType", masterType);
@@ -1226,10 +1238,22 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         {!linked && targets.length > 0 && !sessionId && <VideoWorkerPicker token={token} lang={lang} workers={workers}
           selected={processorId} onSelect={id => {
             // Token rotation reselects the same ID. Keep the author's route.
-            if (id !== processorId) setRelayWorker(undefined);
+            if (id !== processorId) {
+              setRelayWorker(undefined);
+              setInspection(undefined);
+            }
             setSelectedWorker(id);
           }}
-          onSettings={setWorkers} onBusy={setWorkerBusy} />}
+          onSettings={setWorkers} onBusy={setWorkerBusy} onCheck={setInspection} />}
+        {!linked && !sessionId && check && <>
+          {worker?.direct && !supportsDirect && !issue && <p className="field-note">{lang === "zh"
+            ? "节点未确认支持直收及内容校验，本次由主服务器中转。"
+            : "Verified direct upload is unavailable. The primary will relay the files."}</p>}
+          {issue ? <p className="slug-error" role="alert">{workerMessages[lang][issue]}</p>
+            : !check.features.multiAudio && sourceKind === "embedded" && <p className="field-note">{lang === "zh"
+              ? "主站将在中转前核对音轨。多音轨素材请先升级节点。"
+              : "The primary will check audio tracks before forwarding. Update the worker for multi-track files."}</p>}
+        </>}
         {!linked && !sessionId && supportsDirect && <div className="upload-grid">
           <label className="upload-wide">{lang === "zh" ? "素材上传路径" : "Media upload route"}
             <select aria-label={lang === "zh" ? "素材上传路径" : "Media upload route"} value={direct ? "direct" : "relay"}

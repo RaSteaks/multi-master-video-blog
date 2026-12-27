@@ -4,9 +4,11 @@ const path = require("node:path");
 const { Readable } = require("node:stream");
 const { setTimeout: pause } = require("node:timers/promises");
 const { videoWorkerOrigin, videoWorkerOrigins, directUploadOrigins } = require("../../../config/video-workers.cjs");
+const { workerJobIssue } = require("../../../shared/video-worker-compatibility.cjs");
+const { runningBuild, publicBuild } = require("./video-worker-build.cjs");
 const { retrieveDirect } = require("./video-delivery.cjs");
 const { createKeyedQueue } = require("./task-limiter.cjs");
-const { PROTOCOL, DELIVERY, DIRECT_CHUNK, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative,
+const { PROTOCOL, DELIVERY, supportedFeatures, workerFailure, DIRECT_CHUNK, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative,
   batches, streamFiles, receiveFiles } = require("./video-worker-protocol.cjs");
 
 const temporaryNetworkErrors = new Set(["ECONNREFUSED", "ECONNRESET", "ENETUNREACH", "EHOSTUNREACH",
@@ -71,20 +73,37 @@ async function workerRequest(worker, route, options = {}) {
   catch { throw fail(502, "节点未返回有效的处理结果。"); }
 }
 
-async function checkWorker(worker) {
+async function inspectWorker(worker, diagnose, canProbeAudio) {
   const started = performance.now();
   const status = await workerRequest(worker, "/v1/health", { timeout: 7000 });
+  const latencyMs = Math.round(performance.now() - started);
+  const versions = {
+    build: publicBuild(status?.build), primaryBuild: runningBuild,
+    protocol: typeof status?.protocol === "string" && /^video-blog\/\d{1,5}$/.test(status.protocol) ? status.protocol : null,
+    delivery: typeof status?.delivery === "string" && /^video-blog\/delivery\/\d{1,5}$/.test(status.delivery) ? status.delivery : null
+  };
   if (status?.protocol !== PROTOCOL || status.capabilities?.ffmpeg !== true || status.capabilities.ffprobe !== true ||
       !Number.isSafeInteger(status.maxBytes) || status.maxBytes < 1 || !Number.isSafeInteger(status.capacity) ||
       status.capacity < 1 || !Number.isSafeInteger(status.active) || status.active < 0) {
-    throw fail(422, "节点协议不匹配或缺少 FFmpeg / FFprobe，请核对主站与节点版本。");
+    if (diagnose) return { ...versions, compatibility: "incompatible", direct: false, latencyMs };
+    throw workerFailure("protocol");
   }
-  return { vulkan: status.capabilities.vulkan === true, libplacebo: status.capabilities.libplacebo === true,
-    zscale: status.capabilities.zscale === true, busy: status.active >= status.capacity, maxBytes: status.maxBytes,
-    direct: status.delivery === DELIVERY, active: status.active, capacity: status.capacity, latencyMs: Math.round(performance.now() - started) };
+  const features = supportedFeatures(status.features, status.capabilities);
+  const direct = status.delivery === DELIVERY && features.directUpload === true && features.contentVerification === true;
+  const compatibility = direct && Object.values(features).every(Boolean) && status.capabilities.aac === true ? "full" : "partial";
+  // A primary without FFprobe can still use modern workers. Probe locally
+  // only for older nodes that cannot attest to preserving every audio track.
+  const primaryProbe = !features.multiAudio && Boolean(await canProbeAudio?.());
+  return { ...versions, compatibility, features, direct, primaryProbe, latencyMs,
+    aac: typeof status.capabilities.aac === "boolean" ? status.capabilities.aac : null,
+    vulkan: typeof status.capabilities.vulkan === "boolean" ? status.capabilities.vulkan : null,
+    libplacebo: typeof status.capabilities.libplacebo === "boolean" ? status.capabilities.libplacebo : null,
+    zscale: typeof status.capabilities.zscale === "boolean" ? status.capabilities.zscale : null,
+    busy: status.active >= status.capacity, maxBytes: status.maxBytes,
+    active: status.active, capacity: status.capacity };
 }
 
-function createVideoWorkers({ env, root }) {
+function createVideoWorkers({ env, root, canProbeAudio, probeAudio }) {
   const allowed = videoWorkerOrigins(env.VIDEO_WORKER_ORIGINS);
   const ingress = directUploadOrigins(env.VIDEO_WORKER_DIRECT_ORIGINS);
   const filename = path.join(root, "processing-servers.json");
@@ -94,6 +113,25 @@ function createVideoWorkers({ env, root }) {
       !Number.isSafeInteger(outputLimit) || outputLimit <= 0) throw new Error("Invalid video worker limits.");
   let registry = { defaultId: "local", servers: [] };
   const serialize = createKeyedQueue();
+  const checkWorker = (worker, diagnose = false) => inspectWorker(worker, diagnose, canProbeAudio);
+
+  async function preflight(worker, fields, files, generateSdr) {
+    const status = await checkWorker(worker);
+    if (fields.uploadPath === "direct" && !ingress.has(worker.origin)) throw workerFailure("direct");
+    const issue = workerJobIssue(status, fields, files, generateSdr);
+    if (issue) throw workerFailure(issue);
+    return status;
+  }
+
+  async function checkExistingDelivery(worker) {
+    // A direct session may already hold the only server-side original or
+    // a ready result. Keep delivery/1 recoverable across an upgrade even if
+    // the original peer predates feature flags. Never bypass report checks.
+    const status = await checkWorker(worker);
+    if (status.delivery !== DELIVERY || status.features.directUpload === false || status.features.contentVerification === false) {
+      throw workerFailure("resumeDirect");
+    }
+  }
 
   async function init() {
     let data;
@@ -141,14 +179,14 @@ function createVideoWorkers({ env, root }) {
     if (method === "GET" && action === "connections") {
       // Only the authenticated service endpoint requests origin mappings.
       // Keep the ordinary author picker and public target list unchanged.
-      return { defaultId: registry.defaultId, origins: [...allowed],
+      return { defaultId: registry.defaultId, origins: [...allowed], primaryBuild: runningBuild,
         servers: registry.servers.map(({ id, name, origin }) => ({ id, name, origin, enabled: allowed.has(origin),
           uploadOrigin: ingress.get(origin) })) };
     }
     if (method === "POST" && action?.endsWith("/check")) {
       const worker = resolve(action.slice(0, -6));
       if (!worker) throw fail(400, "请选择远程处理服务器。");
-      return { id: worker.id, capabilities: await checkWorker(worker) };
+      return { id: worker.id, capabilities: await checkWorker(worker, input?.diagnose === true) };
     }
     return serialize("settings", async () => {
       const localPair = method === "PUT" && action === "loopback";
@@ -231,6 +269,7 @@ function createVideoWorkers({ env, root }) {
       let origin;
       try { origin = videoWorkerOrigin(page); }
       catch { throw fail(400, "请从 HTTPS 或本机回环地址打开上传页面。"); }
+      await checkExistingDelivery(worker);
       const fields = session.fields;
       const files = session.files.filter(file => file.field !== "cover").map((file, i) =>
         workerInput({ ...file, originalName: file.name }, i));
@@ -269,16 +308,32 @@ function createVideoWorkers({ env, root }) {
     }
   };
 
-  return { init, list, manage, resolve, check: checkWorker, directUploads,
-    acceptsDirect: worker => ingress.has(worker.origin),
+  return { init, list, manage, resolve, check: checkWorker, preflight, directUploads,
     async process(id, options) {
       if (options.direct) {
         const worker = resolve(id);
+        await options.checkpoint("remote_processing");
+        await checkExistingDelivery(worker);
         return retrieveDirect({ ...options, inputs: options.files.map(workerInput), timeout, outputLimit,
           request: (route, config) => workerRequest(worker, route, config) });
       }
       await options.checkpoint("sending");
-      return processRemoteVideo(resolve(id), { ...options, timeout, outputLimit });
+      const worker = resolve(id);
+      // A queued job can outlive a deployment. Recheck at dispatch, before
+      // reserving a worker or transferring any source bytes. A failed check
+      // remains in the retryable pre-publication phase.
+      const status = await preflight(worker, options.metadata, options.files, options.generateSdr).catch(error => {
+        if (error.workerTemporary) error.workerUnavailable = true;
+        if (error.workerIssue === "audioUnknown") throw workerFailure("retryAudio");
+        throw error;
+      });
+      if (!status.features.multiAudio) {
+        for (const file of options.files) {
+          if (file.field === "masterPackage") continue;
+          if (await probeAudio(file.tempPath) > 1) throw workerFailure("multiAudio");
+        }
+      }
+      return processRemoteVideo(worker, { ...options, timeout, outputLimit });
     }
   };
 }
@@ -346,6 +401,7 @@ async function processRemoteVideo(worker, { files, metadata, clip, generateSdr, 
     await checkpoint("remote_processing");
     const progress = await runWorkerJob(request, job, jobSignal, created.wait === true);
     if (progress?.state !== "ready" || !Array.isArray(progress.result?.outputs)) {
+      if (progress?.code === "encoder") throw workerFailure("encoder");
       const reason = progress?.code === "verification" ? "素材未通过媒体校验，请核对母版类型和色彩信息。" : "节点处理未完成，请检查该服务器上的 FFmpeg 和素材。";
       throw fail(502, `${reason} 任务 ${created.id}`);
     }
