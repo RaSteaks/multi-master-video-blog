@@ -41,22 +41,31 @@ async function main() {
     await page.locator("#password").fill(fixture.password);
     await page.getByRole("button", { name: "登录", exact: true }).click();
     await page.waitForURL(root);
+    // The application update lives on the 代码更新 page.
+    const show = name => page.locator('.side-nav a[data-nav="' + name + '"]').click();
+    await show("updates");
     const update = page.getByRole("button", { name: "Update API + Web", exact: true });
     await update.click();
     await page.getByRole("dialog").waitFor();
     assert.match(await page.locator("#actionDialogMessage").innerText(), /install their dependencies.*failure leaves API and Web stopped/);
     await page.locator("#actionDialogConfirm").click();
-    await page.locator("#currentTasks").getByText("API 与 Web 依赖 · 安装依赖", { exact: true }).waitFor();
+    await page.locator("#taskStripText").filter({ hasText: "API 与 Web 依赖 · 安装依赖" }).waitFor();
     assert.equal(await update.isDisabled(), true);
     assert.equal(vm.runInContext('calls.join(",")', fixture.context), "web:stop,api:stop,install");
+    await page.locator('#taskStrip a[href="#tasks"]').click();
+    await page.locator("#currentTasks").getByText("API 与 Web 依赖 · 安装依赖", { exact: true }).waitFor();
     await page.getByRole("button", { name: "View dependency install log", exact: true }).click();
     await page.locator("#log").getByText("fixture registry unavailable", { exact: true }).waitFor();
+    assert.equal(new URL(page.url()).hash, "#logs/app-dependencies");
     await page.screenshot({ path: path.join(output, "install-pending.png"), fullPage: true });
     report.checks.push("Confirmation, pending installation phase, duplicate prevention and live dependency logs");
     release();
     await page.waitForFunction(() => document.querySelector("#operationSummary").textContent.includes("Needs attention"));
     // Commands re-enable once the status refresh that follows a finished operation confirms service states.
     await page.waitForFunction(() => !document.querySelector('[data-stack="refresh-app"]').disabled);
+    await page.goBack();
+    await page.goBack();
+    await page.locator('[data-view="updates"]').waitFor();
     assert.equal(await update.isEnabled(), true);
     assert.equal(vm.runInContext('calls.join(",")', fixture.context), "web:stop,api:stop,install");
     await page.screenshot({ path: path.join(output, "install-failed.png"), fullPage: true });

@@ -11,15 +11,17 @@ function taskHarness() {
     if (!nodes.has(id)) nodes.set(id, {});
     return nodes.get(id);
   } } });
-  const functions = ["esc", "renderCurrentTasks", "renderOperation"].map(name =>
+  const functions = ["esc", "taskLabel", "taskPhase", "renderCurrentTasks", "renderOperation"].map(name =>
     script.match(new RegExp("    function " + name + "\\([\\s\\S]*?^    }", "m"))[0]);
+  // Task wording is shared with the sidebar strip and the overview checks.
+  const wording = script.match(/    const TASK_NAMES[\s\S]*?(?=\n\n    function taskLabel)/)[0];
   vm.runInContext(`
     let latestOperationStartedAt='', lastOperationSignature='', trackedOperationId=null, schemaOperationId=null;
     let trackedOperationStartedAt='', submittingOperation=false, refreshPromise=null, statusAvailable=true;
-    let operationPollTimer=null; const finishedOperations=new Set();
+    let operationPollTimer=null, latestOperation=null; const finishedOperations=new Set(), observedOperations=new Set();
     function setBusy() {} function setActionReadout() {} function scheduleOperationPoll() {}
-    function clearTimeout() {} function refresh() {}
-  ` + functions.join("\n"), context);
+    function clearTimeout() {} function refresh() {} function renderTaskStrip() {} function renderChecks() {}
+  ` + wording + "\n" + functions.join("\n"), context);
   return {
     nodes,
     render(operation) { context.operation = operation; vm.runInContext("renderOperation(operation)", context); },

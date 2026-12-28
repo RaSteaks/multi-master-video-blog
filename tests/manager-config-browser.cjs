@@ -4,6 +4,14 @@ const path = require("node:path");
 const { webkit, firefox } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 const { startAuthFixture } = require("./helpers/manager-auth-fixture.cjs");
 
+// Features live on sidebar pages. Narrow viewports open the drawer first.
+async function show(page, name) {
+  await page.locator("#managerApp").waitFor({ state: "attached" });
+  if (await page.locator("#navToggle").isVisible()) await page.locator("#navToggle").click();
+  await page.locator('.side-nav a[data-nav="' + name + '"]').click();
+  await page.locator('[data-view="' + name + '"]').waitFor();
+}
+
 (async () => {
   const fixtures = [];
   let browser;
@@ -22,6 +30,7 @@ const { startAuthFixture } = require("./helpers/manager-auth-fixture.cjs");
       await page.locator("#username").fill("admin");
       await page.locator("#password").fill(fixture.password);
       await page.locator("#password").press("Enter");
+      await show(page, "backup");
       await page.locator("#backupPassword").fill("fixture backup passphrase");
     }
     const [source, target] = pages;
@@ -57,6 +66,7 @@ const { startAuthFixture } = require("./helpers/manager-auth-fixture.cjs");
       await route.fulfill({ response, json: data });
     });
     await target.locator("#refreshButton").click();
+    await show(target, "credentials");
     await target.getByText("Service configuration is read-only.", { exact: true }).waitFor();
     assert.equal(await target.locator("#tokenPath").textContent(), "/etc/video-blog/api.env");
     assert.equal(await target.locator("#tokenForm :enabled").count(), 0);
@@ -71,7 +81,7 @@ const { startAuthFixture } = require("./helpers/manager-auth-fixture.cjs");
       + "PUBLIC_MEDIA_FILES='<img src=x onerror=alert(1)>'\r\nTRUST_PROXY=true\r\n";
     await fs.writeFile(api, original);
     const center = target.locator("#envCenter");
-    await center.locator("summary").first().click();
+    await show(target, "env");
     await target.locator("#envSearch").fill("VIDEO_UPLOAD_MAX_BYTES");
     const field = target.locator("#field-VIDEO_UPLOAD_MAX_BYTES");
     await field.waitFor({ state: "visible" });
@@ -165,7 +175,7 @@ const { startAuthFixture } = require("./helpers/manager-auth-fixture.cjs");
       attempts.push([service, verb, await fs.readFile(controlledApi, "utf8")]);
       if (attempts.length === 1) throw new Error("fixture-only-private-diagnostic");
     };
-    await source.locator("#envCenter > summary").click();
+    await show(source, "env");
     await source.locator("#envSearch").fill("TRUST_PROXY");
     await source.locator("#field-TRUST_PROXY").selectOption("true");
     await source.locator("#envPreview").click();
@@ -198,6 +208,7 @@ const { startAuthFixture } = require("./helpers/manager-auth-fixture.cjs");
     await page.locator("#username").fill("admin");
     await page.locator("#password").fill(worker.password);
     await page.locator("#password").press("Enter");
+    await show(page, "nodes");
     await page.getByRole("button", { name: "快速配置" }).click();
     assert.equal((await page.request.get(url + "/api/env/worker-tools")).status(), 409);
     const discover = page.getByRole("button", { name: "自动查找 FFmpeg 和 FFprobe" });

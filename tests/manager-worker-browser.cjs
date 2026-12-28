@@ -84,12 +84,21 @@ async function main() {
     page.on("pageerror", e => report.errors.push(e.message));
     const url = fixture.url + fixture.basePath;
     const confirm = page.locator("#actionDialogConfirm");
+    // Features live on sidebar pages. Narrow viewports open the drawer first.
+    const show = async name => {
+      await page.locator("#managerApp").waitFor({ state: "attached" });
+      if (await page.locator("#navToggle").isVisible()) await page.locator("#navToggle").click();
+      await page.locator('.side-nav a[data-nav="' + name + '"]').click();
+      await page.locator('[data-view="' + name + '"]').waitFor();
+    };
     const role = async id => {
+      await show("system");
       await page.locator('[data-role="' + id + '"]').click();
       await confirm.click();
       await page.locator('[data-role="' + id + '"][aria-pressed=true]:enabled').waitFor();
     };
     const checkPlan = async label => {
+      await show("updates");
       await page.locator('[data-repo="pull"]').click();
       const dialog = page.locator("#actionDialog");
       await dialog.waitFor();
@@ -101,13 +110,14 @@ async function main() {
     await page.locator("#username").fill("admin");
     await page.locator("#password").fill(fixture.password);
     await page.locator("#password").press("Enter");
-    await page.waitForSelector("#cards [data-card]");
+    await page.waitForSelector("#cards [data-card]", { state: "attached" });
     assert.equal(await page.locator("[data-card]").count(), 4);
     assert.equal((await page.request.get(url + "/api/env/worker-tools")).status(), 409);
     await role("combined");
     assert.equal(await page.locator("[data-card]").count(), 5);
     await checkPlan("Pull and update API + Web + Worker");
     assert.equal(await page.getByRole("button", { name: "Update API + Web + Worker", exact: true }).count(), 1);
+    await show("system");
     await page.locator("#bootTasks > summary").click();
     for (const label of ["开启 Manager 自启", "开启主站自启", "关闭主站自启"]) {
       await page.getByRole("button", { name: label, exact: true }).click();
@@ -117,12 +127,16 @@ async function main() {
     assert.deepEqual([...scheduled], ["manager"]);
     pass("Windows server and Manager boot tasks are independent of the media node");
     const card = page.locator('[data-card="worker"]');
-    const configure = card.getByRole("button", { name: "快速配置" });
+    // Quick setup, GPU test, startup and pairing live on the 处理节点 page.
+    const node = page.locator("#nodeLocal");
+    const configure = node.getByRole("button", { name: "快速配置" });
     const setup = page.getByRole("dialog", { name: "节点快速配置" });
     const key = page.locator("#field-VIDEO_WORKER_TOKEN");
     const reload = setup.getByRole("button", { name: "重新读取" });
-    await card.getByRole("button", { name: "检测 GPU" }).click();
-    await page.locator("#operationSteps").filter({ hasText: /VIDEO_WORKER_TOKEN.*快速配置/ }).waitFor();
+    await show("nodes");
+    await node.getByRole("button", { name: "检测 GPU" }).click();
+    await page.locator("#taskStripText").filter({ hasText: "检测 GPU失败" }).waitFor();
+    await page.locator("#operationSteps").filter({ hasText: /VIDEO_WORKER_TOKEN.*快速配置/ }).waitFor({ state: "attached" });
     await configure.click();
     await key.waitFor();
     await page.emulateMedia({ colorScheme: "dark" });
@@ -156,10 +170,13 @@ async function main() {
     const draft = await key.inputValue();
     await center.getByRole("button", { name: "显示新令牌" }).click();
     assert.equal(await key.getAttribute("type"), "text");
-    await center.locator(":scope > summary").click();
+    // Leaving the configuration page masks a revealed token; the draft stays.
+    await show("nodes");
     await page.waitForFunction(() => document.querySelector("#field-VIDEO_WORKER_TOKEN").type === "password");
-    await center.locator(":scope > summary").click();
+    await show("env");
+    assert.equal(await key.inputValue(), draft);
     await center.getByRole("button", { name: "显示新令牌" }).click();
+    await show("nodes");
     await configure.click();
     await setup.waitFor();
     assert.equal(await key.getAttribute("type"), "password");
@@ -173,13 +190,17 @@ async function main() {
     await page.emulateMedia({ colorScheme: "light" });
     pass("CRLF scripts support quick setup, skipping relative tools and preserving typed paths");
     pass("Closing the configuration center and opening setup mask the shared token. Cancelling a reload keeps the draft");
-    await page.getByRole("button", { name: "主站连接设置" }).click();
+    await show("nodes");
+    await node.getByRole("button", { name: "主站连接设置" }).click();
     await page.locator("#field-VIDEO_WORKER_ORIGINS").waitFor();
     await role("worker");
     await checkPlan("Pull and update Video Worker");
     pass("The Git review dialog targets the correct processes in both node roles");
     assert.equal(await page.locator("[data-card]").count(), 1);
     assert.equal(await page.getByRole("heading", { name: "Database" }).count(), 0);
+    assert.equal(await page.locator('[aria-label="Database"]').isHidden(), true);
+    // The worker role has no publishing credentials page.
+    assert.equal(await page.locator('.side-nav a[data-nav="credentials"]').count(), 0);
     assert.equal(await page.locator("#envFile option").count(), 2);
     assert.equal((await page.request.get(url + "/api/env/worker-tools")).status(), 409);
     pass("Four, five and one service, active-role configuration and no database access on the worker");
@@ -188,8 +209,9 @@ async function main() {
     const restart = card.locator('[data-action="restart"]');
     const summary = page.locator("#operationSummary");
     const startReady = async () => {
-      await page.locator('[data-card="worker"].ok [data-action="restart"]:enabled').waitFor({ timeout: 45000 });
+      await page.locator('[data-card="worker"].ok [data-action="restart"]:enabled').waitFor({ state: "attached", timeout: 45000 });
     };
+    await show("nodes");
     await configure.click();
     await key.waitFor();
     assert.equal(await setup.getByRole("button", { name: "从主站补全工具路径" }).count(), 0);
@@ -273,32 +295,33 @@ async function main() {
     assert.equal((await workerControl(root)).pid, first.pid);
     pass("Apply and save-only recover failed configuration reads without repeating writes or restarts");
     await setup.getByRole("button", { name: "关闭" }).click();
-    await card.getByRole("button", { name: "检测 GPU" }).click();
-    await summary.filter({ hasText: "Vulkan + libplacebo 测试通过" }).waitFor();
+    await node.getByRole("button", { name: "检测 GPU" }).click();
+    await summary.filter({ hasText: "Vulkan + libplacebo 测试通过" }).waitFor({ state: "attached" });
     await startReady();
     assert.ok(first.capabilities.vulkan && first.capabilities.libplacebo);
     assert.ok(!(await page.content()).includes(secret));
     assert.ok(!(await fs.readFile(path.join(root, "logs/service-operation.json"), "utf8")).includes(secret));
-    await card.screenshot({ path: path.join(output, "worker.png") });
-    await card.getByRole("button", { name: "快速连接" }).click();
+    await page.locator("#nodeLocalPanel").screenshot({ path: path.join(output, "worker.png") });
     assert.ok(await page.locator("#linkInviteResult").isHidden());
     await page.locator("#linkInvite").click();
     await page.locator("#linkInviteResult").waitFor();
     assert.equal(await page.locator("#linkForm").count(), 0);
     assert.equal(await page.locator("#linkCode").getAttribute("type"), "password");
     assert.equal((await page.request.get(url + "/api/worker/connections")).status(), 409);
-    await page.locator("#workerLinks summary").click();
+    // Leaving the page clears a revealed pairing code.
+    await show("overview");
     await page.waitForFunction(() => !document.querySelector("#linkCode").value);
+    await show("nodes");
     pass("Masked preview, save and start, private health, real Vulkan probe, no pairing credentials echoed");
     const command = async label => {
-      await card.getByRole("button", { name: label, exact: true }).click();
+      await node.getByRole("button", { name: label, exact: true }).click();
       await confirm.click();
     };
     await command("开启开机自启");
-    await card.getByRole("button", { name: "关闭开机自启", exact: true }).waitFor();
+    await node.getByRole("button", { name: "关闭开机自启", exact: true }).waitFor();
     assert.deepEqual([...scheduled], ["manager", "worker"]);
     await command("关闭开机自启");
-    await card.getByRole("button", { name: "开启开机自启", exact: true }).waitFor();
+    await node.getByRole("button", { name: "开启开机自启", exact: true }).waitFor();
     assert.deepEqual([...scheduled], ["manager"]);
     assert.equal((await workerControl(root)).pid, first.pid);
     pass("Task Scheduler adapter updates the displayed startup state without disturbing the worker");
@@ -309,11 +332,12 @@ async function main() {
       files: [{ field: "video", name: "cut.mp4", size: 1 }] }) });
     assert.equal(reservation.status, 201);
     task = { url: base + "/" + (await reservation.json()).id, headers, method: "DELETE" };
-    await card.getByText(/接收素材/).waitFor();
+    await node.getByText(/接收素材/).waitFor();
     assert.ok(await stop.isDisabled() && await restart.isDisabled());
     await assert.rejects(workerControl(root, "stop"), { statusCode: 409 });
     await fetch(task.url, task); task = undefined;
     await startReady();
+    await show("services");
     await restart.click();
     await confirm.click();
     await page.waitForFunction(pid => !document.querySelector('[data-card="worker"]').textContent.includes(String(pid)), first.pid);
@@ -324,7 +348,8 @@ async function main() {
     await startReady();
     // Start a real primary API with the allowlist produced by the dashboard.
     // It has no media tools and shares no storage directory with the worker.
-    await card.getByRole("button", { name: "主站连接设置" }).click();
+    await show("nodes");
+    await node.getByRole("button", { name: "主站连接设置" }).click();
     const origins = page.locator("#field-VIDEO_WORKER_ORIGINS");
     await origins.waitFor();
     const localOrigins = "https://previous.example.test,http://127.0.0.1:" + port;
@@ -340,7 +365,7 @@ async function main() {
     tunnel.listen(0, "127.0.0.1");
     await once(tunnel, "listening");
     const address = "http://127.0.0.1:" + tunnel.address().port;
-    await card.getByRole("button", { name: "快速连接" }).click();
+    await show("nodes");
     await page.locator("#linkOrigin").fill(address);
     await page.locator("#linkAllow").click();
     const expected = localOrigins + "," + address;
@@ -357,6 +382,7 @@ async function main() {
     vm.runInContext("serviceMap.get('api').healthUrl='http://127.0.0.1:18060/health'", fixture.context);
     const auth = { Authorization: "Bearer " + api.token };
     let pairedId;
+    await show("nodes");
     for (const attempt of [1, 2]) {
       const accepted = page.waitForResponse(r => r.url().endsWith("/api/worker/pair"));
       await command("配对并设为本站默认");
@@ -407,9 +433,9 @@ async function main() {
     await row.getByText("设为默认").click();
     await confirm.click();
     await page.locator("#linkDefault").filter({ hasText: "工作室 GPU" }).waitFor();
-    await links.locator(":scope > summary").click();
+    await show("overview");
     await page.waitForFunction(() => !document.querySelector("#linkCode").value);
-    await links.locator(":scope > summary").click();
+    await show("nodes");
     assert.ok(await page.locator("#linkInviteResult").isHidden());
     await row.getByText("测试连接").click();
     await page.locator("#linkMessage").filter({ hasText: "连接正常" }).waitFor();
@@ -432,8 +458,10 @@ async function main() {
     pass("A one-use code pairs the tunnel separately, tests latency and changes the default without exposing credentials");
     // The test API's token was appended after the original configuration
     // draft. Reload the current version before editing the routing map.
+    await show("env");
     await page.locator("#envReload").click();
     await page.locator("#envReload:enabled").waitFor();
+    await show("nodes");
     await row.getByText("配置直收").click();
     const uploadEndpoint = row.getByLabel("浏览器可直接访问的节点地址");
     const fillDirect = row.getByText("填写直收配置");
@@ -455,10 +483,12 @@ async function main() {
     assert.equal(stored.VIDEO_WORKER_ORIGINS, expected);
     assert.ok(stored.UPLOAD_API_TOKEN === api.token);
     pass("A private control tunnel can use a different browser ingress, preserving credentials and other origins");
-    await page.locator("#envCenter > summary").click();
+    await show("services");
     await startReady();
     await card.screenshot({ path: path.join(output, "combined-worker.png") });
+    await show("system");
     await page.locator(".server-role").screenshot({ path: path.join(output, "role.png") });
+    await show("overview");
     await page.evaluate(() => window.scrollTo(0, 0));
     await page.screenshot({ path: path.join(output, "combined.png"), fullPage: true });
     await page.setViewportSize({ width: 375, height: 860 });
@@ -470,7 +500,9 @@ async function main() {
         && Number(value.match(/\d+/)[0]) > 170;
     });
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await show("services");
     await card.screenshot({ path: path.join(output, "worker-mobile.png") });
+    await show("nodes");
     await links.screenshot({ path: path.join(output, "connections-mobile.png") });
     await page.locator("#linkReset").click();
     await confirm.click();
@@ -485,6 +517,7 @@ async function main() {
     await confirm.click();
     await page.locator("#linkDefault").filter({ hasText: "本机视频节点" }).waitFor();
     assert.equal((await (await fetch(api.url + "/uploads/video-targets", { headers: auth })).json()).workers.defaultId, pairedId);
+    await show("services");
     await stop.click();
     await confirm.click();
     await page.locator('[data-card="worker"] [data-action="start"]:enabled').waitFor();
@@ -497,7 +530,7 @@ async function main() {
     await confirm.click();
     await page.locator('[data-card="worker"] [data-action="start"]:enabled').waitFor();
     await role("primary");
-    await page.getByRole("button", { name: "快速连接" }).click();
+    await show("nodes");
     await page.locator("#linkDefault").filter({ hasText: "本机视频节点" }).waitFor();
     assert.equal(await page.locator("#linkInvite, #linkLocal").count(), 0);
     assert.equal(await card.count(), 0);

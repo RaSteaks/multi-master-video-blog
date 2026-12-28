@@ -358,13 +358,18 @@ changed on disk, typically after a pull, it reports **Restart needed**.
 **Restart Manager** refuses while an operation runs (including CLI and startup
 scripts). It loads the code on disk in a separate Node process, checks that
 login stays enabled and compares the host, port and base path. For a changed
-address, update the proxy and restart from the original launcher. On Windows it starts
-`deployment/windows/manager-service.ps1 restart` in a detached, hidden
-non-interactive PowerShell that outlives the old process. PowerShell checks that the requesting
-PID still owns the port, uses the same Node executable, environment and elevation,
-and writes `logs/manager.restart.log`. The Manager log viewer includes the
-launcher output. If the original Manager is still running after 60 seconds,
-it tries to cancel the Windows launcher. **Copy error log** copies the displayed
+address, update the proxy and restart from the original launcher.
+
+On Windows the dashboard starts the replacement directly with the same Node
+executable, account and environment. The old Manager checks the replacement's
+login and address over a private channel before releasing its port. It exits
+only once the new process confirms it is listening. If the replacement exits
+early, the old Manager keeps or reopens its listener. After 60 seconds it
+cancels a stalled replacement. `npm.cmd run manager:restart` still uses
+`deployment/windows/manager-service.ps1`. Use that command once after updating
+an older Manager whose dashboard restart fails.
+
+**Copy error log** copies the displayed
 failure and recent output from `manager.restart.log` and `manager.err.log`.
 The last timestamped step identifies where the handoff stopped progressing.
 On systemd installations using the journal, the copy includes recent combined

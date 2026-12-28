@@ -5,10 +5,8 @@ function envStyles() {
     #envCenter [hidden], #envSetup [hidden], #envDialog [hidden] { display: none; }
     #envCenter { min-width: 0; overflow-wrap: anywhere; }
     #envCenter summary { cursor: pointer; font-weight: 600; }
-    #envCenter > summary { display: list-item; padding: 15px 16px; font-size: 16px; }
-    #envCenter > summary span { display: inline-block; margin-left: 10px; font: 13px var(--font); color: var(--muted); }
     .env-bar, .env-controls, .env-footer { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; min-width: 0; }
-    .env-bar { border-block: 1px solid var(--line); background: var(--surface-2); padding: 12px 16px; }
+    .env-bar { border-bottom: 1px solid var(--line); border-radius: var(--radius) var(--radius) 0 0; background: var(--surface-2); padding: 12px 16px; }
     #envFile { flex: 0 1 180px; font: 600 14px var(--font); }
     #envSearch { flex: 1 1 160px; max-width: 400px; margin-right: auto; font: 14px var(--font); }
     .env-bar .mode-switch { margin-right: 0; }
@@ -59,7 +57,6 @@ function envStyles() {
     #envDiscover { margin: 10px 0 0; }
     #envSetup #envDiscover { margin: 0 0 12px; }
     @media (max-width: 740px) {
-      #envCenter > summary span { display: block; margin: 4px 0 0 16px; }
       .env-row, .env-version { grid-template-columns: minmax(0, 1fr); }
       .env-bar .button { flex: 1 1 auto; }
       #envFile { flex: 1 1 120px; }
@@ -74,10 +71,9 @@ function envStyles() {
   `;
 }
 
-function envSection(role = "primary", platform = process.platform) {
+function envSection(role = "primary") {
   return `
-    <details id="envCenter" class="panel">
-      <summary>Configuration / 配置<span>环境变量、应用范围和历史版本</span></summary>
+    <section id="envCenter" class="panel" aria-label="配置文件" lang="zh-CN">
       <div class="env-bar">
         <select class="cred-input" id="envFile" aria-label="配置文件">
           ${role === "worker" ? "" : '<option value="api">Upload API</option><option value="cms">Directus CMS</option><option value="web">Frontend Web</option><option value="resources">共享资源</option>'}
@@ -108,7 +104,12 @@ function envSection(role = "primary", platform = process.platform) {
           <button class="button primary" id="envPreview" disabled>预览改动</button>
         </div>
       </div>
-    </details>
+    </section>`;
+}
+
+// Dialogs stay outside the views: a hidden view must not hide a modal.
+function envDialogs(role = "primary", platform = process.platform) {
+  return `
     ${role === "primary" ? "" : `<dialog id="envSetup" class="action-dialog" lang="zh-CN" aria-labelledby="envSetupTitle" data-windows="${platform === "win32"}">
       <header><h2 id="envSetupTitle">节点快速配置</h2><button class="button" id="envClose">关闭</button></header>
       <p class="setup-help">使用节点服务器上的绝对路径。工作目录须与主站媒体目录分开。保存并应用会启动或重启节点。</p>
@@ -171,6 +172,8 @@ function mountEnvironment(convertUnits) {
     el("History").inert = loading;
     if (changes.size) window.addEventListener("beforeunload", warnBeforeLeaving);
     else window.removeEventListener("beforeunload", warnBeforeLeaving);
+    // The sidebar badge and the overview check report unsaved drafts.
+    onEnvDraft(changes.size, Boolean(data?.source.blocked));
   }
   function warnBeforeLeaving(event) {
     event.preventDefault();
@@ -514,8 +517,7 @@ function mountEnvironment(convertUnits) {
     }
   }
   function showCenter() {
-    center.open = true;
-    center.scrollIntoView({ block: "start" });
+    navigate("env", { focus: false });
     el("File").focus({ preventScroll: true });
   }
   if (setup) {
@@ -573,10 +575,9 @@ function mountEnvironment(convertUnits) {
   }
   if (setup) el("Discover").onclick = () => fillWorkerTools(true);
   if (el("Tools")) el("Tools").onclick = () => fillWorkerTools(false);
-  center.ontoggle = () => {
-    if (!center.open) hideWorkerToken();
-    else if (!data && !loading) load();
-  };
+  // The editor loads when its page opens. Leaving the page hides a revealed
+  // worker token; drafts stay so the operator can come back to them.
+  onView("env", () => { if (!data && !loading) load(); }, hideWorkerToken);
   document.addEventListener("click", async event => {
     const target = event.target.closest("[data-configure]");
     if (!target || loading) return;
@@ -626,7 +627,7 @@ function mountEnvironment(convertUnits) {
       if (!addresses.some(value => URL.parse(value)?.origin === origin)) {
         input.value = [...addresses, origin].join(",");
         input.dispatchEvent(new Event("input"));
-        note("已填入节点地址。请预览改动并保存应用，API 重启后返回“视频节点连接”配对。");
+        note("已填入节点地址。请预览改动并保存应用，API 重启后返回“处理节点”页配对。");
       } else if (requestedOrigin) {
         note("地址已在配置中。如尚未生效，请保存改动并重启 API，再刷新连接。");
       }
@@ -665,4 +666,4 @@ function envScript() {
   return "const onEnvOperation = (" + mountEnvironment.toString() + ")(" + convertUnits.toString() + ");";
 }
 
-module.exports = { envStyles, envSection, envScript };
+module.exports = { envStyles, envSection, envDialogs, envScript };

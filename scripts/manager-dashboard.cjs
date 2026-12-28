@@ -14,7 +14,7 @@ const { createWorkerManager } = require("./manager-worker.cjs");
 const { workerSection, workerStyles, workerScript } = require("./manager-worker-ui.cjs");
 const { windowsStartup } = require("./manager-startup.cjs");
 const { conflict, setEnvValues } = require("./manager-env-store.cjs");
-const { envSection, envStyles, envScript } = require("./manager-env-ui.cjs");
+const { envSection, envDialogs, envStyles, envScript } = require("./manager-env-ui.cjs");
 const { createOperationJournal } = require("./service-operations.cjs");
 const { MODE_FILE, readWebMode, writeWebMode } = require("./systemd-web-mode.cjs");
 const { createRepoUpdater, COMMIT_ID, SCHEMA_FILES } = require("./manager-repo.cjs");
@@ -53,7 +53,7 @@ const execFileAsync = require("node:util").promisify(childProcess.execFile);
 const MANAGER_UNIT = managerEnv("MANAGER_SYSTEMD_UNIT", "video-blog-manager.service");
 // --no-block: systemd queues the restart and stops this process (and the client) afterwards.
 const MANAGER_RESTART_COMMAND = ["/usr/bin/systemctl", "--no-block", "restart", MANAGER_UNIT];
-const WINDOWS_MANAGER_SCRIPT = path.join(ROOT, "deployment", "windows", "manager-service.ps1");
+const MANAGER_ENTRY = path.join(ROOT, "scripts", "manager-dashboard.cjs");
 // update-native.sh names each release directory <UTC timestamp>-<12-character commit>.
 const RELEASE_LINK = managerEnv("MANAGER_RELEASE_LINK", "/opt/video-blog/current");
 const POSTGRES_SERVICE_NAME =
@@ -1352,9 +1352,7 @@ async function managerSupervisor() {
     return supervisor;
   }
   if (process.platform === "win32") {
-    const canRestart = fs.existsSync(WINDOWS_MANAGER_SCRIPT);
-    return { kind: "windows-process", script: "deployment/windows/manager-service.ps1", canRestart,
-      reason: canRestart ? undefined : "deployment/windows/manager-service.ps1 is missing." };
+    return { kind: "windows-process", canRestart: true };
   }
   return { kind: "foreground", canRestart: false, reason: "Restart Manager from the terminal that started it." };
 }
@@ -1402,7 +1400,7 @@ async function verifyManagerRestart() {
       if (!next.authEnabled) process.exit(41);
       if (JSON.stringify([next.host, next.port, next.basePath]) !== process.argv[2]) process.exit(42);
     `;
-    await execFileAsync(process.execPath, ["-e", probe, path.join(ROOT, "scripts", "manager-dashboard.cjs"),
+    await execFileAsync(process.execPath, ["-e", probe, MANAGER_ENTRY,
       JSON.stringify([HOST, PORT, MANAGER_BASE_PATH])],
       { cwd: ROOT, timeout: 30000, windowsHide: true });
   } catch (error) {
@@ -1428,51 +1426,76 @@ async function launchManagerRestart() {
   const attempt = managerRestart;
   const release = releaseManagerRestartLock;
   releaseManagerRestartLock = null;
-  let launcher;
   const fail = error => {
     if (managerRestart !== attempt) return;
-    managerRestart = { ...managerRestart, state: "failed", message: "Manager restart failed: " + cleanPowerShellError(error) };
+    managerRestart = { ...attempt, state: "failed", message: "Manager restart failed: " + cleanPowerShellError(error) };
   };
   try {
-    // Either supervisor can kill this process before an exit callback runs.
-    // Drop the disk lock first so the successor never inherits a stale lock.
-    // The pending state still blocks HTTP mutations until this process exits.
+    // A successor must never inherit a stale disk lock. The pending state
+    // still blocks HTTP mutations until the handoff finishes.
     await release();
-    if (systemd) {
-      await execFileAsync("/usr/bin/sudo", ["-n", ...MANAGER_RESTART_COMMAND], { timeout: 15000 });
-    } else {
-      const logFile = path.join(ROOT, "logs", "manager.restart.log");
-      fs.mkdirSync(path.dirname(logFile), { recursive: true });
-      const output = fs.openSync(logFile, "w");
-      try {
-        fs.writeSync(output, "[" + attempt.requestedAt + "] Launching PowerShell for Manager PID " + process.pid + " on port " + PORT + ".\n");
-        // The detached PowerShell outlives this process: it stops Manager, waits for
-        // the port to close and starts the successor, exactly like npm run manager:restart.
-        launcher = childProcess.spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", WINDOWS_MANAGER_SCRIPT,
-          "restart", "-Port", String(PORT), "-ExpectedPid", String(process.pid), "-NodePath", process.execPath],
-          { cwd: ROOT, detached: true, windowsHide: true, stdio: ["ignore", output, output] });
-        launcher.once("error", fail);
-        launcher.once("exit", (code, signal) => {
-          // A successful handoff kills this process before the launcher exits.
-          fail(new Error("Windows launcher exited (" + (code ?? signal) + ") while Manager was still running. Check logs/manager.restart.log."));
-        });
-        launcher.unref();
-      } finally {
-        fs.closeSync(output);
-      }
-    }
+    if (!systemd) return startWindowsSuccessor(attempt, fail);
+    await execFileAsync("/usr/bin/sudo", ["-n", ...MANAGER_RESTART_COMMAND], { timeout: 15000 });
+    setTimeout(() => fail(new Error("Manager is still running after 60 s. Check the Manager unit journal.")), 60000).unref();
   } catch (error) {
     fail(error);
-    return;
   }
-  setTimeout(() => {
+}
+
+function startWindowsSuccessor(attempt, fail) {
+  const dir = path.join(ROOT, "logs");
+  fs.mkdirSync(dir, { recursive: true });
+  const log = path.join(dir, "manager.restart.log");
+  fs.writeFileSync(log, "[" + attempt.requestedAt + "] Manager PID " + process.pid + " starting Node successor on port " + PORT + ".\n");
+  // Keep the successor independent of the old console and its lifetime.
+  // Append so a failed launch cannot truncate the running Manager's logs.
+  const handles = [];
+  let child;
+  try {
+    for (const stream of ["out", "err"]) handles.push(fs.openSync(path.join(dir, "manager." + stream + ".log"), "a", 0o600));
+    child = childProcess.spawn(process.execPath, [MANAGER_ENTRY, "--restart-successor"], {
+      cwd: ROOT, detached: true, windowsHide: true, stdio: ["ignore", ...handles, "ipc"]
+    });
+  } finally {
+    for (const fd of handles) fs.closeSync(fd);
+  }
+
+  let released = false;
+  function cancel(error) {
     if (managerRestart !== attempt) return;
-    if (!launcher) return fail(new Error("Manager is still running after 60 s. Check the Manager unit journal."));
-    // A stalled launcher must not resume and stop this PID after a retry.
-    const stopped = launcher.kill();
-    fail(new Error("Manager is still running after 60 s. Windows launcher " +
-      (stopped ? "was cancelled." : "could not be confirmed stopped.") + " Check logs/manager.restart.log."));
-  }, 60000).unref();
+    clearTimeout(deadline);
+    fail(error);
+    if (child.pid) child.kill();
+  }
+  const deadline = setTimeout(() => cancel(new Error("Node successor timed out after 60 s. Check logs/manager.restart.log and logs/manager.err.log.")), 60000);
+  deadline.unref();
+  child.once("error", cancel);
+  child.once("exit", (code, signal) => {
+    clearTimeout(deadline);
+    fail(new Error("Node successor exited (" + (code ?? signal) + ") before taking over. Check logs/manager.err.log."));
+    // Wait for process exit before rebinding, including on timeout.
+    if (released) server.listen(PORT, HOST);
+  });
+  child.on("message", message => {
+    if (managerRestart !== attempt) return;
+    if (released && message === "listening") {
+      clearTimeout(deadline);
+      process.exit(0);
+      return;
+    }
+    // This is a private parent/child channel. Recheck the actual successor
+    // after preflight, before giving up the only management listener.
+    if (released || message?.state !== "ready" || !message.authEnabled ||
+        message.host !== HOST || message.port !== PORT || message.basePath !== MANAGER_BASE_PATH) {
+      return cancel(new Error("Node successor did not confirm Manager login and address."));
+    }
+    if (server.address()?.port !== PORT) return cancel(new Error("Manager no longer owns port " + PORT + "."));
+    released = true;
+    server.close(() => {
+      if (managerRestart === attempt) child.send("listen", error => { if (error) cancel(error); });
+    });
+    server.closeAllConnections();
+  });
 }
 
 async function allStatus() {
@@ -2886,7 +2909,7 @@ server.on("error", (error) => {
   throw error;
 });
 
-if (require.main === module) server.listen(PORT, HOST, () => {
+function onManagerListening() {
   eventLoopMonitor = require("node:perf_hooks").monitorEventLoopDelay({ resolution: 20 });
   eventLoopMonitor.enable();
   console.log(`Service Manager listening on http://${HOST}:${PORT}`);
@@ -2896,7 +2919,25 @@ if (require.main === module) server.listen(PORT, HOST, () => {
   console.log(
     `Service Manager auth: ${MANAGER_AUTH_ENABLED ? `enabled for ${MANAGER_AUTH_USERNAME}` : "not configured; HTTP access disabled"}`
   );
-});
+}
+
+if (require.main === module) {
+  if (process.argv[2] === "--restart-successor") {
+    const log = path.join(ROOT, "logs", "manager.restart.log");
+    const record = message => fs.appendFileSync(log, "[" + new Date().toISOString() + "] Node PID " + process.pid + " " + message + "\n");
+    record("loaded. Waiting for the old Manager to release the port.");
+    process.once("message", message => {
+      if (message !== "listen") return process.exit(1);
+      record("binding port " + PORT + ".");
+      server.listen(PORT, HOST, () => {
+        onManagerListening();
+        record("listening on port " + PORT + ".");
+        process.send("listening", () => { if (process.connected) process.disconnect(); });
+      });
+    });
+    process.send({ state: "ready", authEnabled: MANAGER_AUTH_ENABLED, host: HOST, port: PORT, basePath: MANAGER_BASE_PATH });
+  } else server.listen(PORT, HOST, onManagerListening);
+}
 
 module.exports = {
   server, html, withOperation, handleAction, handleStackAction, requireService,
@@ -2911,8 +2952,8 @@ snapshotLoadedCode();
 function managerStyles() {
   return String.raw`
     /* Service Manager — status-first console.
-       One question answered first: is the stack running normally?
-       Overview banner -> per-service cards -> live output -> records. */
+       A sidebar groups every feature into pages. The overview answers two
+       questions first: is the stack running, and does anything need me? */
     :root {
       color-scheme: light dark;
       --bg: #f3f4f7;
@@ -3015,18 +3056,141 @@ function managerStyles() {
     @keyframes slide { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
 
     .app {
-      width: min(1480px, 100%);
-      margin: 0 auto;
-      padding: 24px 20px 40px;
       display: grid;
-      gap: 20px;
+      grid-template-columns: 232px minmax(0, 1fr);
+      min-height: 100vh;
+      min-height: 100dvh;
     }
     .app > * { min-width: 0; }
-
-    /* Top bar */
-    .topbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-    .brand { flex: 1 1 auto; min-width: 0; }
     h1 { font-size: 24px; line-height: 1.2; font-weight: 700; letter-spacing: -.01em; }
+    .sr-only { position: absolute; width: 1px; height: 1px; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    a { color: var(--accent); text-underline-offset: 3px; }
+
+    /* Sidebar: four labelled groups. Badges carry state as text and tone. */
+    .sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      height: 100dvh;
+      overflow-y: auto;
+      overscroll-behavior: contain;
+      display: flex;
+      flex-direction: column;
+      padding: 18px 12px 14px;
+      border-right: 1px solid var(--line);
+      background: var(--surface);
+    }
+    .side-brand { padding: 2px 10px 14px; border-bottom: 1px solid var(--line); }
+    .side-title { font-size: 15px; font-weight: 700; }
+    .side-host { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+    .side-host:empty { display: none; }
+    .role-chip {
+      display: inline-flex;
+      align-items: center;
+      min-height: 22px;
+      margin-top: 8px;
+      padding: 0 9px;
+      border: 1px solid var(--line-strong);
+      border-radius: 999px;
+      color: var(--text);
+      font-size: 12px;
+      text-decoration: none;
+    }
+    .role-chip:hover { border-color: var(--muted); }
+    .side-nav { display: grid; gap: 2px; padding-top: 8px; }
+    .nav-section { display: grid; gap: 2px; }
+    .nav-group { padding: 14px 10px 4px; color: var(--muted); font-size: 12px; }
+    .side-nav a {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-height: 36px;
+      padding: 0 8px 0 10px;
+      border-radius: var(--radius-sm);
+      color: var(--text);
+      font-size: 14px;
+      text-decoration: none;
+    }
+    .side-nav a:hover { background: var(--surface-2); }
+    .side-nav a[aria-current="page"] { background: color-mix(in srgb, var(--accent) 15%, transparent); font-weight: 650; }
+    .nav-label { flex: 1 1 auto; min-width: 0; }
+    .nav-badge {
+      flex: none;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      min-width: 22px;
+      height: 20px;
+      padding: 0 7px;
+      border: 1px solid var(--line-strong);
+      border-radius: 999px;
+      color: var(--muted);
+      font-size: 12px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+    }
+    .nav-badge[data-tone="ok"] { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-line); }
+    .nav-badge[data-tone="warn"] { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-line); }
+    .nav-badge[data-tone="bad"] { color: var(--bad); background: var(--bad-bg); border-color: var(--bad-line); }
+    .nav-badge[data-tone="accent"], .nav-badge[data-tone="running"] {
+      color: var(--accent);
+      background: color-mix(in srgb, var(--accent) 14%, transparent);
+      border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    }
+    .nav-badge[data-tone="running"]::before, .strip-dot {
+      content: "";
+      flex: none;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: currentColor;
+      animation: beat 1.4s ease-out infinite;
+    }
+    @keyframes beat {
+      0% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 55%, transparent); }
+      70%, 100% { box-shadow: 0 0 0 5px transparent; }
+    }
+    .side-foot { display: grid; gap: 10px; margin-top: auto; padding: 14px 4px 0; border-top: 1px solid var(--line); }
+    .side-foot .sync { justify-self: start; max-width: 100%; }
+    .side-actions { display: flex; gap: 8px; }
+    .side-actions .button { flex: 1 1 0; }
+    .mobile-bar, .nav-scrim { display: none; }
+
+    /* Pages */
+    .content { display: grid; gap: 18px; align-content: start; padding: 24px 28px 48px; }
+    .view { display: grid; gap: 18px; align-content: start; width: min(100%, 1320px); min-width: 0; }
+    .view > * { min-width: 0; }
+    .view-head { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: 10px 20px; }
+    .view-head h1 { font-size: 22px; font-weight: 700; }
+    .view-head h1:focus { outline: none; }
+    .view-head p { margin-top: 4px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+    .view-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .check-time { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+    .narrow { width: min(100%, 760px); }
+    .panel-link { margin-left: auto; font-size: 13px; font-weight: 600; text-decoration: none; white-space: nowrap; }
+    .panel-link:hover { text-decoration: underline; }
+
+    /* Shown on pages without the task card while work runs or after it failed. */
+    .task-strip {
+      position: sticky;
+      top: 10px;
+      z-index: 5;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: min(100%, 1320px);
+      padding: 9px 14px;
+      border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+      border-radius: var(--radius-sm);
+      background: color-mix(in srgb, var(--accent) 10%, var(--surface));
+      color: var(--accent);
+      box-shadow: 0 6px 18px -12px rgba(20, 24, 33, .5);
+    }
+    .task-strip[data-tone="bad"] { border-color: var(--bad-line); background: var(--bad-bg); color: var(--bad); }
+    .task-strip[data-tone="bad"] .strip-dot { animation: none; border-radius: 1px; }
+    .task-strip p { flex: 1 1 auto; min-width: 0; color: var(--text); font-size: 13px; overflow-wrap: anywhere; }
+    .task-strip a { font-size: 13px; font-weight: 650; white-space: nowrap; color: inherit; }
     .sync {
       display: inline-flex;
       align-items: center;
@@ -3086,8 +3250,8 @@ function managerStyles() {
       --tone-line: var(--idle-line);
       display: grid;
       grid-template-columns: minmax(0, 1fr) auto;
-      gap: 18px 24px;
-      padding: 20px;
+      gap: 14px 24px;
+      padding: 14px 18px;
       border: 1px solid var(--tone-line);
       border-radius: var(--radius);
       background: var(--tone-bg);
@@ -3095,58 +3259,124 @@ function managerStyles() {
     .overview[data-tone="ok"] { --tone: var(--ok); --tone-bg: var(--ok-bg); --tone-line: var(--ok-line); }
     .overview[data-tone="warn"] { --tone: var(--warn); --tone-bg: var(--warn-bg); --tone-line: var(--warn-line); }
     .overview[data-tone="bad"] { --tone: var(--bad); --tone-bg: var(--bad-bg); --tone-line: var(--bad-line); }
-    /* Guard and help text must not widen the counts column and squeeze the title. */
-    .overview > p { grid-column: 1 / -1; }
-    .overview-main { display: flex; align-items: center; gap: 16px; min-width: 0; }
+    .overview-main { display: flex; align-items: center; gap: 14px; min-width: 0; }
     .overview-icon {
       flex: none;
       display: grid;
       place-items: center;
-      width: 48px;
-      height: 48px;
+      width: 40px;
+      height: 40px;
       border-radius: 50%;
       background: var(--tone);
       color: var(--bg);
     }
-    .overview-icon svg { width: 26px; height: 26px; display: block; }
+    .overview-icon svg { width: 22px; height: 22px; display: block; }
     .overview-text { min-width: 0; }
-    .overview-text h2 { font-size: 20px; line-height: 1.25; font-weight: 700; color: var(--tone); }
+    .overview-text h2 { font-size: 17px; line-height: 1.3; font-weight: 700; color: var(--tone); }
     .overview-text p { margin-top: 2px; color: var(--text); overflow-wrap: anywhere; }
     .counts { display: flex; gap: 8px; align-self: center; }
     .count {
-      min-width: 92px;
-      padding: 8px 12px;
+      min-width: 86px;
+      padding: 6px 12px;
       border: 1px solid var(--tone-line);
       border-radius: var(--radius-sm);
       background: color-mix(in srgb, var(--surface) 70%, transparent);
     }
     .count dt { color: var(--muted); font-size: 12px; }
-    .count dd { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.3; }
+    .count dd { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.3; }
     .count.ok dd { color: var(--ok); }
     .count.alert dd { color: var(--bad); }
-    .tally { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; }
-    .tally-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: 8px;
-      min-height: 32px;
-      padding: 0 12px 0 10px;
-      border: 1px solid var(--line);
-      border-radius: 999px;
-      background: var(--surface);
-      color: var(--text);
-      font: 500 13px/1 var(--font);
-      cursor: pointer;
+    /* Overview: the service table manages, the check list reports. */
+    .ov-grid { display: grid; gap: 18px; align-items: start; }
+    .ov-side { display: grid; gap: 18px; align-content: start; min-width: 0; }
+    .ov-side > * { min-width: 0; }
+    @media (min-width: 900px) and (max-width: 1359px) {
+      .ov-side { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
     }
-    .tally-chip:hover:not(:disabled) { border-color: var(--muted); }
-    .tally-chip i { width: 9px; height: 9px; border-radius: 50%; background: var(--idle); flex: none; }
-    .tally-chip.ok i { background: var(--ok); }
-    .tally-chip.warn i { background: var(--warn); }
-    .tally-chip.off i { background: var(--bad); }
-    .tally-chip em { font-style: normal; color: var(--muted); font-size: 12px; }
-    .stack-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; padding-top: 14px; border-top: 1px solid var(--tone-line); align-items: center; }
+    @media (min-width: 1360px) {
+      .ov-grid { grid-template-columns: minmax(0, 1.65fr) minmax(330px, 1fr); }
+    }
+    .table-wrap { overflow-x: auto; }
+    .svc-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .svc-table th { padding: 7px 12px; border-bottom: 1px solid var(--line); background: var(--surface-2); color: var(--muted); font-size: 12px; font-weight: 600; text-align: left; white-space: nowrap; }
+    .svc-table td { padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+    .svc-table th:first-child, .svc-table td:first-child { padding-left: 16px; }
+    .svc-table th:last-child, .svc-table td:last-child { padding-right: 16px; text-align: right; }
+    .svc-table tbody tr:last-child td { border-bottom: 0; }
+    .svc-table tr.has-issue td { border-bottom: 0; padding-bottom: 2px; }
+    .svc-name { display: flex; align-items: flex-start; gap: 9px; min-width: 0; }
+    .svc-name::before { content: ""; flex: none; width: 8px; height: 8px; margin-top: 6px; border-radius: 50%; background: var(--idle); }
+    .svc-row.ok .svc-name::before { background: var(--ok); }
+    .svc-row.warn .svc-name::before { background: var(--warn); border-radius: 2px; transform: rotate(45deg); }
+    .svc-row.off .svc-name::before { background: var(--bad); border-radius: 1px; }
+    .svc-name a { color: var(--text); font-size: 14px; font-weight: 650; text-decoration: none; }
+    .svc-name a:hover { text-decoration: underline; }
+    .svc-name small { display: block; color: var(--muted); font-size: 12px; }
+    .svc-row.ok .svc-state { color: var(--ok); }
+    .svc-row.warn .svc-state { color: var(--warn); }
+    .svc-row.off .svc-state { color: var(--bad); }
+    .svc-state { font-weight: 650; }
+    .svc-table .num { font-family: var(--mono); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .row-ops { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+    .row-ops .button { min-height: 28px; padding: 0 9px; font-size: 12px; }
+    .svc-table .svc-issue-row td { padding-top: 0; text-align: left; }
+    .svc-issue-row p { margin-left: 17px; color: var(--bad); font-size: 12.5px; overflow-wrap: anywhere; }
+    .svc-issue-row.warn p { color: var(--warn); }
+    .svc-empty { color: var(--muted); }
+    .stack-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 12px 16px 0; border-top: 1px solid var(--line); }
     .stack-actions .label { color: var(--muted); font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; margin-right: 4px; }
-    .server-role { display: flex; flex-wrap: wrap; gap: 12px 20px; align-items: center; justify-content: space-between; padding: 14px 18px; }
+    .stack-warning { margin: 10px 16px 0; }
+    .stack-help { padding: 8px 16px 14px; }
+
+    .check-list { list-style: none; margin: 0; padding: 0; }
+    .check {
+      display: grid;
+      grid-template-columns: 18px 78px minmax(0, 1fr) auto;
+      align-items: center;
+      gap: 10px;
+      min-height: 42px;
+      padding: 8px 16px;
+      border-top: 1px solid var(--line);
+      font-size: 13px;
+    }
+    .check:first-child { border-top: 0; }
+    .check-icon { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; border: 1px solid var(--idle-line); background: var(--idle-bg); color: var(--idle); }
+    .check-icon svg { width: 11px; height: 11px; display: block; }
+    .check[data-tone="ok"] .check-icon { border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok); }
+    .check[data-tone="warn"] .check-icon { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn); }
+    .check[data-tone="bad"] .check-icon { border-color: var(--bad-line); background: var(--bad-bg); color: var(--bad); }
+    .check[data-tone="running"] .check-icon { border-color: color-mix(in srgb, var(--accent) 45%, transparent); color: var(--accent); }
+    .check[data-tone="running"] .check-icon svg { animation: spin 1s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    .check[data-tone="warn"] { background: color-mix(in srgb, var(--warn-bg) 55%, transparent); }
+    .check[data-tone="bad"] { background: color-mix(in srgb, var(--bad-bg) 55%, transparent); }
+    .check-name { color: var(--text); font-weight: 650; text-decoration: none; }
+    .check-name:hover { text-decoration: underline; }
+    .check[data-tone="warn"] .check-name { color: var(--warn); }
+    .check[data-tone="bad"] .check-name { color: var(--bad); }
+    .check-text { min-width: 0; color: var(--muted); overflow-wrap: anywhere; }
+    .check[data-tone="warn"] .check-text, .check[data-tone="bad"] .check-text { color: var(--text); }
+    .check-end { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .check-end a { font-weight: 650; text-decoration: none; }
+    .check-end a:hover { text-decoration: underline; }
+
+    .tasks-grid, .updates-grid, .system-grid, .system-side { display: grid; gap: 18px; align-items: start; }
+    .tasks-grid > *, .updates-grid > *, .system-grid > *, .system-side > * { min-width: 0; }
+    @media (min-width: 1180px) {
+      .tasks-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+      .updates-grid { grid-template-columns: minmax(0, 1.5fr) minmax(280px, 1fr); }
+      .system-grid { grid-template-columns: minmax(0, 1.3fr) minmax(300px, 1fr); }
+    }
+    .media-jobs { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+    .media-jobs li { display: grid; gap: 2px; padding-bottom: 10px; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+    .media-jobs li:last-child { padding-bottom: 0; border-bottom: 0; }
+    .media-jobs strong { font-size: 13px; }
+    .media-jobs code { margin-right: 6px; }
+    .media-jobs span { color: var(--muted); font-size: 12.5px; }
+    .node-local { display: grid; gap: 14px; }
+    .node-badge:empty { display: none; }
+    #nodeLocalPanel .panel-head .badge { margin-left: auto; }
+    .server-role { display: grid; gap: 12px; padding: 14px 18px; }
     .server-role h2 { font-size: 15px; }
     .server-role .mode-switch { margin: 0; }
     .server-role p { color: var(--muted); font-size: 13px; }
@@ -3201,52 +3431,6 @@ function managerStyles() {
     .command-reference[open] > summary { margin-bottom: 8px; }
     .command-reference .ledger, .command-reference .service-help { margin-bottom: 8px; }
 
-    /* Console: health, services and output lead the left column. The rail keeps
-       the current task, incoming updates and the controller beside them. */
-    .console { display: grid; gap: 20px; }
-    .console > * { min-width: 0; }
-    .side { display: grid; gap: 14px; align-content: start; min-width: 0; }
-    .side .svc-ops .button { flex: 1 1 auto; }
-    /* Without the rail, the repository and Manager panels pair up rather than stretch. */
-    @media (min-width: 900px) and (max-width: 1199px) {
-      .side { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); }
-    }
-    @media (min-width: 1200px) {
-      .console {
-        grid-template-columns: minmax(0, 1fr) 380px;
-        grid-template-rows: auto auto 1fr;
-        grid-template-areas: "overview ." "services ." "logs .";
-        align-items: start;
-      }
-      .overview { grid-area: overview; }
-      .services { grid-area: services; }
-      .log-panel { grid-area: logs; }
-      /* Rail items span every row, so a tall task card never stretches the overview
-         row. The rest of the rail starts below the card, whose height the page
-         script publishes. */
-      .activity, .side { grid-column: 2; grid-row: 1 / -1; }
-      .side { margin-top: calc(var(--activity-height, 0px) + 14px); }
-    }
-    @media (min-width: 1200px) and (min-height: 640px) {
-      /* A long failure report must scroll away to expose Retry update below it. */
-      .activity:not(.update-pending) { position: sticky; top: 16px; z-index: 2; box-shadow: 0 6px 18px -10px rgba(20, 24, 33, .35); }
-    }
-
-    /* Settings change rarely, so they follow the console after a wider break. */
-    .settings { margin-top: 12px; }
-    .settings-grid { display: grid; gap: 14px; align-items: start; }
-    @media (min-width: 900px) {
-      .settings-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .settings-grid > :first-child { grid-row: span 2; }
-    }
-    @media (min-width: 1200px) {
-      .settings-grid { grid-template-columns: minmax(0, 5fr) minmax(0, 4fr) minmax(0, 3fr); }
-      .settings-grid > :first-child { grid-row: auto; }
-    }
-
-    /* Sections */
-    .section-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 10px; }
-    .section-head h2 { font-size: 15px; font-weight: 700; }
     .section-note { color: var(--muted); font-size: 12.5px; }
 
     /* Service cards */
@@ -3329,7 +3513,7 @@ function managerStyles() {
     /* Panels */
     .panel { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); min-width: 0; }
     .panel-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 16px; border-bottom: 1px solid var(--line); }
-    .panel-head h3 { font-size: 14px; font-weight: 700; }
+    .panel-head h2, .panel-head h3 { font-size: 14px; font-weight: 700; }
     .panel-head .path-chip { margin-left: auto; font-family: var(--mono); font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
     .panel-body { padding: 16px; }
     .panel-head .badge { margin-left: auto; }
@@ -3359,7 +3543,7 @@ function managerStyles() {
     /* Live output */
     .log-panel { overflow: hidden; }
     .log-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 14px; border-bottom: 1px solid var(--line); }
-    .log-head h3 { font-size: 14px; font-weight: 700; }
+    .log-head h2, .log-head h3 { font-size: 14px; font-weight: 700; }
     .live-state { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; font-weight: 600; }
     .live-state-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--idle); }
     .live-state.live { color: var(--ok); }
@@ -3396,7 +3580,8 @@ function managerStyles() {
     .rec-controls > .button { min-height: 30px; }
 
     .log {
-      height: 340px;
+      height: max(340px, calc(100vh - 300px));
+      height: max(340px, calc(100dvh - 300px));
       overflow: auto;
       background: #0b0e13;
       color: #d6dce6;
@@ -3532,16 +3717,58 @@ function managerStyles() {
     }
     .toast.show { opacity: 1; transform: translate(-50%, 0); }
 
-    @media (max-width: 900px) {
+    /* Below 900px the sidebar becomes a drawer behind a menu button. */
+    @media (max-width: 899px) {
+      .app { grid-template-columns: minmax(0, 1fr); }
+      .mobile-bar {
+        position: sticky;
+        top: 0;
+        z-index: 15;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 8px 14px;
+        border-bottom: 1px solid var(--line);
+        background: var(--surface);
+      }
+      .mobile-title { flex: 1 1 auto; min-width: 0; font-size: 15px; font-weight: 700; }
+      .sidebar {
+        position: fixed;
+        inset: 0 auto 0 0;
+        z-index: 25;
+        width: min(300px, 86vw);
+        visibility: hidden;
+        transform: translateX(-100%);
+        transition: transform .22s cubic-bezier(.2, .8, .2, 1), visibility 0s linear .22s;
+      }
+      .app[data-nav-open="true"] .sidebar { visibility: visible; transform: none; transition: transform .22s cubic-bezier(.2, .8, .2, 1); box-shadow: 0 24px 60px rgba(0, 0, 0, .3); }
+      .app[data-nav-open="true"] .nav-scrim:not([hidden]) { display: block; position: fixed; inset: 0; z-index: 24; background: rgba(10, 12, 18, .55); }
+      .content { padding: 16px 14px 40px; }
+      .task-strip { top: 62px; }
       .overview { grid-template-columns: minmax(0, 1fr); }
       .counts { flex-wrap: wrap; }
     }
+    @media (max-width: 699px) {
+      .svc-table thead { display: none; }
+      .svc-table, .svc-table tbody { display: block; }
+      .svc-table tr.svc-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+      .svc-table tr.svc-row.has-issue { border-bottom: 0; padding-bottom: 2px; }
+      .svc-table tr.svc-row td { display: block; padding: 0; border: 0; text-align: left; }
+      .svc-table tr.svc-row td:first-child { padding-left: 0; }
+      .svc-table tr.svc-row td.row-ops-cell { grid-column: 1 / -1; padding: 6px 0 0; text-align: left; }
+      .svc-table tr.svc-row td.endpoint { grid-column: 1; padding-left: 17px; color: var(--muted); }
+      .svc-table tr.svc-row td.metric { grid-column: 2; grid-row: 1; text-align: right; }
+      .svc-table tr.svc-issue-row { display: block; padding: 0 14px 10px; border-bottom: 1px solid var(--line); }
+      .svc-table tr.svc-issue-row td { display: block; padding: 0; }
+      .row-ops { justify-content: flex-start; padding-left: 17px; }
+      .check { grid-template-columns: 18px minmax(0, 1fr) auto; }
+      .check-text { grid-column: 2 / -1; grid-row: 2; }
+    }
     @media (max-width: 560px) {
-      .app { padding: 16px 12px 32px; gap: 16px; }
       h1 { font-size: 21px; }
-      .overview { padding: 16px; }
-      .overview-icon { width: 40px; height: 40px; }
-      .overview-text h2 { font-size: 17px; }
+      .overview { padding: 14px; }
+      .overview-icon { width: 36px; height: 36px; }
+      .overview-text h2 { font-size: 16px; }
       .count { flex: 1 1 0; min-width: 0; }
       .stack-actions .button { flex: 1 1 calc(50% - 8px); }
       .stack-actions .label { flex-basis: 100%; }
@@ -3556,7 +3783,8 @@ function managerStyles() {
       .log-paths { margin-left: 0; }
     }
     @media (pointer: coarse) {
-      .button, .chan-tab, .tally-chip, .cred-input, .repo-log, .dlg-choices label { min-height: 42px; }
+      .button, .chan-tab, .cred-input, .repo-log, .dlg-choices label, .side-nav a { min-height: 42px; }
+      .row-ops .button { min-height: 42px; }
     }
     @media (prefers-reduced-motion: reduce) {
       *, *::before, *::after {
@@ -3578,6 +3806,11 @@ function html(csrfToken = "") {
     worker: "仅处理视频任务，不启动网站和数据库。",
     combined: "本机运行完整博客，同时接收视频处理任务。"
   };
+  // Sidebar groups. Each link carries a status badge that the page script fills.
+  const navGroup = (title, items) => '<div class="nav-section" role="group" aria-labelledby="nav-group-' + items[0][0] + '">'
+    + '<p class="nav-group" id="nav-group-' + items[0][0] + '">' + title + '</p>'
+    + items.map(([id, label]) => '<a href="#' + id + '" data-nav="' + id + '"><span class="nav-label">' + label + '</span>'
+      + '<span class="nav-badge" data-badge="' + id + '" hidden></span></a>').join("") + '</div>';
   return String.raw`<!doctype html>
 <html lang="en">
 <head>
@@ -3589,29 +3822,54 @@ function html(csrfToken = "") {
 </head>
 <body>
   <div class="progress" aria-hidden="true"></div>
-  <main id="managerApp" class="app" aria-busy="false">
-    <header class="topbar">
-      <div class="brand">
-        <h1>Service Manager</h1>
-      </div>
-      <div class="sync" id="syncState" data-state="connecting" role="status" aria-live="polite">
-        <span class="sync-dot" aria-hidden="true"></span>
-        <span id="syncText">Connecting...</span>
-      </div>
-      <button class="button" type="button" id="refreshButton">Refresh</button>
-      <button class="button" type="button" id="logoutButton" lang="zh-CN">退出登录</button>
+  <div id="managerApp" class="app" aria-busy="false">
+    <header class="mobile-bar" lang="zh-CN">
+      <button class="button nav-toggle" type="button" id="navToggle" aria-expanded="false" aria-controls="sidebar">菜单</button>
+      <p class="mobile-title" id="mobileTitle">总览</p>
+      <span class="nav-badge" id="mobileBadge" hidden></span>
     </header>
-
-    <section class="panel server-role" aria-labelledby="roleTitle" lang="zh-CN">
-      <div><h2 id="roleTitle">服务器角色</h2><p id="roleNote">${help[serverRole]}</p></div>
-      <div class="mode-switch" role="group" aria-label="服务器角色">
-        ${Object.entries(roleNames).map(([id, label]) => '<button class="button" type="button" disabled data-role="' + id
-          + '" aria-pressed="' + (serverRole === id) + '">' + label + '</button>').join("")}
+    <div class="nav-scrim" id="navScrim" hidden></div>
+    <aside class="sidebar" id="sidebar" lang="zh-CN">
+      <div class="side-brand">
+        <p class="side-title" lang="en">Service Manager</p>
+        <p class="side-host" id="sideHost"></p>
+        <a class="role-chip" href="#system" aria-label="服务器角色：${roleNames[serverRole]}">${roleNames[serverRole]}</a>
       </div>
-    </section>
+      <nav class="side-nav" aria-label="Manager 导航">
+        <a href="#overview" data-nav="overview"><span class="nav-label">总览</span><span class="nav-badge" data-badge="overview" hidden></span></a>
+        ${navGroup("运行", [["services", "服务"], ["tasks", "任务"], ["logs", "日志"]])}
+        ${navGroup("视频处理", [["nodes", "处理节点"]])}
+        ${navGroup("维护", [["updates", "代码更新"], ["env", "环境变量"], ...(nodeOnly ? [] : [["credentials", "发布凭据"]]), ["backup", "备份迁移"]])}
+        ${navGroup("系统", [["system", "Manager"]])}
+      </nav>
+      <div class="side-foot">
+        <div class="sync" id="syncState" data-state="connecting" role="status" aria-live="polite" lang="en">
+          <span class="sync-dot" aria-hidden="true"></span>
+          <span id="syncText">Connecting...</span>
+        </div>
+        <div class="side-actions">
+          <button class="button" type="button" id="refreshButton">刷新</button>
+          <button class="button" type="button" id="logoutButton">退出登录</button>
+        </div>
+      </div>
+    </aside>
 
-    <div class="console">
-      <section class="overview" id="overview" data-tone="pending" aria-labelledby="overviewTitle">
+    <main class="content" id="content">
+      <div class="task-strip" id="taskStrip" data-tone="running" lang="zh-CN" hidden>
+        <span class="strip-dot" aria-hidden="true"></span>
+        <p id="taskStripText"></p>
+        <a href="#tasks">查看任务</a>
+      </div>
+
+      <section class="view" data-view="overview" aria-labelledby="view-overview">
+        <header class="view-head" lang="zh-CN">
+          <div><h1 id="view-overview" tabindex="-1">总览</h1><p>${roleNames[serverRole]} · 服务每 2 秒同步一次</p></div>
+          <div class="view-actions">
+            <span class="check-time" id="checkTime">尚未执行全部检查</span>
+            <button class="button" type="button" id="checkAll" aria-describedby="checkTime">全部检查</button>
+          </div>
+        </header>
+        <section class="overview" id="healthBanner" data-tone="pending" aria-labelledby="overviewTitle">
         <div class="overview-main">
           <span class="overview-icon" id="overviewIcon" aria-hidden="true"></span>
           <div class="overview-text">
@@ -3624,20 +3882,40 @@ function html(csrfToken = "") {
           <div class="count" id="sumHealthy"><dt>Healthy</dt><dd class="record-value">—</dd></div>
           <div class="count" id="sumStopped"><dt>Stopped</dt><dd class="record-value">—</dd></div>
         </dl>
-        <div class="tally" id="tally" aria-label="Service status — select to jump to its card"></div>
-        <div class="stack-actions" role="group" aria-label="Full stack controls">
-          <span class="label">Whole stack</span>
-          <button class="button primary" type="button" data-stack="start-all">Start all</button>
-          <button class="button warn" type="button" data-stack="restart-all">Restart all</button>
-          <button class="button danger" type="button" data-stack="stop-all">Stop all</button>
-          ${systemd ? "" : '<button class="button" type="button" data-stack="refresh-app">Update ' + appNames() + '</button>'}
-        </div>
-        <p class="dlg-warning" data-launch-block hidden></p>
-        <p class="service-help">${nodeOnly ? "Node mode manages Video Worker only. Finish active jobs before updating." :
-          "Start order · " + (hasNode ? "PostgreSQL → CMS → Worker → API → Web" : "PostgreSQL → CMS → API → Web") +
-          ". Stop in reverse order. " + (systemd ? "Units are managed by systemd." : "Restart reuses the current Web build. Update installs dependencies and rebuilds Production Web.")}</p>
-      </section>
-
+        </section>
+        <div class="ov-grid">
+          <section class="panel ov-services" aria-labelledby="serviceTableTitle">
+            <header class="panel-head" lang="zh-CN">
+              <h2 id="serviceTableTitle">服务</h2>
+              <span class="section-note" id="serviceTableNote"></span>
+              <a class="panel-link" href="#services">全部服务卡片</a>
+            </header>
+            <div class="table-wrap">
+              <table class="svc-table" lang="zh-CN">
+                <thead><tr><th scope="col">服务</th><th scope="col">端点</th><th scope="col">指标</th><th scope="col"><span class="sr-only">操作</span></th></tr></thead>
+                <tbody id="serviceRows"><tr><td colspan="4" class="svc-empty">正在读取服务状态…</td></tr></tbody>
+              </table>
+            </div>
+            <div class="stack-actions" role="group" aria-label="Full stack controls">
+              <span class="label">Whole stack</span>
+              <button class="button primary" type="button" data-stack="start-all">Start all</button>
+              <button class="button warn" type="button" data-stack="restart-all">Restart all</button>
+              <button class="button danger" type="button" data-stack="stop-all">Stop all</button>
+            </div>
+            <p class="dlg-warning stack-warning" data-launch-block hidden></p>
+            <p class="service-help stack-help">${nodeOnly ? "Node mode manages Video Worker only. Finish active jobs before updating." :
+              "Start order · " + (hasNode ? "PostgreSQL → CMS → Worker → API → Web" : "PostgreSQL → CMS → API → Web") +
+              ". Stop in reverse order." + (systemd ? " Units are managed by systemd." : " Restart reuses the current Web build.")}</p>
+          </section>
+          <div class="ov-side">
+            <section class="panel checks" aria-labelledby="checksTitle" lang="zh-CN">
+              <header class="panel-head">
+                <h2 id="checksTitle">健康检查</h2>
+                <span class="section-note" id="checksNote"></span>
+              </header>
+              <ul class="check-list" id="checkList"></ul>
+            </section>
+            <div class="activity-slot" data-activity-slot="overview">
       <section class="panel activity current-tasks" id="activity" aria-labelledby="currentTasksTitle">
         <h2 id="currentTasksTitle" lang="zh-CN">当前任务</h2>
         <div id="currentTasks" role="status" aria-live="polite" aria-atomic="true" lang="zh-CN"><p>正在读取任务状态…</p></div>
@@ -3657,18 +3935,38 @@ function html(csrfToken = "") {
           </details>
         </div>
       </section>
-
-      <section class="services" aria-labelledby="servicesTitle">
-        <div class="section-head">
-          <h2 id="servicesTitle">Services</h2>
-          <span class="section-note">Checked every 2 s</span>
+            </div>
+          </div>
         </div>
+      </section>
+
+      <section class="view" data-view="services" aria-labelledby="view-services" hidden>
+        <header class="view-head" lang="zh-CN">
+          <div><h1 id="view-services" tabindex="-1">服务</h1><p>每 2 秒检查一次。整栈启动、重启和停止在<a href="#overview">总览</a>。</p></div>
+        </header>
         <div class="bay" id="cards" aria-label="Managed services"></div>
       </section>
 
+      <section class="view" data-view="tasks" aria-labelledby="view-tasks" hidden>
+        <header class="view-head" lang="zh-CN">
+          <div><h1 id="view-tasks" tabindex="-1">任务</h1><p>当前操作的步骤和日志，以及上传后的媒体处理任务。</p></div>
+        </header>
+        <div class="tasks-grid">
+          <div class="activity-slot" data-activity-slot="tasks"></div>
+          <section class="panel" aria-labelledby="mediaJobsTitle" lang="zh-CN">
+            <header class="panel-head"><h2 id="mediaJobsTitle">媒体任务</h2><span class="section-note" id="mediaJobsNote"></span></header>
+            <div class="panel-body" id="mediaJobs"><p class="service-help">正在读取任务…</p></div>
+          </section>
+        </div>
+      </section>
+
+      <section class="view" data-view="logs" aria-labelledby="view-logs" hidden>
+        <header class="view-head" lang="zh-CN">
+          <div><h1 id="view-logs" tabindex="-1">日志</h1><p>各服务的实时输出。只在本页打开时刷新。</p></div>
+        </header>
       <section class="panel log-panel" id="outputMonitor" aria-label="Live output monitor">
         <header class="log-head">
-          <h3>Live output</h3>
+          <h2>Live output</h2>
           <span class="live-state" id="liveLogState"><span class="live-state-dot" aria-hidden="true"></span><span id="liveLogStateText">Idle</span></span>
           <div class="chan-tabs" role="group" aria-label="Live output source">
             ${hasNode ? '<button class="chan-tab" type="button" data-log="worker" aria-pressed="false"><i class="tab-led" aria-hidden="true"></i>Worker</button>' : ""}
@@ -3698,11 +3996,27 @@ function html(csrfToken = "") {
           <p class="log-paths" id="logPaths"></p>
         </footer>
       </section>
+      </section>
 
-      <div class="side">
+      <section class="view" data-view="nodes" aria-labelledby="view-nodes" hidden>
+        <header class="view-head" lang="zh-CN">
+          <div><h1 id="view-nodes" tabindex="-1">处理节点</h1><p>${nodeOnly ? "本机视频处理节点，以及让主站连接本机的配对码。"
+            : hasNode ? "本机节点、已配对的节点和新上传的默认处理服务器。" : "已配对的节点和新上传的默认处理服务器。"}</p></div>
+          ${serverRole === "primary" ? '<div class="view-actions"><button class="button" type="button" data-configure="api">处理服务器地址</button></div>' : ""}
+        </header>
+        ${hasNode ? '<section class="panel" id="nodeLocalPanel" aria-labelledby="nodeLocalTitle" lang="zh-CN"><header class="panel-head"><h2 id="nodeLocalTitle">本机节点</h2><span class="node-badge" id="nodeLocalBadge"></span></header>'
+          + '<div class="panel-body node-local" id="nodeLocal"><p class="service-help">正在读取节点状态…</p></div></section>' : ""}
+        ${workerSection(serverRole)}
+      </section>
+
+      <section class="view" data-view="updates" aria-labelledby="view-updates" hidden>
+        <header class="view-head" lang="zh-CN">
+          <div><h1 id="view-updates" tabindex="-1">代码更新</h1><p>检查并拉取仓库更新，按需升级 CMS 数据结构并重启服务。</p></div>
+        </header>
+        <div class="updates-grid">
         <section class="panel" id="repoPanel" aria-labelledby="repoTitle">
           <header class="panel-head">
-            <h3 id="repoTitle">Source repository</h3>
+            <h2 id="repoTitle">Source repository</h2>
             <span class="path-chip" id="repoChip">Git</span>
           </header>
           <div class="panel-body maint-body">
@@ -3730,47 +4044,30 @@ function html(csrfToken = "") {
             </div>
           </div>
         </section>
+          ${systemd ? "" : '<section class="panel" id="appUpdatePanel" aria-labelledby="appUpdateTitle"><header class="panel-head" lang="zh-CN"><h2 id="appUpdateTitle">应用更新</h2></header>'
+            + '<div class="panel-body maint-body"><p class="service-help" lang="zh-CN">不拉取代码，直接重新安装依赖' + (nodeOnly ? "并重启视频节点" : "、构建并重启 " + appNames()) + '。适用于手动修改代码或依赖之后。</p>'
+            + '<div class="svc-ops"><button class="button" type="button" data-stack="refresh-app">Update ' + appNames() + '</button>'
+            + '<button class="repo-log" type="button" data-log="app-dependencies">Dependencies output</button></div>'
+            + '<p class="dlg-warning" data-launch-block hidden></p>'
+            + '<p class="service-help">' + (nodeOnly ? "Finish active jobs before updating." : "Update installs dependencies and rebuilds Production Web.") + '</p></div></section>'}
+        </div>
+      </section>
 
-        <section class="panel" id="managerPanel" aria-labelledby="managerTitle">
-          <header class="panel-head">
-            <h3 id="managerTitle">Service Manager</h3>
-            <span class="badge" id="managerBadge"><i aria-hidden="true"></i><span>Checking</span></span>
-          </header>
-          <div class="panel-body maint-body">
-            <p class="notice" id="managerIssue" role="status" aria-live="polite" hidden></p>
-            <dl class="facts" id="managerFacts" aria-label="Manager runtime"></dl>
-            <div class="svc-ops">
-              <button class="button warn" type="button" data-manager="restart" aria-describedby="managerIssue" disabled>Restart Manager</button>
-              <button class="button" type="button" data-log="manager" aria-label="Watch Service Manager output">Logs</button>
-              <button class="button" type="button" data-copy-error="manager" aria-label="Copy Service Manager error log">Copy error log</button>
-            </div>
-            ${process.platform === "win32" ? '<details class="command-reference" id="bootTasks" lang="zh-CN"><summary>Windows 开机自启</summary>'
-              + '<p class="service-help">修改本仓库的开机任务，当前进程保持原状。视频节点自启在节点卡片中单独设置。</p>'
-              + '<div class="worker-tools" id="bootControls"></div><p class="service-help" role="status" id="bootStatus"></p></details>' : ""}
-            <details class="command-reference">
-              <summary>How restart works and commands</summary>
-              <p class="service-help">Restart reloads the Manager's code and settings. Managed services keep running. ${systemd
-                ? "It asks systemd to restart " + MANAGER_UNIT + " through the sudoers entry."
-                : "It uses deployment/windows/manager-service.ps1, like npm run manager:restart."} Sessions live in memory, so sign in again afterwards.</p>
-              ${systemd
-                ? "<code>sudo systemctl restart " + MANAGER_UNIT + "</code><code>systemctl status " + MANAGER_UNIT + "</code><code>journalctl -u " + MANAGER_UNIT + " -f</code>"
-                : "<code>npm run manager:restart</code><code>npm run manager:status</code>"}
-            </details>
-          </div>
-        </section>
-      </div>
-    </div>
+      <section class="view" data-view="env" aria-labelledby="view-env" hidden>
+        <header class="view-head" lang="zh-CN">
+          <div><h1 id="view-env" tabindex="-1">环境变量</h1><p>各服务的 .env 配置、应用范围和历史版本。未保存的修改在切换页面后保留。</p></div>
+        </header>
+        ${envSection(serverRole)}
+      </section>
 
-    ${workerSection(serverRole)}
-    ${envSection(serverRole, process.platform)}
-    <section class="settings" aria-labelledby="settingsTitle">
-      <div class="section-head">
-        <h2 id="settingsTitle">Settings</h2>
-      </div>
-      <div class="settings-grid">
+      <section class="view" data-view="credentials" aria-labelledby="view-credentials"${nodeOnly ? " data-unavailable" : ""} hidden>
+        <header class="view-head" lang="zh-CN">
+          <div><h1 id="view-credentials" tabindex="-1">发布凭据</h1><p>Upload API 用来验证视频、相簿和文章上传的令牌。</p></div>
+        </header>
+        <div class="narrow">
         <section class="panel" aria-label="Publishing credentials" ${nodeOnly ? "hidden" : ""}>
           <header class="panel-head">
-            <h3>Publishing credentials</h3>
+            <h2>Publishing credentials</h2>
             <span class="path-chip" id="tokenPath">Checking...</span>
           </header>
           <div class="panel-body">
@@ -3815,9 +4112,16 @@ function html(csrfToken = "") {
             </form>
           </div>
         </section>
+        </div>
+      </section>
 
+      <section class="view" data-view="backup" aria-labelledby="view-backup" hidden>
+        <header class="view-head" lang="zh-CN">
+          <div><h1 id="view-backup" tabindex="-1">备份迁移</h1><p>在服务器之间加密导出和导入配置文件。</p></div>
+        </header>
+        <div class="narrow">
         <section class="panel" aria-label="Configuration backup">
-          <header class="panel-head"><h3>Configuration backup</h3></header>
+          <header class="panel-head"><h2>Configuration backup</h2></header>
           <div class="panel-body backup">
             <p class="cred-desc">Transfer encrypted configuration between servers, including .env credentials. Use the same backup password on both servers.</p>
             <div class="field">
@@ -3839,19 +4143,64 @@ function html(csrfToken = "") {
             <p id="backupResult" role="status"></p>
           </div>
         </section>
+        </div>
+      </section>
 
+      <section class="view" data-view="system" aria-labelledby="view-system" hidden>
+        <header class="view-head" lang="zh-CN">
+          <div><h1 id="view-system" tabindex="-1">Manager</h1><p>管理程序本身、服务器角色${nodeOnly ? "" : "和数据库信息"}。</p></div>
+        </header>
+        <div class="system-grid">
+        <section class="panel" id="managerPanel" aria-labelledby="managerTitle">
+          <header class="panel-head">
+            <h2 id="managerTitle">Service Manager</h2>
+            <span class="badge" id="managerBadge"><i aria-hidden="true"></i><span>Checking</span></span>
+          </header>
+          <div class="panel-body maint-body">
+            <p class="notice" id="managerIssue" role="status" aria-live="polite" hidden></p>
+            <dl class="facts" id="managerFacts" aria-label="Manager runtime"></dl>
+            <div class="svc-ops">
+              <button class="button warn" type="button" data-manager="restart" aria-describedby="managerIssue" disabled>Restart Manager</button>
+              <button class="button" type="button" data-log="manager" aria-label="Watch Service Manager output">Logs</button>
+              <button class="button" type="button" data-copy-error="manager" aria-label="Copy Service Manager error log">Copy error log</button>
+            </div>
+            ${process.platform === "win32" ? '<details class="command-reference" id="bootTasks" lang="zh-CN"><summary>Windows 开机自启</summary>'
+              + '<p class="service-help">修改本仓库的开机任务，当前进程保持原状。视频节点自启在节点卡片中单独设置。</p>'
+              + '<div class="worker-tools" id="bootControls"></div><p class="service-help" role="status" id="bootStatus"></p></details>' : ""}
+            <details class="command-reference">
+              <summary>How restart works and commands</summary>
+              <p class="service-help">Restart reloads the Manager's code and settings. Managed services keep running. ${systemd
+                ? "It asks systemd to restart " + MANAGER_UNIT + " through the sudoers entry."
+                : "The new Node process loads first. The current Manager exits once its replacement is listening."} Sessions live in memory, so sign in again afterwards.</p>
+              ${systemd
+                ? "<code>sudo systemctl restart " + MANAGER_UNIT + "</code><code>systemctl status " + MANAGER_UNIT + "</code><code>journalctl -u " + MANAGER_UNIT + " -f</code>"
+                : "<code>npm run manager:restart</code><code>npm run manager:status</code>"}
+            </details>
+          </div>
+        </section>
+          <div class="system-side">
+    <section class="panel server-role" aria-labelledby="roleTitle" lang="zh-CN">
+      <div><h2 id="roleTitle">服务器角色</h2><p id="roleNote">${help[serverRole]}</p></div>
+      <div class="mode-switch" role="group" aria-label="服务器角色">
+        ${Object.entries(roleNames).map(([id, label]) => '<button class="button" type="button" disabled data-role="' + id
+          + '" aria-pressed="' + (serverRole === id) + '">' + label + '</button>').join("")}
+      </div>
+    </section>
         <aside class="panel" aria-label="Database" ${nodeOnly ? "hidden" : ""}>
           <header class="panel-head">
-            <h3>Database</h3>
+            <h2>Database</h2>
             <span class="path-chip">PostgreSQL</span>
           </header>
           <div class="panel-body">
             <dl class="ledger" id="databaseMeta"></dl>
           </div>
         </aside>
-      </div>
-    </section>
-  </main>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+${envDialogs(serverRole, process.platform)}
 
   <dialog id="actionDialog" class="action-dialog" aria-labelledby="actionDialogTitle" aria-describedby="actionDialogMessage">
     <form method="dialog">
@@ -3966,7 +4315,8 @@ function html(csrfToken = "") {
     }
 
     const managerApp = document.getElementById("managerApp");
-    const tally = document.getElementById("tally");
+    const serviceRows = document.getElementById("serviceRows");
+    const checkList = document.getElementById("checkList");
     const cards = document.getElementById("cards");
     const databaseMeta = document.getElementById("databaseMeta");
     const repoNoticeLine = document.getElementById("repoNotice");
@@ -3977,10 +4327,10 @@ function html(csrfToken = "") {
     const managerBadge = document.getElementById("managerBadge");
     const managerIssue = document.getElementById("managerIssue");
     const managerFacts = document.getElementById("managerFacts");
-    const outputMonitor = document.getElementById("outputMonitor");
     const syncState = document.getElementById("syncState");
     const syncText = document.getElementById("syncText");
-    const overview = document.getElementById("overview");
+    // Not "overview": an element id equal to a route would make the browser jump to it.
+    const overview = document.getElementById("healthBanner");
     const overviewIcon = document.getElementById("overviewIcon");
     const overviewTitle = document.getElementById("overviewTitle");
     const overviewDetail = document.getElementById("overviewDetail");
@@ -4097,29 +4447,37 @@ function html(csrfToken = "") {
       });
     }
 
-    function renderCurrentTasks(operation) {
-      // Use accepted journal records for all managed services, including CLI commands
-      // and reloads. Completed/interrupted records stay in the detail panel only.
-      const names = { postgres: "PostgreSQL", cms: "CMS", api: "API", web: "web", worker: "Video Worker", "app-dependencies": "${nodeOnly ? "节点依赖" : "API 与 Web 依赖"}", schema: "CMS 数据结构", repo: "Git 仓库", manager: "Manager" };
-      const actions = { start: "启动", stop: "停止", restart: "重启", "rebuild-restart": "构建并重启" };
-      const labels = { "start-all": "启动全部服务", "stop-all": "停止全部服务", "restart-all": "重启全部服务", "refresh-app": "更新 ${hasNode ? appNames() : "API 和 web"}", "upload-tokens": "保存令牌并重启 API",
+    const TASK_NAMES = { postgres: "PostgreSQL", cms: "CMS", api: "API", web: "web", worker: "Video Worker", "app-dependencies": "${nodeOnly ? "节点依赖" : "API 与 Web 依赖"}", schema: "CMS 数据结构", repo: "Git 仓库", manager: "Manager" };
+    const TASK_ACTIONS = { start: "启动", stop: "停止", restart: "重启", "rebuild-restart": "构建并重启" };
+    const TASK_LABELS = { "start-all": "启动全部服务", "stop-all": "停止全部服务", "restart-all": "重启全部服务", "refresh-app": "更新 ${hasNode ? appNames() : "API 和 web"}", "upload-tokens": "保存令牌并重启 API",
         "env:save": "保存配置", "env:apply": "保存并应用配置", "worker:probe": "检测 GPU", "worker:startup": "设置节点开机自启",
         "manager:role": "切换服务器角色", "worker:pair": "配对本机节点",
         "worker:connect": "配对视频节点", "worker:local": "配对本机节点",
         "worker:default": "切换默认处理服务器", "worker:remove": "移除视频节点",
         "repo:fetch": "检查仓库更新", "repo:pull": "拉取仓库更新", "pull-update": "拉取仓库并更新 ${hasNode ? appNames() : "API 和 Web"}" };
-      const phases = { install: "安装依赖", start: "启动并检查健康状态", stop: "停止并等待退出", build: "构建生产版本", "recovery-stop": "停止服务以恢复", "recovery-build": "重新构建原模式", "recovery-start": "恢复原模式",
+    const TASK_PHASES = { install: "安装依赖", start: "启动并检查健康状态", stop: "停止并等待退出", build: "构建生产版本", "recovery-stop": "停止服务以恢复", "recovery-build": "重新构建原模式", "recovery-start": "恢复原模式",
         migrate: "升级数据结构", "check-schema": "检查 CMS 健康状态和管理员权限", resume: "核对待完成的提交",
         fetch: "获取并检查远程提交", pull: "快进到目标提交", preflight: "重启前检查", probe: "验证 GPU 滤镜", startup: "更新系统启动配置" };
+
+    function taskLabel(operation) {
+      const [service, action] = operation.label.split(":");
+      return TASK_LABELS[operation.label] || (service === "web-mode"
+        ? "切换 web 至" + (action === "production" ? "生产模式" : "开发模式")
+        : (TASK_ACTIONS[action] || action || "执行任务：") + (TASK_NAMES[service] || service));
+    }
+
+    function taskPhase(operation) {
+      const phase = operation.steps.find(step => step.state === "running");
+      return phase ? (TASK_NAMES[phase.serviceId] || phase.serviceId) + " · " + (TASK_PHASES[phase.phase] || phase.phase) : "";
+    }
+
+    function renderCurrentTasks(operation) {
+      // Use accepted journal records for all managed services, including CLI commands
+      // and reloads. Completed/interrupted records stay in the detail panel only.
       let markup = '<p>当前没有正在执行的任务</p>';
       if (operation?.state === "running") {
-        const [service, action] = operation.label.split(":");
-        const task = labels[operation.label] || (service === "web-mode"
-          ? "切换 web 至" + (action === "production" ? "生产模式" : "开发模式")
-          : (actions[action] || action || "执行任务：") + (names[service] || service));
-        const phase = operation.steps.find(step => step.state === "running");
-        const detail = phase ? (names[phase.serviceId] || phase.serviceId) + " · " + (phases[phase.phase] || phase.phase) : "正在准备，请稍候…";
-        markup = '<ul aria-label="正在执行的任务"><li><strong>' + esc("当前正在" + task) + '</strong><p>' + esc(detail) + '</p></li></ul>';
+        markup = '<ul aria-label="正在执行的任务"><li><strong>' + esc("当前正在" + taskLabel(operation)) + '</strong><p>'
+          + esc(taskPhase(operation) || "正在准备，请稍候…") + '</p></li></ul>';
       }
       const target = document.getElementById("currentTasks");
       // Avoid repeating live announcements on every unchanged polling response.
@@ -4139,6 +4497,10 @@ function html(csrfToken = "") {
       // An older status request must not resurrect a completed operation.
       if (operation.state === "running" && finishedOperations.has(operation.id)) return;
       renderCurrentTasks(operation);
+      latestOperation = operation;
+      if (operation.state === "running") observedOperations.add(operation.id);
+      renderTaskStrip();
+      renderChecks();
       if (operation.state !== "running") {
         if (!finishedOperations.has(operation.id) && (operation.label.startsWith("env:") ||
             operation.label === "worker:pair") && typeof reloadWorkerConnections === "function") reloadWorkerConnections();
@@ -4492,22 +4854,22 @@ function html(csrfToken = "") {
       }
       return esc(parts.join(" · "));
     }
-    function primaryTasks(item) {
+    const API_JOB_PHASES = { queued: "已排队", waiting_worker: "等待节点", processing: "准备处理", sending: "传送原片",
+      remote_processing: "节点处理", retrieving: "回传", verifying_delivery: "验收", storing: "写入存储",
+      publishing: "发布", derivatives: "处理其他版本", releasing: "等待节点释放中转文件" };
+    const WORKER_JOB_PHASES = { receiving: "接收素材", sealed: "原片已核对，等待处理", processing: "正在处理", ready: "等待主站确认", failed: "处理失败" };
+
+    // The job list lives on the 任务 page; the API card keeps a pointer to it.
+    function apiJobsSummary(item) {
       if (item.monitorError) return '<p class="service-help">' + esc("任务监控不可用 · " + item.monitorError) + '</p>';
-      if (!item.monitor) return "";
-      const names = { queued: "已排队", waiting_worker: "等待节点", processing: "准备处理", sending: "传送原片",
-        remote_processing: "节点处理", retrieving: "回传", verifying_delivery: "验收", storing: "写入存储",
-        publishing: "发布", derivatives: "处理其他版本", releasing: "等待节点释放中转文件" };
-      return '<p class="service-help">' + mediaActivity(null, item.monitor.resources) + '</p>'
-        + '<ul class="worker-jobs">' + item.monitor.tasks.map(job => '<li>' + esc(job.id.slice(0, 8)) + ' · '
-          + esc(names[job.phase] || job.phase) + (job.activity ? ' · ' + mediaActivity(job.activity) : '') + '</li>').join("") + '</ul>';
+      const count = item.monitor?.tasks?.length || 0;
+      return count ? '<p class="service-help" lang="zh-CN">进行中 ' + count + ' 个媒体任务 · <a href="#tasks">查看任务</a></p>' : "";
     }
 
     function workerTools(item) {
       const status = item.startup?.enabled;
       const action = status == null ? "开机自启不可用" : status ? "关闭开机自启" : "开启开机自启";
-      const phases = { receiving: "接收素材", sealed: "原片已核对，等待处理", processing: "正在处理", ready: "等待主站确认", failed: "处理失败" };
-      const jobs = (item.tasks || []).map(job => '<li>' + (job.direct ? "直收 · " : "") + esc(job.id.slice(0, 8)) + ' · ' + esc(phases[job.state] || job.state)
+      const jobs = (item.tasks || []).map(job => '<li>' + (job.direct ? "直收 · " : "") + esc(job.id.slice(0, 8)) + ' · ' + esc(WORKER_JOB_PHASES[job.state] || job.state)
         + (job.activity ? ' · ' + mediaActivity(job.activity) : '')
         + ' · ' + esc(new Date(job.created).toLocaleString()) + '</li>').join("");
       const canPair = SERVER_ROLE === "combined" && item.healthy && item.origin?.startsWith("http://");
@@ -4517,7 +4879,7 @@ function html(csrfToken = "") {
         "本次启动后尚未收到已验证的主站请求。";
       return '<div class="worker-tools" lang="zh-CN">'
         + '<button class="button' + (item.running ? "" : " primary") + '" type="button" data-configure="worker" aria-haspopup="dialog">快速配置</button>'
-        + '<button class="button" type="button" data-open-links>快速连接</button>' + local + pair
+        + local + pair
         + '<button class="button" type="button" data-worker="probe">检测 GPU</button>'
         + '<button class="button" type="button" data-worker="startup">' + action + '</button></div>'
         + (item.startup?.error ? '<p class="service-help">' + esc(item.startup.error) + '</p>' : "")
@@ -4528,20 +4890,25 @@ function html(csrfToken = "") {
         + (item.healthy ? '<p class="service-help">' + esc(hint) + '</p>' : "");
     }
 
+    function workerFacts(item) {
+      const pids = item.pids && item.pids.length ? item.pids.join(", ") : "N/A";
+      const caps = item.capabilities;
+      const result = ok => caps ? (ok ? "可用" : "未通过") : "待检测";
+      const device = !caps ? "待检测" : caps.software ? "软件 Vulkan" : caps.device || "未识别设备";
+      return [fact("PID", pids), fact("任务 / 并发", item.running ? item.active + " / " + item.capacity : "—"),
+          fact("运行版本", item.build?.commit ? item.build.commit.slice(0, 8) + (item.build.modified ? " · 有修改" : "") : "未报告"),
+          fact("开机自启", item.startup?.enabled == null ? "未知" : item.startup.enabled ? "已开启" : "已关闭"),
+          fact("GPU", device), fact("Vulkan + libplacebo", result(caps?.vulkan)), fact("zscale", result(caps?.zscale)),
+          fact("FFmpeg", result(caps?.ffmpeg)), fact("FFprobe", result(caps?.ffprobe))];
+    }
+
     function serviceCard(item) {
       const status = serviceState(item);
       const target = item.id === "worker" && item.origin ? item.origin : item.kind !== "process" ? item.serviceName : item.healthUrl;
       const pids = item.pids && item.pids.length ? item.pids.join(", ") : "N/A";
       let facts;
       if (item.id === "worker") {
-        const caps = item.capabilities;
-        const result = ok => caps ? (ok ? "可用" : "未通过") : "待检测";
-        const device = !caps ? "待检测" : caps.software ? "软件 Vulkan" : caps.device || "未识别设备";
-        facts = [fact("PID", pids), fact("任务 / 并发", item.running ? item.active + " / " + item.capacity : "—"),
-          fact("运行版本", item.build?.commit ? item.build.commit.slice(0, 8) + (item.build.modified ? " · 有修改" : "") : "未报告"),
-          fact("开机自启", item.startup?.enabled == null ? "未知" : item.startup.enabled ? "已开启" : "已关闭"),
-          fact("GPU", device), fact("Vulkan + libplacebo", result(caps?.vulkan)), fact("zscale", result(caps?.zscale)),
-          fact("FFmpeg", result(caps?.ffmpeg)), fact("FFprobe", result(caps?.ffprobe))];
+        facts = workerFacts(item);
       } else if (item.kind === "systemd") {
         facts = [fact("Unit", item.unitState), fact("State", item.subState || "N/A"),
           fact("Main PID", pids), fact(item.id === "postgres" ? "DB check" : "HTTP",
@@ -4591,8 +4958,8 @@ function html(csrfToken = "") {
         + (issue ? '<div class="svc-error"><p class="svc-issue">' + esc(issue) + '</p>'
           + '<button class="button copy-error" type="button" data-copy-error="' + esc(item.id) + '" aria-label="Copy ' + esc(item.name) + ' error">Copy error</button></div>' : "")
         + '<dl class="facts">' + facts.join("") + '</dl>'
-        + (item.id === "api" ? primaryTasks(item) : "")
-        + (item.id === "worker" ? workerTools(item) : '<p class="service-help">' + (item.kind === "systemd" && item.id === "web"
+        + (item.id === "api" ? apiJobsSummary(item) : "")
+        + (item.id === "worker" ? '<p class="service-help" lang="zh-CN">快速配置、检测 GPU、开机自启和配对在<a href="#nodes">处理节点</a>页面。</p>' : '<p class="service-help">' + (item.kind === "systemd" && item.id === "web"
           ? (item.modeSwitchAvailable ? "Switching to Production stops Web, builds it, then starts it. Restart reuses the selected mode." : "To enable mode switching, follow the Linux Web setup in docs/linux-deployment.md.")
           : item.kind === "systemd" ? "Start, stop and restart control the systemd unit." : item.id === "web"
           ? (item.mode === "production" ? 'Start and Restart reuse the current production build. Source changes require Build + Restart; a failed build leaves Web stopped. Check the Build log before retrying.' : 'Development runs hot reload. Restart reloads the process; switch to Production to build for deployment.')
@@ -4606,8 +4973,7 @@ function html(csrfToken = "") {
         + (["api", "web"].includes(item.id) ? '<p class="dlg-warning" data-launch-block hidden></p>' : "")
         + '<div class="svc-ops">'
         + webMode
-        + (item.id === "api" && SERVER_ROLE === "primary" ? '<button class="button" type="button" data-open-links>快速连接</button>'
-          + '<button class="button" type="button" data-configure="api">处理服务器地址</button>' : "")
+        + (item.id === "api" && SERVER_ROLE === "primary" ? '<a class="button" href="#nodes" lang="zh-CN">处理节点</a>' : "")
         + '<button class="button' + (item.running ? "" : " primary") + '" type="button" data-action="start" data-id="' + esc(item.id) + '" aria-label="Start ' + esc(item.name) + '">Start</button>'
         + '<button class="button warn" type="button" data-action="restart" data-id="' + esc(item.id) + '" aria-label="Restart ' + esc(item.name) + '">Restart</button>'
         + rebuild
@@ -4623,12 +4989,92 @@ function html(csrfToken = "") {
       return '<dt>' + esc(label) + '</dt><dd' + (tone ? ' class="' + tone + '"' : '') + '>' + esc(value) + '</dd>';
     }
 
-    function renderTally(data) {
-      tally.innerHTML = data.services.map((item) => {
-        const status = serviceState(item);
-        return '<button class="tally-chip ' + status.cls + '" type="button" data-jump="' + esc(item.id) + '" title="Jump to ' + esc(item.name) + '">'
-          + '<i aria-hidden="true"></i><span>' + esc(item.name) + '</span><em>' + esc(status.label) + '</em></button>';
-      }).join("");
+    // One row per service on the overview: state, endpoint, a key metric and
+    // the lifecycle actions. The same data-action buttons as the cards, so the
+    // busy, launch-block and role rules disable both.
+    function serviceRow(item) {
+      const status = serviceState(item);
+      const id = esc(item.id);
+      const name = esc(item.name);
+      const endpoint = item.kind === "windows-service" || item.kind === "systemd" ? item.serviceName
+        : item.port ? ":" + item.port : item.origin || "—";
+      const sub = [item.category];
+      if (item.id === "web" && item.mode) sub.push(item.mode === "production" ? "Production" : item.mode === "development" ? "Development" : "");
+      if (item.id === "worker" && item.capabilities?.device) sub.push(item.capabilities.device);
+      let metric;
+      if (item.id === "postgres") metric = item.healthy ? "DB OK" : item.running ? "DB 检查失败" : "—";
+      else if (item.id === "worker") metric = item.running ? "任务 " + (item.active ?? 0) + "/" + (item.capacity ?? "?") : "—";
+      else metric = item.elapsed != null ? item.elapsed + " ms" : item.status ? "HTTP " + item.status : "—";
+      if (item.id === "api" && item.monitor?.tasks?.length) metric += " · 任务 " + item.monitor.tasks.length;
+      const ops = (item.running
+          ? '<button class="button warn" type="button" data-action="restart" data-id="' + id + '" aria-label="重启 ' + name + '">重启</button>'
+            + '<button class="button danger" type="button" data-action="stop" data-id="' + id + '" aria-label="停止 ' + name + '">停止</button>'
+          : '<button class="button primary" type="button" data-action="start" data-id="' + id + '" aria-label="启动 ' + name + '">启动</button>')
+        + (item.logName ? '<button class="button" type="button" data-log="' + id + '" aria-label="查看 ' + name + ' 日志">日志</button>' : "")
+        + (item.openUrl ? '<a class="button" href="' + esc(item.openUrl) + '" target="_blank" rel="noreferrer" aria-label="打开 ' + name + '">打开</a>' : "");
+      const issue = issueText(item);
+      return '<tr class="svc-row ' + status.cls + (issue ? " has-issue" : "") + '" data-row="' + id + '">'
+        + '<td><div class="svc-name"><div><a href="#services/' + id + '">' + name + '</a>'
+        + '<small><span class="svc-state">' + esc(status.label) + '</span>' + esc(sub.filter(Boolean).map(part => " · " + part).join("")) + '</small></div></div></td>'
+        + '<td class="num endpoint">' + esc(endpoint) + '</td>'
+        + '<td class="num metric">' + esc(metric) + '</td>'
+        + '<td class="row-ops-cell"><div class="row-ops">' + ops + '</div></td></tr>'
+        + (issue ? '<tr class="svc-issue-row ' + status.cls + '"><td colspan="4"><p>' + esc(issue) + '</p></td></tr>' : "");
+    }
+
+    // Polling must not drop focus from a control the operator is using.
+    function replaceKeepingFocus(container, markup) {
+      if (renderedMarkup.get(container) === markup) return;
+      const focused = container.contains(document.activeElement) ? document.activeElement : null;
+      const selector = focused ? [...focused.attributes]
+        .filter(attr => attr.name.startsWith("data-") || attr.name === "href" || attr.name === "aria-label")
+        .map(attr => "[" + attr.name + '="' + CSS.escape(attr.value) + '"]').join("") : "";
+      setMarkup(container, markup);
+      if (selector) container.querySelector(selector)?.focus({ preventScroll: true });
+    }
+
+    function renderServiceTable(data) {
+      if (!confirmationPending) replaceKeepingFocus(serviceRows, data.services.map(serviceRow).join(""));
+      const note = document.getElementById("serviceTableNote");
+      const text = data.services.length + " 个服务";
+      if (note.textContent !== text) note.textContent = text;
+    }
+
+    function renderNodeLocal(data) {
+      const target = document.getElementById("nodeLocal");
+      if (!target) return;
+      const worker = data.services.find(item => item.id === "worker");
+      const badge = document.getElementById("nodeLocalBadge");
+      const badgeMarkup = worker ? badgeHtml(worker) : "";
+      if (badge.innerHTML !== badgeMarkup) badge.innerHTML = badgeMarkup;
+      const markup = worker ? '<dl class="facts">' + workerFacts(worker).join("") + '</dl>' + workerTools(worker)
+        : '<p class="service-help">本机没有视频节点。</p>';
+      if (!confirmationPending) replaceKeepingFocus(target, markup);
+    }
+
+    let mediaJobCount = 0;
+    function renderMediaJobs(data) {
+      const api = data.services.find(item => item.id === "api");
+      const worker = data.services.find(item => item.id === "worker");
+      const items = [];
+      for (const job of api?.monitor?.tasks || []) {
+        items.push('<li><strong><code>' + esc(job.id.slice(0, 8)) + '</code>' + esc(API_JOB_PHASES[job.phase] || job.phase) + '</strong>'
+          + '<span>主站队列' + (job.activity ? ' · ' + mediaActivity(job.activity) : '') + '</span></li>');
+      }
+      for (const job of worker?.tasks || []) {
+        items.push('<li><strong><code>' + esc(job.id.slice(0, 8)) + '</code>' + esc(WORKER_JOB_PHASES[job.state] || job.state) + '</strong>'
+          + '<span>本机节点' + (job.direct ? ' · 直收' : '') + (job.activity ? ' · ' + mediaActivity(job.activity) : '')
+          + ' · ' + esc(new Date(job.created).toLocaleString()) + '</span></li>');
+      }
+      mediaJobCount = items.length;
+      const host = api?.monitor?.resources || worker?.resources;
+      const notes = (api?.monitorError ? '<p class="notice" data-tone="warn">' + esc("任务监控不可用 · " + api.monitorError) + '</p>' : "")
+        + (host ? '<p class="service-help">' + mediaActivity(null, host) + '</p>' : "");
+      setMarkup(document.getElementById("mediaJobs"), notes + (items.length ? '<ul class="media-jobs">' + items.join("") + '</ul>'
+        : '<p class="service-help">没有进行中的媒体任务。</p>'));
+      const note = document.getElementById("mediaJobsNote");
+      const text = items.length ? items.length + " 个进行中" : "";
+      if (note.textContent !== text) note.textContent = text;
     }
 
     function jumpToService(id) {
@@ -4763,6 +5209,7 @@ function html(csrfToken = "") {
           repoLoading = null;
           renderRepo();
           syncActionControls();
+          renderChecks();
         }
       })();
       return repoLoading;
@@ -5025,7 +5472,7 @@ function html(csrfToken = "") {
             ? { text: "Upgrade the CMS schema before API and Web load the new code", command: ${JSON.stringify(SCHEMA_UPGRADE_COMMAND)} }
             : { text: "Choose Apply schema to upgrade the CMS schema and update API + Web" });
           if (darwin) steps.push({ text: "Install API and Web dependencies, rebuild Production Web if needed and restart API, then Web" });
-          else if (!schemaChange && value !== "supersede-pull") steps.push({ text: "Run Update " + APP_NAMES + " (Services panel)" });
+          else if (!schemaChange && value !== "supersede-pull") steps.push({ text: "Run Update " + APP_NAMES + " (应用更新)" });
         }
         if (followUp.release) steps.push({ text: "Deploy release units with", command: deploy });
         if (followUp.manager && !restartManager) steps.push({ text: "Restart Manager" });
@@ -5054,7 +5501,7 @@ function html(csrfToken = "") {
       if (supervisor.kind === "systemd") {
         return supervisor.unit + " · " + (supervisor.unitState || "unknown") + (supervisor.restarts ? " · " + plural(supervisor.restarts, "automatic restart") : "");
       }
-      return supervisor.kind === "windows-process" ? "manager-service.ps1" : "Foreground process";
+      return supervisor.kind === "windows-process" ? "Node.js (Windows)" : "Foreground process";
     }
 
     function renderManagerStatus(manager, button, blockReason) {
@@ -5183,9 +5630,10 @@ function html(csrfToken = "") {
       renderSummary(data);
       lastSyncAt = new Date(data.updatedAt);
       setSyncState("live", "Live · updated " + lastSyncAt.toLocaleTimeString());
-      document.title = data.services.filter((item) => item.healthy).length + "/" + data.services.length + " healthy · Service Manager";
-
-      renderTally(data);
+      updateDocumentTitle();
+      renderServiceTable(data);
+      renderNodeLocal(data);
+      renderMediaJobs(data);
       // Keep the dialog's original trigger mounted so native focus restoration works.
       // Unchanged cards stay mounted too, so polling does not relayout them every 2 s.
       const cardMarkup = data.services.map(serviceCard).join("");
@@ -5221,6 +5669,7 @@ function html(csrfToken = "") {
         ledgerRow("Masters", data.database.masters),
         ledgerRow("Error", data.database.error || "N/A", data.database.error ? "bad" : "")
       ].join("");
+      renderChecks();
     }
 
     function refresh(silent = false) {
@@ -5481,9 +5930,10 @@ function html(csrfToken = "") {
 
     function updateLogControls() {
       const hasSource = Boolean(LOG_SOURCE_LABELS[activeLogService]);
-      document.querySelectorAll("[data-log]").forEach((button) => {
+      // Only the channel tabs are toggles; other log buttons open the page.
+      document.querySelectorAll(".chan-tab[data-log]").forEach((button) => {
         const active = button.dataset.log === activeLogService;
-        button.classList.toggle("active", active && button.classList.contains("chan-tab"));
+        button.classList.toggle("active", active);
         button.setAttribute("aria-pressed", String(active));
         const service = button.dataset.log === "manager"
           ? { running: true }
@@ -5667,6 +6117,7 @@ function html(csrfToken = "") {
         !activeLogService ||
         !logPollingEnabled ||
         managerRestartPending ||
+        !isView("logs") ||
         document.visibilityState !== "visible"
       ) return;
       logPollTimer = setTimeout(async () => {
@@ -5690,6 +6141,11 @@ function html(csrfToken = "") {
         lastLogUpdatedAt = null;
         lastLogError = null;
         showScreenNotice("Loading " + logSourceLabel(id) + " output", "Reading the latest buffered output...");
+      }
+      // Keep the address on the shown source, so a reload reopens it.
+      if (isView("logs") && location.hash !== "#logs/" + id) {
+        history.replaceState(null, "", "#logs/" + id);
+        appliedHash = location.hash;
       }
       updateLogControls();
       await loadLogs(id, { announce: true, forceFollow: true });
@@ -5717,6 +6173,403 @@ function html(csrfToken = "") {
       await loadLogs(activeLogService, { announce: true });
       scheduleLogPoll(logPollIntervalMs);
     }
+
+    // ── Pages ───────────────────────────────────────────────────────────
+    // Hash routes keep every page in this document. Hidden pages keep receiving
+    // status updates, so switching is instant and drafts survive navigation.
+    const VIEW_NAMES = [...document.querySelectorAll("[data-view]:not([data-unavailable])")].map(view => view.dataset.view);
+    const viewHooks = [];
+    const navToggle = document.getElementById("navToggle");
+    const navScrim = document.getElementById("navScrim");
+    const pageContent = document.getElementById("content");
+    let currentView = "";
+    let appliedHash = null;
+    let latestOperation = null;
+    const observedOperations = new Set();
+
+    function viewTitle(name) {
+      return document.getElementById("view-" + name)?.textContent || "";
+    }
+
+    function isView(name) {
+      return currentView === name;
+    }
+
+    // Modules mounted later register here. A hook for the current page runs at once.
+    function onView(name, enter, leave) {
+      viewHooks.push({ name, enter, leave });
+      if (currentView === name) enter?.();
+    }
+
+    function parseRoute() {
+      let route = "";
+      try { route = decodeURIComponent(location.hash.replace(/^#\/?/, "")); } catch {}
+      const [name, arg = ""] = route.split("/");
+      return VIEW_NAMES.includes(name) ? { name, arg } : { name: "overview", arg: "" };
+    }
+
+    function updateDocumentTitle() {
+      const health = state ? state.services.filter(item => item.healthy).length + "/" + state.services.length + " healthy · " : "";
+      document.title = (currentView && currentView !== "overview" ? viewTitle(currentView) + " · " : "") + health + "Service Manager";
+    }
+
+    function applyRoute({ focus = false } = {}) {
+      if (location.hash === appliedHash) return;
+      appliedHash = location.hash;
+      // Close the drawer first: focus cannot land inside inert content.
+      setNavOpen(false);
+      const { name, arg } = parseRoute();
+      if (name !== currentView) {
+        const previous = currentView;
+        for (const hook of viewHooks) if (hook.name === previous) hook.leave?.();
+        currentView = name;
+        document.querySelectorAll("[data-view]").forEach(view => { view.hidden = view.dataset.view !== name; });
+        document.querySelectorAll("[data-nav]").forEach(link => {
+          if (link.dataset.nav === name) link.setAttribute("aria-current", "page");
+          else link.removeAttribute("aria-current");
+        });
+        document.getElementById("mobileTitle").textContent = viewTitle(name);
+        // The task card belongs to the overview and the task page.
+        const slot = document.querySelector('[data-activity-slot="' + name + '"]');
+        const activity = document.getElementById("activity");
+        if (slot && activity.parentElement !== slot) slot.append(activity);
+        updateDocumentTitle();
+        renderTaskStrip();
+        for (const hook of viewHooks) if (hook.name === name) hook.enter?.();
+        if (focus) {
+          window.scrollTo(0, 0);
+          document.getElementById("view-" + name)?.focus({ preventScroll: true });
+        }
+      }
+      if (name === "services" && arg) jumpToService(arg);
+      if (name === "logs" && LOG_SOURCE_LABELS[arg] && arg !== activeLogService) void selectLogSource(arg);
+    }
+
+    function navigate(route, { focus = true } = {}) {
+      if (location.hash !== "#" + route) history.pushState(null, "", "#" + route);
+      applyRoute({ focus });
+    }
+
+    function setNavOpen(open, { restoreFocus = false } = {}) {
+      if ((managerApp.dataset.navOpen === "true") === open) return;
+      managerApp.dataset.navOpen = String(open);
+      navToggle.setAttribute("aria-expanded", String(open));
+      navScrim.hidden = !open;
+      pageContent.inert = open;
+      if (open) document.querySelector('.side-nav [aria-current="page"]')?.focus();
+      else if (restoreFocus) navToggle.focus();
+    }
+
+    navToggle.addEventListener("click", () => setNavOpen(managerApp.dataset.navOpen !== "true", { restoreFocus: true }));
+    navScrim.addEventListener("click", () => setNavOpen(false, { restoreFocus: true }));
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape" && managerApp.dataset.navOpen === "true") setNavOpen(false, { restoreFocus: true });
+    });
+    matchMedia("(min-width: 900px)").addEventListener("change", event => { if (event.matches) setNavOpen(false); });
+    addEventListener("hashchange", () => applyRoute({ focus: true }));
+    addEventListener("popstate", () => applyRoute({ focus: true }));
+
+    // Live output only polls while its page is open.
+    onView("logs", () => {
+      loadLogs(activeLogService, { forceFollow: true }).finally(() => scheduleLogPoll(logPollIntervalMs));
+    }, () => {
+      clearTimeout(logPollTimer);
+      logRequestController?.abort();
+    });
+
+    // ── Checks and sidebar badges ───────────────────────────────────────
+    const CHECK_ICONS = Object.freeze({
+      ok: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 6.3l2.3 2.2 4.7-5"/></svg>',
+      warn: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M6 2.6v4.2M6 9.3v.1"/></svg>',
+      bad: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.3 3.3l5.4 5.4M8.7 3.3L3.3 8.7"/></svg>',
+      unknown: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3.5 6h5"/></svg>',
+      running: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 1.8a4.2 4.2 0 1 1-4.2 4.2"/></svg>'
+    });
+    const CHECK_WORDS = Object.freeze({ ok: "正常", warn: "需要注意", bad: "需要处理", unknown: "未确认", running: "检查中" });
+    const CHECK_ORDER = Object.freeze({ bad: 0, warn: 1, running: 2, unknown: 3, ok: 4 });
+    const TONE_RANK = Object.freeze({ ok: 0, unknown: 1, warn: 2, bad: 3 });
+    const MANAGER_LABELS = Object.freeze({ "Restart needed": "代码已更新，需要重启 Manager", Restarting: "正在重启", "Restart failed": "重启失败",
+      Checking: "正在检查重启条件", "Restart blocked": "重启被阻止", Unconfirmed: "重启未确认" });
+    const nodeCheck = { list: null, error: "", results: new Map(), checkedAt: null, loading: null };
+    const checksRunning = new Set();
+    let envDraft = { count: 0, blocked: false };
+    let repoSkipNote = "";
+    let checkAllRunning = false;
+    let lastCheckAt = null;
+
+    function clock(value) {
+      return value ? new Date(value).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "";
+    }
+
+    // Called by the configuration editor whenever its draft changes.
+    function onEnvDraft(count, blocked) {
+      if (envDraft.count === count && envDraft.blocked === blocked) return;
+      envDraft = { count, blocked };
+      renderChecks();
+    }
+
+    function repoCheck() {
+      if (checksRunning.has("repo")) return ["running", "正在获取远程更新…"];
+      if (repoError) return ["bad", "无法读取 Git 状态"];
+      if (!repo) return ["unknown", "正在读取 Git 状态…"];
+      if (!repo.available) return ["bad", "Git 不可用"];
+      if (repo.updateTarget || repo.updatePending) return ["bad", "上次更新未完成，需要重试"];
+      if (repo.inProgress) return ["bad", "有未完成的合并或变基"];
+      if (repo.ahead && repo.behind) return ["bad", "本地分支与远程已分叉"];
+      if (repo.conflicts?.length) return ["bad", "本地修改与新提交冲突"];
+      if (!repo.branch || !repo.upstream) return ["warn", "当前分支没有上游，无法检查更新"];
+      if (repo.behind) return ["warn", "落后 " + repo.behind + " 个提交" + (repo.upstreamHead ? " · " + repo.upstreamHead.short + " " + repo.upstreamHead.subject : "")];
+      if (repoSkipNote) return ["unknown", repoSkipNote];
+      if (!repo.lastFetchedAt) return ["unknown", "尚未检查远程更新"];
+      return ["ok", "已是最新", clock(repo.lastFetchedAt)];
+    }
+
+    function nodesCheck() {
+      if (checksRunning.has("nodes")) return ["running", "正在测试节点连接…"];
+      let tone = "ok";
+      const parts = [];
+      const worse = next => { if (TONE_RANK[next] > TONE_RANK[tone]) tone = next; };
+      if (SERVER_ROLE !== "primary") {
+        const local = state?.services?.find(item => item.id === "worker");
+        if (!local) { worse("unknown"); parts.push("正在读取本机节点"); }
+        else if (!local.running) { worse(SERVER_ROLE === "worker" ? "bad" : "warn"); parts.push("本机节点未运行"); }
+        else if (!local.healthy) { worse("warn"); parts.push("本机节点异常"); }
+        else if (local.capabilities && !local.capabilities.vulkan) { worse("warn"); parts.push("本机 Vulkan 不可用"); }
+        else parts.push("本机节点在线");
+      }
+      if (SERVER_ROLE !== "worker") {
+        const list = nodeCheck.list;
+        if (nodeCheck.error) { worse("warn"); parts.push("无法读取节点列表"); }
+        else if (!list) { worse("unknown"); parts.push("正在读取节点列表"); }
+        else {
+          const enabled = list.servers.filter(item => item.enabled);
+          const current = list.servers.find(item => item.id === list.defaultId);
+          if (current && !current.enabled) { worse("bad"); parts.push("默认节点 " + current.name + " 已停用"); }
+          if (!list.servers.length) parts.push("没有已配对节点，新上传由主服务器处理");
+          else if (!nodeCheck.checkedAt) { worse("unknown"); parts.push("已配对 " + list.servers.length + " 个节点，尚未测试连接"); }
+          else {
+            const results = enabled.map(item => nodeCheck.results.get(item.id)).filter(Boolean);
+            const failed = results.filter(item => item.failed).length;
+            const incompatible = results.filter(item => item.compatibility === "incompatible").length;
+            const partial = results.filter(item => item.compatibility === "partial").length;
+            if (incompatible) { worse("bad"); parts.push(incompatible + " 个节点不兼容"); }
+            if (failed) { worse("warn"); parts.push(failed + " 个节点无法连接"); }
+            if (partial) { worse("warn"); parts.push(partial + " 个节点部分兼容"); }
+            if (!incompatible && !failed && !partial) parts.push(enabled.length + " 个节点连接正常");
+          }
+        }
+      }
+      return [tone, parts.join(" · "), tone === "ok" && nodeCheck.checkedAt ? clock(nodeCheck.checkedAt) : ""];
+    }
+
+    function collectChecks() {
+      const rows = [];
+      const add = (id, name, link, [tone, text, end = ""]) => rows.push({ id, name, link, tone, text, end });
+      const services = state?.services || [];
+      if (checksRunning.has("services")) add("services", "服务状态", "#services", ["running", "正在刷新服务状态…"]);
+      else if (syncState.dataset.state === "offline") add("services", "服务状态", "#services", ["bad", "无法连接 Manager，状态未更新"]);
+      else if (!state) add("services", "服务状态", "#services", ["unknown", "正在读取服务状态…"]);
+      else {
+        const problems = services.filter(item => !item.healthy);
+        add("services", "服务状态", "#services", problems.length
+          ? ["bad", problems.map(item => item.name + "（" + serviceState(item).label + "）").join("、")]
+          : ["ok", services.length + "/" + services.length + " 健康", clock(lastSyncAt)]);
+      }
+      if (SERVER_ROLE !== "worker") {
+        add("schema", "数据库迁移", "#updates", !repo ? ["unknown", repoError ? "无法读取 Git 状态" : "正在读取…"]
+          : repo.appLaunchBlockReason ? ["bad", "API 和 Web 暂停启动，需要先升级 CMS 数据结构"]
+          : repo.schemaPending ? ["warn", "有待执行的 CMS 数据结构升级"]
+          : repo.schemaUnconfirmed ? ["warn", "本地 CMS 数据结构版本未确认"]
+          : ["ok", "无待执行"]);
+      }
+      add("repo", "代码更新", "#updates", repoCheck());
+      add("nodes", "处理节点", "#nodes", nodesCheck());
+      if (SERVER_ROLE !== "worker") {
+        const config = state?.uploadTokens;
+        const upload = config?.tokens?.find(item => item.id === "upload");
+        const article = config?.tokens?.find(item => item.id === "article");
+        add("credentials", "发布凭据", "#credentials", !config ? ["unknown", "正在读取…"]
+          : config.blocked ? ["bad", "无法读取 API 配置"]
+          : !upload && !article ? ["unknown", "API 未报告令牌状态"]
+          : !upload?.configured ? ["bad", "未配置视频与相簿令牌"]
+          : !article?.configured ? ["warn", "未配置文章令牌"]
+          : ["ok", article.inherited ? "已配置，文章共用视频令牌" : "两项令牌均已配置"]);
+      }
+      add("env", "环境变量", "#env", envDraft.count ? ["warn", envDraft.count + " 项修改尚未保存"]
+        : envDraft.blocked ? ["warn", "配置文件暂不可编辑"] : ["ok", "没有未保存的修改"]);
+      const manager = state?.manager ? managerState(state.manager, "") : null;
+      add("manager", "Manager", "#system", !manager ? ["unknown", "正在读取…"]
+        : manager.cls === "ok" ? ["ok", "运行正常 · 已运行 " + formatDuration(state.manager.uptime)]
+        : [manager.cls === "off" ? "bad" : "warn", MANAGER_LABELS[manager.label] || manager.label]);
+      if (latestOperation) {
+        const label = taskLabel(latestOperation);
+        add("operation", "上次操作", "#tasks", latestOperation.state === "running" ? ["running", "正在" + label]
+          : latestOperation.state === "succeeded" ? ["ok", label + " · 完成", clock(latestOperation.startedAt)]
+          : ["bad", label + " · 失败", clock(latestOperation.startedAt)]);
+      }
+      return rows.sort((a, b) => CHECK_ORDER[a.tone] - CHECK_ORDER[b.tone]);
+    }
+
+    function setBadge(name, text, tone, spoken) {
+      const badge = document.querySelector('[data-badge="' + name + '"]');
+      if (!badge) return;
+      badge.hidden = !text && tone !== "running";
+      if (badge.textContent !== (text || "")) badge.textContent = text || "";
+      badge.dataset.tone = tone || "";
+      const link = badge.closest("a");
+      const label = link.querySelector(".nav-label").textContent;
+      if (spoken && !badge.hidden) link.setAttribute("aria-label", label + "，" + spoken);
+      else link.removeAttribute("aria-label");
+    }
+
+    function renderChecks() {
+      const rows = collectChecks();
+      const byId = Object.fromEntries(rows.map(row => [row.id, row]));
+      replaceKeepingFocus(checkList, rows.map(row => '<li class="check" data-check="' + row.id + '" data-tone="' + row.tone + '">'
+        + '<span class="check-icon" aria-hidden="true">' + CHECK_ICONS[row.tone] + '</span>'
+        + '<a class="check-name" href="' + row.link + '">' + esc(row.name) + '</a>'
+        + '<span class="check-text"><span class="sr-only">' + CHECK_WORDS[row.tone] + '：</span>' + esc(row.text) + '</span>'
+        + '<span class="check-end">' + (row.tone === "warn" || row.tone === "bad"
+          ? '<a href="' + row.link + '" aria-label="处理' + esc(row.name) + '">去处理</a>' : esc(row.end)) + '</span></li>').join(""));
+      const attention = rows.filter(row => row.tone === "warn" || row.tone === "bad");
+      const worst = attention.some(row => row.tone === "bad") ? "bad" : "warn";
+      const note = attention.length ? attention.length + " 项需要处理" : rows.some(row => row.tone === "unknown") ? "部分项目尚未确认" : "全部正常";
+      const checksNote = document.getElementById("checksNote");
+      if (checksNote.textContent !== note) checksNote.textContent = note;
+      setBadge("overview", attention.length ? String(attention.length) : "", worst, attention.length + " 项需要处理");
+      const mobile = document.getElementById("mobileBadge");
+      mobile.hidden = !attention.length;
+      mobile.textContent = attention.length ? attention.length + " 项需要处理" : "";
+      mobile.dataset.tone = worst;
+      if (state) {
+        const healthy = state.services.filter(item => item.healthy).length;
+        const total = state.services.length;
+        setBadge("services", healthy + "/" + total, healthy === total ? "ok" : "bad", healthy + "/" + total + " 健康");
+      }
+      if (latestOperation?.state === "running") setBadge("tasks", "", "running", "正在执行任务");
+      else if (byId.operation?.tone === "bad" && observedOperations.has(latestOperation.id)) setBadge("tasks", "!", "bad", "上次操作失败");
+      else setBadge("tasks", mediaJobCount ? String(mediaJobCount) : "", "accent", mediaJobCount + " 个媒体任务");
+      const nodes = byId.nodes;
+      setBadge("nodes", nodes.tone === "bad" || nodes.tone === "warn" ? "!" : nodeCheck.list?.servers.length ? String(nodeCheck.list.servers.length) : "",
+        nodes.tone === "bad" || nodes.tone === "warn" ? nodes.tone : "", nodes.tone === "bad" || nodes.tone === "warn" ? nodes.text : nodeCheck.list?.servers.length + " 个已配对节点");
+      const update = [byId.repo, byId.schema].filter(Boolean).find(row => row.tone === "bad") || (repo?.behind ? null : [byId.repo, byId.schema].find(row => row?.tone === "warn"));
+      if (update) setBadge("updates", "!", update.tone, update.text);
+      else setBadge("updates", repo?.behind ? String(repo.behind) : "", "accent", repo?.behind + " 个新提交");
+      setBadge("env", envDraft.count ? String(envDraft.count) : "", "warn", envDraft.count + " 项未保存");
+      const credentials = byId.credentials;
+      setBadge("credentials", credentials && (credentials.tone === "bad" || credentials.tone === "warn") ? "!" : "", credentials?.tone, credentials?.text);
+      const manager = byId.manager;
+      setBadge("system", manager.tone === "bad" || manager.tone === "warn" ? "!" : "", manager.tone, manager.text);
+      const time = document.getElementById("checkTime");
+      const text = checkAllRunning ? "正在检查…" : lastCheckAt ? "上次全部检查 " + clock(lastCheckAt) : "尚未执行全部检查";
+      if (time.textContent !== text) time.textContent = text;
+    }
+
+    function renderTaskStrip() {
+      const strip = document.getElementById("taskStrip");
+      const operation = latestOperation;
+      // A failure observed on this page stays visible until the next operation.
+      const failed = operation && operation.state !== "running" && operation.state !== "succeeded" && observedOperations.has(operation.id);
+      strip.hidden = !(operation?.state === "running" || failed) || currentView === "overview" || currentView === "tasks";
+      if (!operation) return;
+      strip.dataset.tone = failed ? "bad" : "running";
+      const phase = operation.state === "running" ? taskPhase(operation) : "";
+      const text = failed ? "需要处理 · " + taskLabel(operation) + "失败" : "正在执行 · " + taskLabel(operation) + (phase ? " · " + phase : "");
+      const target = document.getElementById("taskStripText");
+      if (target.textContent !== text) target.textContent = text;
+    }
+
+    async function loadNodeList() {
+      if (SERVER_ROLE === "worker") return;
+      if (nodeCheck.loading) return nodeCheck.loading;
+      nodeCheck.loading = (async () => {
+        try {
+          const response = await managerFetch(apiPath("/api/worker/connections"), { cache: "no-store", signal: AbortSignal.timeout(22000) });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok || !data.ok) throw new Error(data.error || "节点列表不可用");
+          nodeCheck.list = data;
+          nodeCheck.error = "";
+        } catch (error) {
+          nodeCheck.error = error.message;
+        } finally {
+          nodeCheck.loading = null;
+          renderChecks();
+        }
+      })();
+      return nodeCheck.loading;
+    }
+
+    // Same request as 测试连接 on the node page, three nodes at a time.
+    async function checkNodes() {
+      await loadNodeList();
+      const servers = nodeCheck.list?.servers.filter(item => item.enabled) || [];
+      const results = new Map();
+      const queue = servers.values();
+      await Promise.all(Array.from({ length: Math.min(3, servers.length) }, async () => {
+        for (const server of queue) {
+          try {
+            const response = await managerFetch(apiPath("/api/worker/connections"), { method: "POST", headers: MUTATION_HEADERS,
+              body: JSON.stringify({ action: "check", id: server.id }), cache: "no-store", signal: AbortSignal.timeout(22000) });
+            const data = await response.json().catch(() => ({}));
+            if (!response.ok || !data.ok) throw new Error(data.error || "连接失败");
+            results.set(server.id, { compatibility: data.capabilities?.compatibility });
+          } catch (error) {
+            results.set(server.id, { failed: true, message: error.message });
+          }
+        }
+      }));
+      if (nodeCheck.list) {
+        nodeCheck.results = results;
+        nodeCheck.checkedAt = new Date();
+      }
+    }
+
+    async function waitForIdle(limitMs) {
+      const started = Date.now();
+      while ((busy || trackedOperationId) && Date.now() - started < limitMs) await new Promise(resolve => setTimeout(resolve, 400));
+    }
+
+    // 全部检查: status, node connections, then a Git fetch unless other work runs.
+    async function runAllChecks() {
+      if (checkAllRunning) return;
+      checkAllRunning = true;
+      const button = document.getElementById("checkAll");
+      const steps = SERVER_ROLE === "worker" ? ["services", "repo"] : ["services", "nodes", "repo"];
+      button.disabled = true;
+      try {
+        for (const [index, step] of steps.entries()) {
+          button.textContent = "检查中 " + (index + 1) + "/" + steps.length;
+          checksRunning.add(step);
+          renderChecks();
+          if (step === "services") {
+            await refresh();
+            await loadRepo();
+          } else if (step === "nodes") {
+            await checkNodes();
+          } else if (busy || !statusAvailable || !repo || repoBlockReason("fetch")) {
+            repoSkipNote = busy ? "有操作正在进行，已跳过远程检查" : "暂时无法检查远程更新";
+          } else {
+            repoSkipNote = "";
+            await runRepoAction("fetch");
+            await waitForIdle(120000);
+            await loadRepo();
+          }
+          checksRunning.delete(step);
+        }
+        lastCheckAt = new Date();
+        const attention = collectChecks().filter(row => row.tone === "warn" || row.tone === "bad").length;
+        notify(attention ? "全部检查完成 · " + attention + " 项需要处理" : "全部检查完成，一切正常");
+      } finally {
+        checksRunning.clear();
+        checkAllRunning = false;
+        button.disabled = false;
+        button.textContent = "全部检查";
+        renderChecks();
+      }
+    }
+    document.getElementById("checkAll").addEventListener("click", runAllChecks);
+    // Refresh the node list for the overview whenever it opens; never test nodes unasked.
+    onView("overview", () => { void loadNodeList(); });
 
     document.addEventListener("click", (event) => {
       const roleButton = event.target.closest("[data-role]");
@@ -5748,18 +6601,11 @@ function html(csrfToken = "") {
         return;
       }
 
-      const jumpButton = event.target.closest("[data-jump]");
-      if (jumpButton) {
-        jumpToService(jumpButton.dataset.jump);
-        return;
-      }
-
       const logButton = event.target.closest("[data-log]");
       if (logButton) {
-        if (!logButton.closest("#outputMonitor")) {
-          outputMonitor.scrollIntoView({ behavior: "smooth", block: "start" });
-        }
-        selectLogSource(logButton.dataset.log);
+        // Log buttons elsewhere open the 日志 page on their source.
+        if (!logButton.closest("#outputMonitor")) navigate("logs/" + logButton.dataset.log);
+        else selectLogSource(logButton.dataset.log);
         return;
       }
 
@@ -5816,12 +6662,7 @@ function html(csrfToken = "") {
       }
     });
     log.addEventListener("scroll", updateFollowPill, { passive: true });
-    // In the two-column console the rest of the rail sits under the task card,
-    // so its sticky offset follows that card's height.
-    const activityCard = document.getElementById("activity");
-    new ResizeObserver(() => {
-      activityCard.parentElement.style.setProperty("--activity-height", activityCard.offsetHeight + "px");
-    }).observe(activityCard);
+    document.getElementById("sideHost").textContent = location.host;
     // Do not advertise usable mutation controls before the first status response.
     syncActionControls();
     syncArticleTokenInput();
@@ -5830,12 +6671,10 @@ function html(csrfToken = "") {
       setActionReadout("登录状态已更新。上次操作未执行，请重新确认后操作。");
       history.replaceState(null, "", API_BASE || "/");
     }
+    applyRoute();
+    renderChecks();
     refresh();
     loadRepo();
-    selectLogSource(activeLogService).catch((error) => {
-      lastLogError = "refresh failed: " + error.message;
-      updateLogControls();
-    });
     setInterval(() => {
       if (document.visibilityState === "visible") {
         refresh(true);
@@ -5848,7 +6687,7 @@ function html(csrfToken = "") {
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         refresh(true);
-        if (logPollingEnabled) {
+        if (logPollingEnabled && isView("logs")) {
           loadLogs(activeLogService).finally(() => scheduleLogPoll(logPollIntervalMs));
         }
       } else {

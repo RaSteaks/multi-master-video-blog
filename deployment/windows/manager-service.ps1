@@ -9,7 +9,7 @@ param(
 )
 $ErrorActionPreference = "Stop"
 if ($ExpectedPid) {
-  # The dashboard redirects both streams to a UTF-8 log with no console.
+  # Legacy dashboard callers redirect both streams to a UTF-8 log.
   [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
   $ProgressPreference = "SilentlyContinue"
 }
@@ -17,7 +17,7 @@ function Write-RestartStep([string]$Message) {
   if ($ExpectedPid) { Write-Host "[$([DateTime]::UtcNow.ToString('o'))] $Message" }
 }
 Write-RestartStep "Resolving Node executable."
-# A dashboard handoff must launch the same runtime that passed preflight.
+# Honor the runtime selected by the caller.
 $NodePath = (Get-Command -Name $NodePath -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
 # Resolve the same configured port as the Node manager, without exposing credentials.
 if (-not $Port) {
@@ -45,7 +45,7 @@ function Assert-ManagerOwner($OwnerId) {
 function Stop-Manager {
   Write-RestartStep "Checking listener on port $Port for expected PID $ExpectedPid."
   $owners = @(Get-ManagerOwners)
-  # A delayed dashboard request must never stop a successor on the same port.
+  # A delayed request must never stop a successor on the same port.
   if ($ExpectedPid -and ($owners.Count -ne 1 -or $owners[0] -ne $ExpectedPid)) {
     throw "Manager PID $ExpectedPid no longer owns port $Port. Restart cancelled."
   }

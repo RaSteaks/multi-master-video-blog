@@ -551,17 +551,28 @@ readout controls and the em-relative station signs use the `support*` radii.
   during operations, retain keyboard focus across polling, and show actual named
   phases and terminal failures rather than estimated percentages. The command
   and recovery contract is documented in `docs/deployment.md`.
-  From 1200px a two-column console keeps stack health, the 2 × 2 service cards
-  and live output in the main column. A 380px rail holds the current task, then
-  the source repository and the Manager itself. The current-task card is the
-  only sticky element. It merges the live phase, the latest command feedback
-  and the latest operation's steps, which fold once that operation succeeds.
-  Rail items span every row, so a tall task card never pushes the services
-  down. Narrower layouts use one column in the same priority order, which is
-  also the DOM and focus order; from 900px the repository and Manager panels
-  pair up. Settings (credentials, configuration backup, database facts) form a
-  separate band after the console. The rail shows the three newest incoming
-  commits; checkout details and commands stay in disclosures.
+  A 232px sidebar groups every feature into hash-routed pages in one document
+  (spec: `docs/manager-console-redesign.md`): 总览; 运行 (服务, 任务, 日志);
+  视频处理 (处理节点); 维护 (代码更新, 环境变量, 发布凭据, 备份迁移); 系统
+  (Manager). Navigation, page titles and new components are Chinese; copy inside
+  older panels is unchanged until a separate language pass. Each link carries a
+  status badge as text plus tone (healthy count, new commits, unsaved drafts,
+  `!` for attention), and the active link uses an accent-tinted fill, not a
+  colored edge. Hidden pages keep receiving status updates, so switching is
+  instant and drafts survive; reload, Back and deep links (`#logs/api`,
+  `#services/web`) reopen the same page. User navigation moves focus to the page
+  heading. Below 900px the sidebar becomes a drawer behind 菜单 with inert
+  content. The overview shows a compact health banner, a service table with
+  lifecycle, log and open actions plus the whole-stack controls, a 健康检查 list
+  (attention rows first, each linking to the page that fixes it, with one
+  全部检查 action: status, node connection tests, then a Git fetch that is skipped
+  while work runs), and the current-task card. From 1360px the table and the
+  checks sit side by side. The current-task card moves between 总览 and 任务;
+  other pages show a slim sticky task strip while work runs or after a failure
+  seen in this page. Live output polls only while 日志 is open. Node connections
+  and the configuration editor load when their page opens and clear revealed
+  pairing codes or tokens when it closes. Worker quick setup, GPU test, startup
+  and pairing live on 处理节点; media jobs live on 任务.
   Application updates show dependency installation as a named journal phase and
   reuse the existing log viewer for Dependencies. Confirmation explains the
   stop/install/build/start order and failure recovery; percentages are not guessed.

@@ -7,6 +7,14 @@ const { execFileSync } = require("node:child_process");
 const { webkit } = require("playwright");
 const { startAuthFixture } = require("./helpers/manager-auth-fixture.cjs");
 
+// Features live on sidebar pages. Narrow viewports open the drawer first.
+async function show(page, name) {
+  await page.locator("#managerApp").waitFor({ state: "attached" });
+  if (await page.locator("#navToggle").isVisible()) await page.locator("#navToggle").click();
+  await page.locator('.side-nav a[data-nav="' + name + '"]').click();
+  await page.locator('[data-view="' + name + '"]').waitFor();
+}
+
 async function checkLayouts(browser, desktop, root, output, report, scenario, button) {
   // Reuse only the isolated fixture session. Touch emulation is fixed at context creation.
   const mobile = await browser.newPage({
@@ -15,7 +23,7 @@ async function checkLayouts(browser, desktop, root, output, report, scenario, bu
   });
   mobile.on("pageerror", error => report.errors.push(error.message));
   try {
-    await mobile.goto(root);
+    await mobile.goto(root + "#updates");
     await mobile.getByRole("button", { name: button, exact: true }).waitFor();
     for (const page of [desktop, mobile]) {
       const panel = page.locator("#repoPanel");
@@ -32,22 +40,16 @@ async function checkLayouts(browser, desktop, root, output, report, scenario, bu
           return check.offsetTop === pull.offsetTop;
         }), true);
         if (scenario === "guard") {
-          if (size === 1280) {
-            const readable = await page.locator("#overview").evaluate(banner => {
-              const text = banner.querySelector(".overview-text").getBoundingClientRect();
-              const counts = banner.querySelector(".counts").getBoundingClientRect();
-              return text.width > 250 && text.right < counts.left;
-            });
-            assert.ok(readable, "The launch warning must leave room for service health and counts");
-          }
           const card = page.locator('[data-card="api"]');
-          const reason = await card.locator("[data-launch-block]").innerText();
+          const reason = await card.locator("[data-launch-block]").textContent();
           assert.match(reason, /CMS migration incomplete.*Retry update/);
+          // The overview names the same reason beside the whole-stack controls.
+          assert.equal(await page.locator(".ov-services [data-launch-block]").textContent(), reason);
           for (const control of await page.locator('[data-id="api"][data-action="start"], [data-id="web"][data-action="rebuild-restart"], [data-web-mode], [data-stack="restart-all"], #saveTokensButton').all()) {
             assert.equal(await control.isDisabled(), true);
             assert.equal(await control.getAttribute("title"), reason);
           }
-          assert.equal(await page.locator('[data-id="cms"][data-action="restart"]').isEnabled(), true);
+          assert.equal(await page.locator('#cards [data-id="cms"][data-action="restart"]').isEnabled(), true);
           await card.evaluate(element => element.scrollIntoView({ block: "center", behavior: "instant" }));
         } else if (scenario !== "retry") {
           await pull.click();
@@ -149,7 +151,7 @@ async function main() {
     fixture.context.process.execPath = process.execPath;
     vm.runInContext(`
       var calls = [], managerChanged = [], fixtureStatus = allStatus, stopped = new Set();
-      var supervisor = { kind: "windows-process", script: "deployment/windows/manager-service.ps1", canRestart: true };
+      var supervisor = { kind: "windows-process", canRestart: true };
       // The vm fixture has no require.cache; mark the file a real Manager loads.
       loadedCode.set("scripts/manager-dashboard.cjs", {});
       allStatus = async () => {
@@ -203,6 +205,7 @@ async function main() {
     await page.locator("#password").fill(fixture.password);
     await page.getByRole("button", { name: "登录", exact: true }).click();
     await page.waitForURL(root);
+    await show(page, "updates");
     const panel = page.locator("#repoPanel");
     const check = page.getByRole("button", { name: "Check for updates", exact: true });
     const pull = page.locator('[data-repo="pull"]');
@@ -248,8 +251,9 @@ async function main() {
       await page.waitForResponse(response => response.url().endsWith("/api/manager/status") && response.status() === 401);
       // A second probe proves that session expiry alone did not end polling.
       await page.waitForResponse(response => response.url().endsWith("/api/manager/status"), { timeout: 7000 });
-      assert.equal(page.url(), root);
-      assert.equal(await check.isDisabled(), true);
+      assert.equal(page.url().split("#")[0], root);
+      // Commands stay locked on every page, including ones not shown.
+      assert.equal(await page.locator('[data-repo="fetch"]').isDisabled(), true);
       const port = Number(new URL(fixture.url).port);
       await fixture.close();
       fixture = await startAuthFixture({ ...fixtureOptions, port });
@@ -278,6 +282,9 @@ async function main() {
     assert.equal(await panel.locator(".repo-foot summary").innerText(), "Checkout and commands");
     await panel.getByRole("button", { name: "Git output" }).click();
     assert.equal(await page.locator('#outputMonitor [data-log="repo"]').getAttribute("aria-pressed"), "true");
+    assert.equal(new URL(page.url()).hash, "#logs/repo");
+    await page.goBack();
+    await page.locator('[data-view="updates"]').waitFor();
     report.checks.push("Two repository actions, disabled Up to date with a reason and a separate Git output link");
 
     // A server customization of a tracked file survives an unrelated update.
@@ -333,7 +340,7 @@ async function main() {
       await pullOnly.check();
       assert.equal(await confirm.innerText(), "Pull only");
       assert.match(await confirm.getAttribute("class"), /\bprimary\b/);
-      assert.deepEqual(await steps.allTextContents(), ["Run Update API + Web (Services panel)", "Restart Manager"]);
+      assert.deepEqual(await steps.allTextContents(), ["Run Update API + Web (应用更新)", "Restart Manager"]);
     }
     await confirm.click();
     await waitForResult("Completed · Fast-forwarded main");
@@ -359,10 +366,13 @@ async function main() {
       assert.equal(calls(), "verify,check-build,pull,web:stop,build,web:start");
       await page.screenshot({ path: path.join(output, "production-web-updated.png"), fullPage: true });
       report.checks.push("Linux checkout Pull restarts only API, then rebuilds and restarts only production Web for the next commit");
+      await show(page, "services");
       await page.locator('[data-action="rebuild-restart"][data-id="web"]').click();
       await confirm.click();
+      await show(page, "tasks");
       await page.getByText("Build and restart Web", { exact: true }).waitFor();
       await waitForResult("Completed");
+      await show(page, "updates");
       assert.equal(calls(), "check-build,web:stop,build,web:start");
       report.checks.push("Production Web can also be rebuilt and restarted without another Git update");
       const schema = await publish({ "shared/project-layouts.cjs": "// fixture new layout schema\n" }, "Upgrade project schema");
@@ -445,7 +455,7 @@ async function main() {
       return;
     }
     await pullOnly.check();
-    assert.deepEqual(await steps.allTextContents(), ["Run Update API + Web (Services panel)"]);
+    assert.deepEqual(await steps.allTextContents(), ["Run Update API + Web (应用更新)"]);
     await update.check();
     assert.equal(await confirm.innerText(), "Pull and update");
     assert.match(await confirm.getAttribute("class"), /\bwarn\b/);
@@ -473,7 +483,7 @@ async function main() {
     assert.deepEqual(await steps.allTextContents(), maintenance);
     await plan.screenshot({ path: path.join(output, "cms-maintenance.png") });
     await pullOnly.check();
-    assert.deepEqual(await steps.allTextContents(), [...maintenance, "Run Update API + Web (Services panel)"]);
+    assert.deepEqual(await steps.allTextContents(), [...maintenance, "Run Update API + Web (应用更新)"]);
     await update.check();
     await confirm.click();
     await waitForResult("Verify root/CMS dependencies and install any remaining changes before restarting CMS. Restart Directus CMS.");
@@ -663,9 +673,11 @@ async function main() {
     assertPull("/api/repo/pull", mixed, { supersedeTarget: failedSchema });
     assert.equal(calls(), "verify,pull");
     await waitForNotice("schema upgrades are pending");
-    await page.locator('[data-id="cms"][data-action="restart"]').click();
+    await show(page, "services");
+    await page.locator('#cards [data-id="cms"][data-action="restart"]').click();
     await confirm.click();
     await waitForResult("Completed · Healthy");
+    await show(page, "updates");
     assert.equal(calls(), "cms:stop,cms:start");
     vm.runInContext("schemaFails = false", fixture.context);
     await openPlan("Apply schema");
@@ -700,9 +712,10 @@ async function main() {
     await page.screenshot({ path: path.join(output, "local-conflict.png"), fullPage: true });
     report.checks.push("A conflicting local edit disables Pull with the reason before any change");
 
+    await show(page, "system");
     const managerPanel = page.locator("#managerPanel");
     const restart = page.getByRole("button", { name: "Restart Manager", exact: true });
-    assert.match(await managerPanel.innerText(), /Running[\s\S]*1h 2m[\s\S]*70\.0 MiB[\s\S]*2\.4 ms[\s\S]*manager-service\.ps1/);
+    assert.match(await managerPanel.innerText(), /Running[\s\S]*1h 2m[\s\S]*70\.0 MiB[\s\S]*2\.4 ms[\s\S]*Node\.js \(Windows\)/);
     vm.runInContext(`
       managerChanged = ["scripts/manager-dashboard.cjs"];
       supervisor = { kind: "systemd", unit: "video-blog-manager.service", unitState: "active", canRestart: false,
@@ -726,7 +739,9 @@ async function main() {
       === getComputedStyle(document.querySelector("#managerBadge")).color);
     report.checks.push("Changed Manager code highlights an available restart and shows the reason for a blocked restart");
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await show(page, "updates");
     await page.locator("#repoPanel").screenshot({ path: path.join(output, "repository-mobile-dark.png") });
+    await show(page, "system");
     await managerPanel.screenshot({ path: path.join(output, "manager-mobile-dark.png") });
     report.checks.push("Manager panel reports runtime facts and code that changed on disk; narrow dark layout fits");
 

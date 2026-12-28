@@ -4,10 +4,10 @@ function workerStyles() {
   return `
     #workerLinks { min-width: 0; overflow-wrap: anywhere; }
     #workerLinks [hidden] { display: none; }
-    #workerLinks > summary { cursor: pointer; font-size: 16px; font-weight: 600; padding: 15px 16px; }
-    #workerLinks > summary span { margin-inline-start: 10px; color: var(--muted); font: 13px var(--font); }
+    #workerLinks > .panel-head p { flex-basis: 100%; color: var(--muted); font-size: 13px; }
     #workerLinks fieldset { border: none; min-width: 0; margin: 0; padding: 0; }
-    #workerLinks .link-block { display: grid; gap: 12px; border-top: 1px solid var(--line); padding: 16px; }
+    #workerLinks .link-block { display: grid; gap: 12px; padding: 16px; }
+    #workerLinks .link-block + .link-block { border-top: 1px solid var(--line); }
     #workerLinks h3 { font-size: 15px; font-weight: 600; }
     #workerLinks .link-fields { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, .8fr) minmax(0, 1fr); gap: 12px; }
     #workerLinks .cred-input { width: 100%; min-width: 0; margin-top: 5px; }
@@ -39,7 +39,6 @@ function workerStyles() {
     #linkInviteResult { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; }
     #linkInviteResult .link-note { grid-column: 1 / -1; }
     @media (max-width: 740px) {
-      #workerLinks > summary span { display: block; margin: 4px 0 0 16px; }
       #workerLinks .link-fields, #workerLinks .link-direct { grid-template-columns: minmax(0, 1fr); }
       #linkInviteResult { grid-template-columns: minmax(0, 1fr); }
       #workerLinks .worker-tools { width: 100%; }
@@ -50,8 +49,9 @@ function workerStyles() {
 
 function workerSection(role) {
   const receiver = role !== "worker";
-  return `<details class="panel" id="workerLinks" lang="zh-CN">
-    <summary>视频节点连接<span>${receiver ? "主站配对、连接测试和默认处理服务器" : "为主站生成一次性配对码"}</span></summary>
+  return `<section class="panel" id="workerLinks" lang="zh-CN" aria-labelledby="workerLinksTitle">
+    <header class="panel-head"><h2 id="workerLinksTitle">${receiver ? "节点连接" : "主站配对"}</h2>
+      <p>${receiver ? "配对节点、测试连接，并选择新上传的默认处理服务器。" : "为主站生成一次性配对码。"}</p></header>
     <fieldset id="linkControls">
     ${receiver ? `<div class="link-block">
       <div class="link-bar"><h3 id="linkDefault">主站处理分配</h3>
@@ -101,7 +101,7 @@ function workerSection(role) {
     </div>` : ""}
     </fieldset>
     <p class="notice link-message" id="linkMessage" role="status" hidden></p>
-  </details>`;
+  </section>`;
 }
 
 // Mounted outside the polling service cards. A status refresh must not
@@ -244,7 +244,7 @@ function mountWorkerConnections(videoWorkerOrigin) {
     el("CheckAll").hidden = !list.servers.some(item => item.enabled);
     el("Versions").hidden = el("CheckAll").hidden;
     el("Versions").textContent = "主站 API 运行版本 " + version(list.primaryBuild) +
-      "。节点版本与主站上次获取的上游提交比较。要刷新上游，请先在 Source repository 点击 Check for updates。";
+      "。节点版本与主站上次获取的上游提交比较。要刷新上游，请先在“代码更新”页点击 Check for updates。";
     const current = list.servers.find(item => item.id === list.defaultId);
     el("Default").textContent = current && !current.enabled
       ? "默认节点 " + current.name + " 已停用，请恢复地址或切换处理服务器"
@@ -371,7 +371,7 @@ function mountWorkerConnections(videoWorkerOrigin) {
   }
 
   function reload() {
-    if (!form || !panel.open) return;
+    if (!form || !isView("nodes")) return;
     return run(async () => {
       list = null;
       el("CheckAll").hidden = el("Versions").hidden = true;
@@ -396,7 +396,7 @@ function mountWorkerConnections(videoWorkerOrigin) {
     el("Invite").onclick = () => run(async () => {
       clearCode();
       const invite = await call("invite", {});
-      if (!panel.open) return;
+      if (!isView("nodes")) return;
       el("Code").value = invite.code;
       el("Expiry").textContent = "5 分钟内有效，截止至 " + new Date(invite.expiresAt).toLocaleTimeString() + "。只交给可信的主站管理员。";
       el("InviteResult").hidden = false;
@@ -406,7 +406,7 @@ function mountWorkerConnections(videoWorkerOrigin) {
     el("Copy").onclick = async () => {
       try {
         await navigator.clipboard.writeText(el("Code").value);
-        message("已复制，请在主站的“视频节点连接”中粘贴。");
+        message("已复制，请在主站的“处理节点”页粘贴。");
       } catch { message("无法访问剪贴板，请点“显示”后手动复制。", "warn"); }
     };
     el("Reveal").onclick = () => {
@@ -461,16 +461,10 @@ function mountWorkerConnections(videoWorkerOrigin) {
     if (secret) secret.value = "";
     if (el("Code")) clearCode();
   }
-  panel.ontoggle = () => { if (panel.open) reload(); else clearSecrets(); };
+  // The list loads when the page opens. Leaving it clears a pairing secret
+  // or a revealed pairing code, as closing the old disclosure did.
+  onView("nodes", reload, clearSecrets);
   window.addEventListener("pagehide", clearSecrets);
-  document.addEventListener("click", event => {
-    const button = event.target.closest("[data-open-links]");
-    if (!button) return;
-    if (panel.open) reload();
-    panel.open = true;
-    panel.scrollIntoView({ block: "start" });
-    panel.querySelector("summary").focus({ preventScroll: true });
-  });
   return reload;
 }
 

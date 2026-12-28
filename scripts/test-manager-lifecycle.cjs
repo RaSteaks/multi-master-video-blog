@@ -472,13 +472,16 @@ function browserOperationHarness() {
     let busy=false, submittingOperation=false, trackedOperationId=null, trackedOperationStartedAt="", schemaOperationId=null;
     let operationPollTimer=null, operationPollFailures=0, operationPollInFlight=false;
     let lastOperationSignature="", latestOperationStartedAt="", statusAvailable=true, refreshPromise=null;
-    let readout="", refreshes=0; const finishedOperations=new Set(), MUTATION_HEADERS={};
+    let readout="", refreshes=0, latestOperation=null; const finishedOperations=new Set(), observedOperations=new Set(), MUTATION_HEADERS={};
     const esc=String, apiPath=value=>value;
     function setBusy(value){busy=value;}
     function setActionReadout(value){readout=value;}
     function scheduleOperationPoll(){}
+    function renderTaskStrip(){}
+    function renderChecks(){}
     async function refresh(){refreshes++;statusAvailable=true;}
-  ` + ['managerFetch','renderCurrentTasks','renderOperation','submitOperation','pollOperation'].map(name => {
+  ` + script.match(/    const TASK_NAMES[\s\S]*?(?=\n\n    function taskLabel)/)[0] + '\n'
+    + ['managerFetch','taskLabel','taskPhase','renderCurrentTasks','renderOperation','submitOperation','pollOperation'].map(name => {
     const match=script.match(new RegExp('    (?:async )?function '+name+'\\([\\s\\S]*?^    }','m'));
     assert.ok(match,name);return match[0];
   }).join('\n'),context);
@@ -1420,8 +1423,6 @@ test("Linux Build + Restart verifies the build unit before stopping Web and wait
 test("Manager checks the next process's login and address before handing over", async t => {
   const root = temporaryRoot(t);
   fs.mkdirSync(path.join(root, "scripts"));
-  fs.mkdirSync(path.join(root, "deployment/windows"), { recursive: true });
-  fs.writeFileSync(path.join(root, "deployment/windows/manager-service.ps1"), "");
   const { run } = harness(root, { MANAGER_HOST: "127.0.0.1", MANAGER_PORT: "18072", MANAGER_BASE_PATH: "/control" });
   const write = change => {
     const next = { host: "127.0.0.1", port: 18072, basePath: "/control", authEnabled: true, ...change };
@@ -1495,12 +1496,9 @@ test("post-update Manager handoff requires consent, changed code and a completed
 
 test("Manager restart refuses during work, for foreground processes and when the code on disk cannot load", async t => {
   const root = temporaryRoot(t);
-  fs.mkdirSync(path.join(root, 'deployment/windows'), { recursive: true });
-  fs.writeFileSync(path.join(root, 'deployment/windows/manager-service.ps1'), '');
   let loadError = null;
   const spawned = [];
   const launcher = new EventEmitter();
-  launcher.unref = () => {};
   const childProcess = {
     execFile: (file, args, options, callback) => loadError
       ? callback(Object.assign(new Error('exit 1'), { stderr: loadError }), '', loadError)
@@ -1527,17 +1525,17 @@ test("Manager restart refuses during work, for foreground processes and when the
   await assert.rejects(require("proper-lockfile").lock(operationPath, { realpath: false }), { code: "ELOCKED" });
   await assert.rejects(run('withOperation("web:start", async () => {})'), error => error.statusCode === 409 && /restarting/.test(error.message));
   await run('launchManagerRestart()');
-  assert.equal(spawned[0].file, 'powershell.exe');
-  assert.deepEqual([...spawned[0].args], ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'deployment/windows/manager-service.ps1'), 'restart', '-Port', run('String(PORT)'),
-    '-ExpectedPid', String(process.pid), '-NodePath', process.execPath]);
+  assert.equal(spawned[0].file, process.execPath);
+  assert.deepEqual([...spawned[0].args], [path.join(root, 'scripts/manager-dashboard.cjs'), '--restart-successor']);
+  assert.equal(spawned[0].options.stdio[3], "ipc");
   assert.equal(spawned[0].options.detached, true);
   assert.equal(spawned[0].options.windowsHide, true);
   const log = path.join(root, 'logs/manager.restart.log');
-  assert.match(fs.readFileSync(log, "utf8"), /Launching PowerShell for Manager PID/);
+  assert.match(fs.readFileSync(log, "utf8"), /starting Node successor/);
   fs.writeFileSync(log, "Restart cancelled.");
   launcher.emit("exit", 1, null);
   assert.equal(run("managerRestart.state"), "failed");
-  assert.match(run("managerRestart.message"), /Windows launcher exited/);
+  assert.match(run("managerRestart.message"), /Node successor exited/);
   assert.match((await run('readServiceLogs("manager")')).stdout, /manager.restart.log.*Restart cancelled/s);
   fs.writeFileSync(path.join(root, "logs/manager.out.log"), "ordinary stdout");
   fs.writeFileSync(path.join(root, "logs/manager.err.log"), "启动失败 password=fixture-secret");
@@ -1547,13 +1545,13 @@ test("Manager restart refuses during work, for foreground processes and when the
   await run('withOperation("api:start", async () => ({ message:"fixture" }))');
 });
 
-test("a live Manager detects an early launcher exit and cancels only its own stalled restart", async t => {
+test("a live Manager detects an early successor exit and cancels only its own stalled restart", async t => {
   const launchers = [];
   const { run, context } = harness(temporaryRoot(t), {}, "win32", {
     execFile() {},
     spawn() {
       const launcher = new EventEmitter();
-      launcher.unref = () => {};
+      launcher.pid = 1234;
       launcher.kill = () => (launcher.cancelled = true);
       launchers.push(launcher);
       return launcher;
@@ -1567,7 +1565,7 @@ test("a live Manager detects an early launcher exit and cancels only its own sta
   };
   await run("acceptManagerRestart(async () => {}); launchManagerRestart()");
   launchers[0].emit("exit", 0, null);
-  assert.match(run("managerRestart.message"), /launcher exited \(0\)/);
+  assert.match(run("managerRestart.message"), /successor exited \(0\)/);
   await run("acceptManagerRestart(async () => {}); launchManagerRestart()");
   deadlines[0]();
   assert.equal(launchers[0].cancelled, undefined);
@@ -1575,7 +1573,74 @@ test("a live Manager detects an early launcher exit and cancels only its own sta
   deadlines[1]();
   assert.equal(launchers[1].cancelled, true);
   launchers[1].emit("exit", null, "SIGTERM");
-  assert.match(run("managerRestart.message"), /60 s.*cancelled/);
+  assert.match(run("managerRestart.message"), /timed out after 60 s/);
+});
+
+test("Windows handoff restores the listener on failure and waits for a real Node successor", { timeout: 15000 }, async t => {
+  const { spawn, execFile } = require("node:child_process");
+  const { once } = require("node:events");
+  const root = temporaryRoot(t);
+  const entry = path.join(root, "scripts", "manager-dashboard.cjs");
+  fs.mkdirSync(path.dirname(entry));
+  const probe = require("node:net").createServer();
+  probe.listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const port = probe.address().port;
+  await new Promise(resolve => probe.close(resolve));
+  const env = { ...process.env, MANAGER_HOST: "127.0.0.1", MANAGER_PORT: String(port),
+    MANAGER_BASE_PATH: "/control", MANAGER_AUTH_PASSWORD: "fixture-only" };
+  let child;
+  const { run, context } = harness(root, env, "win32", {
+    execFile,
+    spawn(file, args, options) {
+      child = spawn(file, args, { ...options, env });
+      return child;
+    }
+  });
+  const server = run("server");
+  const exit = Promise.withResolvers();
+  context.process.exit = exit.resolve;
+  const instance = async () => {
+    const response = await fetch("http://127.0.0.1:" + port + "/control/api/manager/status");
+    assert.equal(response.status, 401);
+    return response.headers.get("X-Manager-Instance");
+  };
+  server.listen(port, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const before = await instance();
+    assert.ok(before);
+    // A child that dies after the port was released must not strand the browser.
+    fs.writeFileSync(entry, `
+      process.once("message", () => process.exit(7));
+      process.send({ state:"ready", host:"127.0.0.1", port:${port}, basePath:"/control", authEnabled:true });
+    `);
+    const restored = once(server, "listening");
+    await run("acceptManagerRestart(async () => {}); launchManagerRestart()");
+    await restored;
+    assert.match(run("managerRestart.message"), /successor exited \(7\)/);
+    assert.equal(await instance(), before);
+
+    // Load the actual entry point against the temporary root, resolving
+    // its modules from the checkout without copying any environment files.
+    fs.writeFileSync(entry, 'require = require("node:module").createRequire(' + JSON.stringify(sourcePath) + '); require.main = module;\n' + source);
+    await run("acceptManagerRestart(async () => {}); launchManagerRestart()");
+    assert.equal(await exit.promise, 0);
+    assert.equal(server.listening, false);
+    const after = await instance();
+    assert.ok(after);
+    assert.notEqual(after, before);
+    assert.match(fs.readFileSync(path.join(root, "logs/manager.restart.log"), "utf8"), /loaded.*binding port.*listening on port/s);
+  } finally {
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+      // The simulated old process has exited. Do not run its recovery handler during cleanup.
+      child.removeAllListeners("exit");
+      const stopped = once(child, "exit");
+      child.kill();
+      await stopped;
+    }
+    if (server.listening) await new Promise(resolve => server.close(resolve));
+  }
 });
 
 test("Linux restart requires owning the unit and the exact sudoers grant, then queues a non-blocking restart", async t => {

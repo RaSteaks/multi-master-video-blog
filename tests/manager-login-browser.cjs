@@ -149,7 +149,8 @@ const { startAuthFixture } = require("./helpers/manager-auth-fixture.cjs");
         const rejected = older.waitForResponse(response => response.url() === root + route);
         if (route === "/api/logout") await older.locator("#logoutButton").click();
         else {
-          await older.locator('[data-id="web"][data-action="restart"]').click();
+          // The overview table carries the same lifecycle controls as the cards.
+          await older.locator('#serviceRows [data-id="web"][data-action="restart"]').click();
           await older.locator("#actionDialogConfirm").click();
         }
         assert.equal((await rejected).status(), 403);
