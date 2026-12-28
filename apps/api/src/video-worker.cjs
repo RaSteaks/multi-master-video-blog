@@ -9,7 +9,7 @@ const { lockSpool, saveJournal } = require("./video-spool.cjs");
 const { startTunnel, tunnelAddress } = require("./video-worker-tunnel.cjs");
 const { openDirectInbox } = require("./video-direct-worker.cjs");
 const { runningBuild } = require("./video-worker-build.cjs");
-const { PROTOCOL, DELIVERY, WORKER_FEATURES, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative,
+const { PROTOCOL, DELIVERY, DIRECT_CHUNK, WORKER_FEATURES, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative,
   BATCH_LIMIT, sendWorkerFiles, receiveFiles } = require("./video-worker-protocol.cjs");
 
 // The worker token never leaves the node during code pairing. Issue a
@@ -266,7 +266,7 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
     lastContact = now();
     try {
       if (req.url === "/v1/health" && req.method === "GET") {
-        return sendJson(res, 200, { protocol: PROTOCOL, delivery: DELIVERY, build: runningBuild, features: WORKER_FEATURES,
+        return sendJson(res, 200, { protocol: PROTOCOL, delivery: DELIVERY, directChunkBytes: DIRECT_CHUNK, build: runningBuild, features: WORKER_FEATURES,
           capabilities, active: active(), capacity, maxBytes, messaging: MESSAGING, resources: feed.sampleHost() });
       }
       if (req.url.startsWith("/v1/direct/")) return await direct.handle(req, res);

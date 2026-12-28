@@ -84,7 +84,7 @@ const nextConfig = {
     agentUpgrade: "security",
     cpus: resources.buildWorkers,
     memoryBasedWorkersCount: !resources.enabled,
-    // Development/direct-Next uploads must allow a 1 MiB chunk on very slow links.
+    // Development/direct-Next uploads must allow a 4 MiB chunk on very slow links.
     // Production Nginx routes /api directly; this matches the browser's chunk deadline.
     proxyTimeout: 300_000
   },

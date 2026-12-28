@@ -35,6 +35,35 @@ async function receive(store, id) {
   }
 }
 
+test("new sessions use 4 MiB chunks and pre-upgrade journals retain their 1 MiB receipts", async t => {
+  const mib = 1024 ** 2;
+  const f = await fixture(t, { chunkBytes: mib, maxFileBytes: 5 * mib, maxTotalBytes: 5 * mib, quotaBytes: 12 * mib });
+  const original = Buffer.alloc(4 * mib + 13, 42);
+  const input = manifest();
+  input.files[0].size = original.length;
+  const oldId = crypto.randomUUID();
+  await f.store.create(oldId, input);
+  await f.store.append(oldId, 0, request(original.subarray(0, mib), 0));
+  const filename = path.join(f.config.root, oldId, "session.json");
+  const saved = JSON.parse(await fs.readFile(filename, "utf8"));
+  delete saved.chunkBytes;
+  await fs.writeFile(filename, JSON.stringify(saved));
+  delete f.config.chunkBytes;
+  await f.restart();
+  assert.equal((await f.store.create(oldId, input)).chunkBytes, mib);
+  await f.store.append(oldId, 0, request(original.subarray(mib, 2 * mib), mib));
+  assert.equal(f.store.receipts(oldId, 0).offset, 2 * mib);
+
+  const id = crypto.randomUUID();
+  assert.equal((await f.store.create(id, input)).chunkBytes, 4 * mib);
+  await assert.rejects(f.store.append(id, 0, request(original.subarray(0, mib), 0)), { statusCode: 400 });
+  await f.store.append(id, 0, request(original.subarray(0, 4 * mib), 0));
+  await f.restart();
+  assert.equal(f.store.receipts(id, 0).chunkBytes, 4 * mib);
+  await f.store.append(id, 0, request(original.subarray(4 * mib), 4 * mib));
+  assert.deepEqual(await fs.readFile(path.join(f.config.root, id, "0.bin")), original);
+});
+
 test("a resumed upload cannot switch its chosen storage target", async t => {
   const upload = await fixture(t);
   const id = crypto.randomUUID();

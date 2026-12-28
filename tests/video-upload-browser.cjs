@@ -314,12 +314,13 @@ async function checkVideoVersions(page, fixture, pass) {
     await page.getByRole("button", { name: "上传视频", exact: true }).click();
     await page.getByRole("button", { name: "暂停上传", exact: true }).waitFor();
     console.log("Uploading first chunk at 256 Kbps with a deliberately lost response");
-    for (let i = 0; i < 100 && fixture.stats.patches.length < 2; i++) await delay(500);
+    // 4 MiB at 256 Kbps takes about 131 seconds before the lost ACK.
+    for (let i = 0; i < 360 && fixture.stats.patches.length < 2; i++) await delay(500);
     assert.ok(fixture.stats.patches.length >= 2, "A lost response should reconcile and continue");
     await page.getByRole("button", { name: "暂停上传", exact: true }).click();
     await page.getByText("上传已暂停，已确认的数据保留。", { exact: true }).waitFor();
     assert.equal(fixture.stats.lostResponses, 1);
-    assert.deepEqual(fixture.stats.patches.slice(0, 2).map(p => p.offset), [0, 1048576]);
+    assert.deepEqual(fixture.stats.patches.slice(0, 2).map(p => p.offset), [0, 4 * 1024 ** 2]);
     await page.screenshot({ path: path.join(fixture.output, "paused-desktop.png"), fullPage: true });
     const id = await page.evaluate(() => localStorage.getItem("video-upload-session-v1"));
     assert.ok(id);

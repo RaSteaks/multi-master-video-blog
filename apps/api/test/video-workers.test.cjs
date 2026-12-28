@@ -289,7 +289,7 @@ test("diagnostics separate runtime revisions, code features, delivery and actual
   const worker = manager.resolve(id);
   const fields = { uploadPath: "direct", sourceKind: "embedded", masterType: "hdr10" };
   const files = [{ field: "video", name: "source.mp4", size: 2000 }, { field: "cover", size: 1 }];
-  await manager.preflight(worker, fields, files);
+  assert.equal((await manager.preflight(worker, fields, files)).directChunkBytes, 1024 ** 2);
   await assert.rejects(manager.preflight(worker, fields, [{ ...files[0], size: 2001 }]), { statusCode: 413 });
   health.capabilities.vulkan = false;
   await assert.rejects(manager.preflight(worker, fields, files), /SDR/);
@@ -900,7 +900,7 @@ test("concurrent direct grants share the pending byte budget and a failed journa
   const { id } = await primary.manage("POST", "", { name: "Single slot", origin, token });
   const files = [{ field: "video", name: "test.mp4", size: 75 }];
   const sessions = Array.from({ length: 4 }, () => ({
-    files, fields: { processingServerId: id, sourceKind: "embedded" },
+    files, chunkBytes: 4 * 1024 ** 2, fields: { processingServerId: id, sourceKind: "embedded" },
     direct: { id: crypto.randomUUID(), attempt: crypto.randomUUID() }
   }));
   const requests = await Promise.allSettled(sessions.map(s => primary.directUploads.grant(s, page)));
@@ -927,13 +927,14 @@ test("concurrent direct grants share the pending byte budget and a failed journa
   assert.deepEqual(await fs.readFile(path.join(root, "direct", session.direct.id, "0.bin")), body);
 });
 
-test("direct grants resume after reboot and a truncated delivery resumes by byte range without re-encoding", async t => {
+for (const mib of [1, 4]) test(`${mib} MiB direct uploads resume across reboot and truncated delivery without re-encoding`, async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "worker-inbox-"));
   const token = crypto.randomUUID(), page = "https://primary.example.test";
   const api = loadServer(root);
   const env = workerEnvironment({ VIDEO_WORKER_TOKEN: token, VIDEO_WORKER_ROOT: root, VIDEO_WORKER_PORT: "0" });
   const hash = bytes => crypto.createHash("sha256").update(bytes).digest("hex");
-  const prefix = Buffer.alloc(1024 ** 2, 97);
+  const chunkBytes = mib * 1024 ** 2;
+  const prefix = Buffer.alloc(chunkBytes, 97);
   const tail = Buffer.from("a short final chunk");
   const bytes = Buffer.concat([prefix, tail]);
   let worker, time = Date.now(), runs = 0, interrupt = true, resumed;
@@ -1000,8 +1001,9 @@ test("direct grants resume after reboot and a truncated delivery resumes by byte
   const config = { root, env: { VIDEO_WORKER_ORIGINS: control, VIDEO_WORKER_DIRECT_ORIGINS: control + "=" + origin } };
   const primary = createVideoWorkers(config);
   const { id } = await primary.manage("POST", "", { name: "Direct", origin: control, token });
-  const direct = { id: crypto.randomUUID(), attempt: crypto.randomUUID(), directory: path.join(root, "delivery") };
-  const session = { direct, fields: { processingServerId: id, sourceKind: "embedded" },
+  assert.equal((await primary.check(primary.resolve(id))).directChunkBytes, 4 * 1024 ** 2);
+  const direct = { id: crypto.randomUUID(), attempt: crypto.randomUUID(), chunkBytes, directory: path.join(root, "delivery") };
+  const session = { direct, chunkBytes, fields: { processingServerId: id, sourceKind: "embedded" },
     files: [{ field: "video", name: "movie.mp4", size: bytes.length }] };
   const empty = { ...session, direct: { id: crypto.randomUUID() } };
   const unused = await primary.directUploads.grant(empty, page);
@@ -1017,13 +1019,23 @@ test("direct grants resume after reboot and a truncated delivery resumes by byte
     Origin: page, Authorization: "Bearer " + permit.token, "Content-Type": "application/octet-stream",
     "Upload-Offset": String(offset), "Upload-Checksum": hash(data)
   }, body: data });
+  assert.equal((await (await fetch(grant.url + "/0", { headers })).json()).chunkBytes, chunkBytes);
   assert.equal((await patch(grant, prefix, 0)).status, 200);
   assert.equal((await patch(grant, prefix, 0)).status, 409);
   time = grant.expiresAt;
   assert.equal(await primary.directUploads.expireEmpty(session), false);
   assert.equal((await patch(grant, tail, prefix.length)).status, 401);
   await stop();
+  if (mib === 1) {
+    // Simulate a pre-upgrade inbox with a confirmed prefix and no size field.
+    const filename = path.join(root, "direct", direct.id, "session.json");
+    const previous = JSON.parse(await fs.readFile(filename, "utf8"));
+    delete previous.chunkBytes;
+    await fs.writeFile(filename, JSON.stringify(previous));
+  }
   worker = await startVideoWorker(options);
+  const changedSize = (mib === 1 ? 4 : 1) * 1024 ** 2;
+  await assert.rejects(primary.directUploads.grant({ ...session, chunkBytes: changedSize }, page), { workerStatus: 409 });
   const fresh = await primary.directUploads.grant(session, page);
   assert.equal((await fetch(grant.url + "/0", { headers })).status, 403);
   assert.deepEqual(await primary.directUploads.offsets(session), [prefix.length]);

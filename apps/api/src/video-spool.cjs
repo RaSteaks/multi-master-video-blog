@@ -52,7 +52,7 @@ async function appendChunk(destination, file, req, chunkBytes) {
   if (req.headers["content-length"] && Number(req.headers["content-length"]) !== length) {
     throw fail(400, "Chunk length does not match the next file range.");
   }
-  // The manifest fixes this length (at most 1 MiB), independent of the
+  // The session fixes this length (at most 4 MiB), independent of the
   // request headers. Verify in one bounded buffer before touching the file
   // to avoid a second full write/read on the worker's staging disk.
   const data = Buffer.allocUnsafe(length);

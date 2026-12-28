@@ -117,7 +117,7 @@ ssh -NT -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCoun
 
 ### 方案 B · 私网 HTTPS
 
-在处理机启用私网 HTTPS 反向代理。将 `nginx.conf.example` 放入已有的 TLS server 块，分别替换允许直收的作者网段和允许控制操作的主站 IP。直收每块最多 1 MiB，中转入口需允许整个素材文件。上游需保留 `/v1/` 路径和 Authorization 头。样例关闭 [Nginx 请求缓冲](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_request_buffering)，避免整份素材先写入代理临时目录。
+在处理机启用私网 HTTPS 反向代理。将 `nginx.conf.example` 放入已有的 TLS server 块，分别替换允许直收的作者网段和允许控制操作的主站 IP。直收默认每块 4 MiB。升级前先将 `/v1/ingest/` 的 `client_max_body_size` 调至 `4m` 并重载 Nginx，中转入口需允许整个素材文件。上游需保留 `/v1/` 路径和 Authorization 头。样例关闭 [Nginx 请求缓冲](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_request_buffering)，避免整份素材先写入代理临时目录。
 
 也可以让节点直接使用 TLS。将 `VIDEO_WORKER_HOST` 设为实际私网接口 IP，配置 `VIDEO_WORKER_TLS_CERT`、`VIDEO_WORKER_TLS_KEY`，只允许主站访问节点端口。非回环监听必须配置证书和私钥。主站须信任证书且地址匹配证书名称，使用私有 CA 时通过 API 进程的 `NODE_EXTRA_CA_CERTS` 指向受信 CA 文件。不要关闭证书验证。主站接入地址只填协议、主机和端口。
 
@@ -146,7 +146,7 @@ VIDEO_WORKER_MAX_OUTPUT_BYTES=25769803776
 
 ### 节点直收
 
-- 浏览器从主站申请 10 分钟的临时上传许可，发送素材前先核对节点身份。每个媒体文件按 1 MiB 逐块确认，最后一块可以较小。暂停、断网或重启后，回到上传页恢复任务，按提示重选原片。浏览器会重新校验已确认的每个分块。不要分享许可或把真实认证信息写入访问日志。
+- 浏览器从主站申请 10 分钟的临时上传许可，发送素材前先核对节点身份。每个媒体文件默认按 4 MiB 逐块确认，最后一块可以较小。旧任务和与旧版主站或节点之间的直收仍使用 1 MiB。暂停、断网或重启后，回到上传页恢复任务，按提示重选原片。浏览器会重新校验已确认的每个分块。不要分享许可或把真实认证信息写入访问日志。
 - 原片存放在 `VIDEO_WORKER_ROOT/direct`，与 `jobs` 下面的处理副本分离。节点最多保留 32 个直收任务，待接收的总字节受单任务上限和并发数限制。容量检查和预留在同一节点上依次完成，文件传输仍可并行。工作盘需同时容纳原片、处理副本和输出。升级程序时保留整个工作盘。
 - 直收任务在节点核对原片分块和全文件摘要。仅重新封装的视频逐帧比较解码像素和相对时间轴，同时核对旋转、镜像和像素宽高比。转码视频逐帧比较经过相同转换的缩小参考画面。音频检查各声道内容、时长以及片中时间戳跳变。多音轨文件分别生成 AAC 播放列表，并按源音轨顺序检查。后两项是有容差的质量检查。任何要求的版本未通过检查时，节点保留原片，主站不会接收不完整的结果。
 - 主站按 `video-blog/delivery/1` 清单分批拉取原片和各版本文件，复核原片、每个文件的 SHA-256、色彩信息及播放列表引用。和原始 HLS 包完全相同的输出文件在主站复用。断线后从已落盘的位置继续，重启后复用完成的结果。主站的私有 `VIDEO_UPLOAD_ROOT/<上传任务 ID>/delivery.json` 保留交付记录。

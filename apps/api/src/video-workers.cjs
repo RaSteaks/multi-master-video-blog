@@ -9,7 +9,7 @@ const { runningBuild, publicBuild } = require("./video-worker-build.cjs");
 const { MESSAGING, remoteDelta, resources, transferMeter } = require("./video-task-events.cjs");
 const { retrieveDirect } = require("./video-delivery.cjs");
 const { createKeyedQueue } = require("./task-limiter.cjs");
-const { PROTOCOL, DELIVERY, supportedFeatures, workerFailure, DIRECT_CHUNK, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative,
+const { PROTOCOL, DELIVERY, supportedFeatures, workerFailure, DIRECT_CHUNK, LEGACY_CHUNK, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative,
   batches, streamFiles, receiveFiles, sourceDigests } = require("./video-worker-protocol.cjs");
 
 const temporaryNetworkErrors = new Set(["ECONNREFUSED", "ECONNRESET", "ENETUNREACH", "EHOSTUNREACH",
@@ -97,6 +97,7 @@ async function inspectWorker(worker, diagnose, canProbeAudio) {
   // only for older nodes that cannot attest to preserving every audio track.
   const primaryProbe = !features.multiAudio && Boolean(await canProbeAudio?.());
   return { ...versions, compatibility, features, direct, primaryProbe, latencyMs,
+    directChunkBytes: status.directChunkBytes === DIRECT_CHUNK ? DIRECT_CHUNK : LEGACY_CHUNK,
     aac: typeof status.capabilities.aac === "boolean" ? status.capabilities.aac : null,
     vulkan: typeof status.capabilities.vulkan === "boolean" ? status.capabilities.vulkan : null,
     libplacebo: typeof status.capabilities.libplacebo === "boolean" ? status.capabilities.libplacebo : null,
@@ -285,12 +286,12 @@ function createVideoWorkers({ env, root, canProbeAudio, probeAudio }) {
       const files = session.files.filter(file => file.field !== "cover").map((file, i) =>
         workerInput({ ...file, originalName: file.name }, i));
       const result = await workerRequest(worker, "/v1/direct/" + session.direct.id, {
-        method: "PUT", timeout: 10000, json: { protocol: PROTOCOL, version: DELIVERY, origin, files,
+        method: "PUT", timeout: 10000, json: { protocol: PROTOCOL, version: DELIVERY, origin, files, chunkBytes: session.chunkBytes,
           sourceKind: fields.sourceKind, masterType: fields.masterType || "sdr", mode: fields.mode || "copy",
           clip: fields.dolbyXmlClipName || "", generateSdr: false }
       });
       if (!JOB_ID.test(result?.ticket) || !JOB_ID.test(result.challenge) || !validToken(result.token) ||
-          result.token === worker.token || result.chunkBytes !== DIRECT_CHUNK ||
+          result.token === worker.token || result.chunkBytes !== session.chunkBytes ||
           !Number.isSafeInteger(result.expiresAt)) throw fail(502, "节点未签发有效的直收许可。");
       return { url: uploadOrigin + "/v1/ingest/" + result.ticket, token: result.token,
         challenge: result.challenge, expiresAt: result.expiresAt };

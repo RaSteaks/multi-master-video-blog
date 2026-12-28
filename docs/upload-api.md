@@ -268,8 +268,9 @@ See the [Manager setup](manager-video-worker.md#浏览器直传处理节点).
    blog credential. Renew via the same primary route on expiration or restart.
 3. Use `GET` and `PATCH` on `<url>/<index>` with the grant as a Bearer token.
    Index only non-cover files in manifest order. Before writing, verify the
-   GET challenge against the grant. Check the offset and every confirmed
-   1 MiB chunk against the reselected file. PATCH uses the headers below.
+   GET challenge against the grant. Match the receipt's `chunkBytes` to the session
+   and verify the offset and each confirmed chunk against the reselected file.
+   PATCH uses the headers below.
    Each worker acknowledgement follows file sync and atomic journal replacement.
    If the primary reports `offsetsUnavailable`, its offsets for worker files are
    unknown. Query the worker again before resuming.
@@ -370,7 +371,13 @@ and their playlist references before import.
 ## Resumable browser uploads
 
 The video form uses a durable upload session. Each file is transferred sequentially
-in 1 MiB chunks (the final chunk may be shorter); originals are not recompressed.
+using the session's `chunkBytes` (default 4 MiB). Only the final chunk may be shorter.
+The primary and worker pin this size for the lifetime of the session, including
+digest verification during delivery. Existing journals without a size use 1 MiB.
+For direct uploads, the worker advertises `directChunkBytes` in its health response
+and the primary sends `chunkBytes` when requesting a grant. If either peer predates
+this exchange, the session uses 1 MiB. Allow at least 4 MiB per request on both
+upload proxies before upgrading. Originals are not recompressed.
 The receiving service writes chunks to a private disk spool and acknowledges them only after
 the bytes and updated offset journal are saved. Receiving uploads does not occupy
 an FFmpeg processing slot, including under low-resource profiles.

@@ -12,7 +12,10 @@ const WORKER_FEATURES = Object.freeze({
   multiAudio: true, directUpload: true, contentVerification: true, hdrToSdr: true, dolbyVision: true,
   imf: true, sdrTranscode: true, batchTransfer: true, longPolling: true
 });
-const DIRECT_CHUNK = 1024 ** 2;
+// Older delivery/1 peers and journals omit the size. Their chunk digests
+// must keep the original boundaries, including when an upload is resumed.
+const LEGACY_CHUNK = 1024 ** 2;
+const DIRECT_CHUNK = 4 * 1024 ** 2;
 // The primary enforces the same acceptance limits recorded by the decoder.
 const CONTENT_LIMITS = { maxSkew: .002, minPsnr: 24, minCorrelation: .72 };
 const WORKER_IDLE_MS = 15 * 60_000;
@@ -136,7 +139,7 @@ async function receiveFiles(readable, files, signal, durable = false, measure) {
     let pending = Buffer.alloc(0);
     for (const file of files) {
       signal.throwIfAborted();
-      const hash = file.chunkRoot ? sourceHasher() : crypto.createHash("sha256");
+      const hash = file.chunkRoot ? sourceHasher(file.chunkBytes) : crypto.createHash("sha256");
       const handle = await fsp.open(file.target, "wx", 0o600);
       try {
         let remaining = file.size;
@@ -175,7 +178,7 @@ function chunkRoot(chunks) {
   return crypto.createHash("sha256").update(chunks.join("")).digest("hex");
 }
 
-function sourceHasher() {
+function sourceHasher(chunkBytes = DIRECT_CHUNK) {
   const digest = crypto.createHash("sha256");
   const root = crypto.createHash("sha256");
   let block = crypto.createHash("sha256"), used = 0;
@@ -184,11 +187,11 @@ function sourceHasher() {
       digest.update(data);
       // TCP, file reads and browser chunks have independent boundaries.
       for (let i = 0; i < data.length;) {
-        const length = Math.min(data.length - i, DIRECT_CHUNK - used);
+        const length = Math.min(data.length - i, chunkBytes - used);
         block.update(data.subarray(i, i + length));
         i += length;
         used += length;
-        if (used === DIRECT_CHUNK) {
+        if (used === chunkBytes) {
           root.update(block.digest("hex"));
           block = crypto.createHash("sha256");
           used = 0;
@@ -202,8 +205,8 @@ function sourceHasher() {
   };
 }
 
-async function sourceDigests(filename, size, signal) {
-  const hash = sourceHasher();
+async function sourceDigests(filename, size, signal, chunkBytes) {
+  const hash = sourceHasher(chunkBytes);
   let bytes = 0;
   for await (const chunk of fs.createReadStream(filename, { signal, highWaterMark: 256 * 1024 })) {
     bytes += chunk.length;
@@ -213,6 +216,6 @@ async function sourceDigests(filename, size, signal) {
   return hash.digest();
 }
 
-module.exports = { PROTOCOL, DELIVERY, WORKER_FEATURES, supportedFeatures, workerFailure, DIRECT_CHUNK, CONTENT_LIMITS,
+module.exports = { PROTOCOL, DELIVERY, WORKER_FEATURES, supportedFeatures, workerFailure, DIRECT_CHUNK, LEGACY_CHUNK, CONTENT_LIMITS,
   WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative, validateHlsPaths, BATCH_LIMIT, batches, streamFiles, sendWorkerFiles, receiveFiles,
   chunkRoot, sourceDigests };

@@ -201,9 +201,10 @@ async function startFixture({ oss = false, worker = false, managedOrigins = "", 
         NEXT_PUBLIC_DIRECTUS_URL: "http://127.0.0.1:18055", DIRECTUS_EMAIL: "", DIRECTUS_PASSWORD: "",
         CMS_RUNTIME_ONLY: "true", RESOURCE_PROFILE: "low-2gb" });
     await ready("http://127.0.0.1:13000/upload");
+    // Keep the 240-frame sample larger than one 4 MiB chunk for pause and retry checks.
     const video = path.join(temp, "weak-network.mp4");
     execFileSync(apiEnv.FFMPEG_PATH, ["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30",
-      "-t", "8", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "10", "-pix_fmt", "yuv420p",
+      "-t", "8", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "6", "-pix_fmt", "yuv420p",
       "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709",
       "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
       "-chroma_sample_location", "left", video]);

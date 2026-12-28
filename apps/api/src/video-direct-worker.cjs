@@ -6,7 +6,7 @@ const { appendEvent } = require("./video-task-events.cjs");
 const { videoWorkerOrigin } = require("../../../config/video-workers.cjs");
 const { createKeyedQueue } = require("./task-limiter.cjs");
 const { saveJournal, appendChunk } = require("./video-spool.cjs");
-const { DELIVERY, DIRECT_CHUNK, JOB_ID, fail, chunkRoot, sourceDigests, validRelative,
+const { DELIVERY, DIRECT_CHUNK, LEGACY_CHUNK, JOB_ID, fail, chunkRoot, sourceDigests, validRelative,
   BATCH_LIMIT, sendWorkerFiles } = require("./video-worker-protocol.cjs");
 
 // Originals live outside disposable compute directories. Neither the relay
@@ -31,7 +31,10 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
     });
     if (!saved) continue;
     const item = JSON.parse(saved);
-    if (item.id !== entry.name || item.version !== DELIVERY) throw new Error("Invalid worker inbox journal.");
+    item.chunkBytes ??= LEGACY_CHUNK;
+    if (item.id !== entry.name || item.version !== DELIVERY || ![LEGACY_CHUNK, DIRECT_CHUNK].includes(item.chunkBytes)) {
+      throw new Error("Invalid worker inbox journal.");
+    }
     // Processing is replayable from immutable originals, ready deliveries
     // are served verbatim. Browser grants intentionally die with the process.
     records.set(item.id, item);
@@ -60,10 +63,12 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
     let origin;
     try { origin = videoWorkerOrigin(body.origin); }
     catch { throw fail(400, "Invalid upload page origin."); }
+    const chunkBytes = body.chunkBytes ?? LEGACY_CHUNK;
+    if (![LEGACY_CHUNK, DIRECT_CHUNK].includes(chunkBytes)) throw fail(400, "Invalid upload chunk size.");
     const input = parseManifest(body, maxBytes);
     const signature = crypto.createHash("sha256").update(JSON.stringify(input)).digest("hex");
     const existing = records.get(id);
-    if (existing && (existing.signature !== signature || !["receiving", "sealed"].includes(existing.state))) {
+    if (existing && (existing.signature !== signature || existing.chunkBytes !== chunkBytes || !["receiving", "sealed"].includes(existing.state))) {
       throw fail(409, "A different job owns this reservation.");
     }
     if (!existing) await reserve("inbox", async () => {
@@ -76,7 +81,7 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
           disk.bavail * disk.bsize < pending + input.bytes * 2 + 64 * 1024 ** 2) throw fail(507, "Inbox full.");
       await fsp.mkdir(inbox(id), { mode: 0o700 });
       try {
-        await save({ version: DELIVERY, id, signature, fields: input.fields, created: now(),
+        await save({ version: DELIVERY, id, signature, chunkBytes, fields: input.fields, created: now(),
           state: "receiving", files: input.files.map(file => ({ ...file, offset: 0, chunks: [] })) });
       } catch (error) {
         await fsp.rm(inbox(id), { recursive: true, force: true });
@@ -89,7 +94,7 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
     const expiresAt = now() + 10 * 60_000;
     for (const [key, value] of grants) if (value.id === id || value.expiresAt <= now()) grants.delete(key);
     grants.set(ticket, { id, origin, token, challenge, expiresAt });
-    return { ticket, token, challenge, expiresAt, chunkBytes: DIRECT_CHUNK };
+    return { ticket, token, challenge, expiresAt, chunkBytes };
   }
 
   async function ingest(req, res) {
@@ -113,11 +118,11 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
     const record = records.get(permit.id), file = record?.files[index];
     if (!file || !["receiving", "sealed"].includes(record.state)) throw fail(409, "Upload closed.");
     if (req.method === "GET") return sendJson(res, 200, { challenge: permit.challenge,
-      offset: file.offset, chunks: file.chunks, chunkBytes: DIRECT_CHUNK });
+      offset: file.offset, chunks: file.chunks, chunkBytes: record.chunkBytes });
     if (req.method !== "PATCH" || record.state !== "receiving") throw fail(405, "Chunk upload only.");
     return exclusive(record.id, async () => {
       const next = record.files.slice();
-      next[index] = await appendChunk(original(record.id, index), file, req, DIRECT_CHUNK);
+      next[index] = await appendChunk(original(record.id, index), file, req, record.chunkBytes);
       await save({ ...record, files: next });
       sendJson(res, 200, { offset: next[index].offset });
     });
@@ -176,7 +181,7 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
       const sources = [];
       for (const [index, file] of record.files.entries()) {
         const source = original(id, index);
-        const hashes = await sourceDigests(source, file.size, signal);
+        const hashes = await sourceDigests(source, file.size, signal, record.chunkBytes);
         if (hashes.chunkRoot !== record.roots[index]) throw fail(422, "Source verification failed.");
         sources.push({ field: file.field, name: file.originalName, size: file.size, ...hashes });
         // The existing encoder moves files into its private media tree.

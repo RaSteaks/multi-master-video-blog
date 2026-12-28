@@ -3,7 +3,7 @@ const path = require("node:path");
 const crypto = require("node:crypto");
 const { createTaskFeed, appendEvent } = require("./video-task-events.cjs");
 const { lockSpool, saveJournal, appendChunk, linkOrCopy } = require("./video-spool.cjs");
-const { validRelative, validateHlsPaths, WORKER_IDLE_MS } = require("./video-worker-protocol.cjs");
+const { validRelative, validateHlsPaths, WORKER_IDLE_MS, DIRECT_CHUNK, LEGACY_CHUNK } = require("./video-worker-protocol.cjs");
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 // Only pre-publication transfers can be replayed. CMS writes may have committed even if the response was lost.
@@ -19,7 +19,7 @@ const inside = (root, target) => {
 /** One API process owns this durable spool. Confirmed offsets only advance after fsync. */
 function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
   maxTotalBytes = 8 * 1024 ** 3, quotaBytes = 20 * 1024 ** 3, maxSessions = 32,
-  chunkBytes = 1024 ** 2, ttlMs = 7 * 24 * 3600_000, processUpload, completeStorage,
+  chunkBytes = DIRECT_CHUNK, ttlMs = 7 * 24 * 3600_000, processUpload, completeStorage,
   canProcess = () => true, now = Date.now, remoteConcurrency = 2, checkWorker, candidates, discardRelay, directUploads }) {
   const sessions = new Map();
   const feed = createTaskFeed();
@@ -92,7 +92,7 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
       assigned: session.assigned, activity: feed.sample(session.id), events: session.events || [],
       relayReleasePending: Boolean(session.pendingRelay),
       canRetryProcessing: canRetry(session), deliveryReview: deliveryReview(session),
-      expiresAt: session.expiresAt, chunkBytes, fields: session.fields,
+      expiresAt: session.expiresAt, chunkBytes: session.chunkBytes, fields: session.fields,
       files: session.files.map(({ chunks, ...file }) => file),
       result: session.result || null, error: session.error || null };
   }
@@ -308,7 +308,8 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
     if (!UUID.test(id)) throw fail(400, "Upload ID must be a UUID v4.");
     const validated = manifest(input);
     const signature = crypto.createHash("sha256").update(JSON.stringify(validated)).digest("hex");
-    if (!sessions.has(id) && beforeCreate) await beforeCreate(validated);
+    // Pin the negotiated size before the browser uploads a cover or any media.
+    const directChunkBytes = sessions.has(id) ? undefined : await beforeCreate?.(validated);
     // Serialize reservations too: concurrent creators cannot overbook the disk quota.
     return exclusive("create", async () => {
       await cleanup();
@@ -329,7 +330,7 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
         throw fail(507, "Insufficient free disk space for this upload.");
       }
       await fsp.mkdir(folder(id), { mode: 0o700 });
-      const session = { id, signature, ...validated, state: "receiving", phase: "uploading",
+      const session = { id, signature, ...validated, chunkBytes: directChunkBytes ?? chunkBytes, state: "receiving", phase: "uploading",
         expiresAt: now() + ttlMs, files: validated.files.map(file => ({ ...file, offset: 0, chunks: [] })) };
       if (session.fields.uploadPath === "direct") {
         // This private ID is independent of the browser-selected session ID.
@@ -368,7 +369,7 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
       const session = get(id), file = session.files[index];
       if (session.state !== "receiving" || !file) throw fail(409, "This file is not accepting chunks.");
       if (session.direct && file.field !== "cover") throw fail(409, "此任务的媒体分块只能上传到指定节点。");
-      const nextFile = await appendChunk(dataPath(id, index), file, req, chunkBytes);
+      const nextFile = await appendChunk(dataPath(id, index), file, req, session.chunkBytes);
       const next = { ...session, expiresAt: now() + ttlMs, files: session.files.slice() };
       next.files[index] = nextFile;
       await save(next);
@@ -498,7 +499,7 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
     };
     const fields = session.assigned ? { ...session.fields, processingServerId: session.assigned } : session.fields;
     return { fields, reporter, messages, files, file: files.video || null, tempDir: work, prepared: session.prepared,
-      direct: session.direct && { ...session.direct, originals, directory: path.join(folder(session.id), "delivery") } };
+      direct: session.direct && { ...session.direct, chunkBytes: session.chunkBytes, originals, directory: path.join(folder(session.id), "delivery") } };
   }
 
   async function assignWaiting() {
@@ -689,6 +690,10 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
         try { session = JSON.parse(await fsp.readFile(filename, "utf8")); }
         catch (error) { if (error.code === "ENOENT") continue; throw error; }
         if (session.id !== entry.name) throw new Error("Invalid video upload journal.");
+        session.chunkBytes ??= LEGACY_CHUNK;
+        if (!Number.isSafeInteger(session.chunkBytes) || session.chunkBytes < 1 || session.chunkBytes > DIRECT_CHUNK) {
+          throw new Error("Invalid video upload chunk size.");
+        }
         if (session.state === "processing") {
           session.events = appendEvent(session, "recovered", now());
           // Before publication replay is safe; after publication use the saved primary result.
@@ -750,7 +755,7 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
       // An acknowledged job no longer has an inbox, but its route stays
       // pinned. Linux has never issued per-chunk receipts for this media.
       if (session.fields.uploadPath === "direct" && file.field !== "cover") throw fail(409, "主站没有节点直收文件的分块回执。");
-      return { offset: file.offset, chunks: file.chunks, chunkBytes };
+      return { offset: file.offset, chunks: file.chunks, chunkBytes: session.chunkBytes };
     },
     async cancel(id) {
       if (get(id).state === "canceled") return view(get(id));

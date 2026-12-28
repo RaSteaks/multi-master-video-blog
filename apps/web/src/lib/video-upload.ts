@@ -229,7 +229,7 @@ function sendChunk(id: string, index: number, offset: number, chunk: Blob, check
   });
 }
 
-/** Sequential 1 MiB chunks bound memory and contention; retries always reconcile server receipts. */
+/** Sequential session-sized chunks bound memory and contention; retries always reconcile server receipts. */
 export async function transferVideoUpload<T>(initial: VideoUploadSession<T>, sources: File[],
   token: string, signal: AbortSignal, onProgress: (progress: UploadProgress) => void) {
   const session = initial;

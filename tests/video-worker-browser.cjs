@@ -71,6 +71,7 @@ async function checkDirect(page, fixture, workerId, call, pass, name, restartWor
   await page.getByRole("button", { name: "上传视频", exact: true }).click();
   const session = await (await created).json();
   assert.equal(session.fields.uploadPath, "direct");
+  assert.equal(session.chunkBytes, 4 * 1024 ** 2);
   if (restartWorker) {
     await page.getByText(/上传已暂停/).waitFor();
     assert.ok(paused);

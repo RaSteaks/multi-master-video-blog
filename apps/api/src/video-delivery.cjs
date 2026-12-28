@@ -99,7 +99,7 @@ function checkDelivery(result, direct, inputs, outputLimit, transcode) {
 
 async function verifyFile(file, signal) {
   if (file.chunkRoot) {
-    const hashes = await sourceDigests(file.target, file.size, signal);
+    const hashes = await sourceDigests(file.target, file.size, signal, file.chunkBytes);
     return hashes.chunkRoot === file.chunkRoot && hashes.sha256 === file.sha256;
   }
   const hash = crypto.createHash("sha256");
@@ -136,7 +136,7 @@ async function resumeFile(file, length, index, fetchFiles, signal, measure) {
 // at the same ordinal, so only resume outputs with the same expected hash.
 async function receiveDelivery(result, direct, files, folder, fetchFiles, signal, reporter) {
   const entries = [...result.sources, ...result.outputs].map((file, index) => ({
-    size: file.size, sha256: file.sha256, chunkRoot: index < files.length ? file.chunkRoot : undefined,
+    size: file.size, sha256: file.sha256, chunkBytes: direct.chunkBytes, chunkRoot: index < files.length ? file.chunkRoot : undefined,
     target: path.join(direct.directory, index < files.length ? String(index) : index + "-" + file.sha256)
   }));
   await fsp.mkdir(direct.directory, { recursive: true, mode: 0o700 });

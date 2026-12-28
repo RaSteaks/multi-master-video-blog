@@ -9322,9 +9322,10 @@ async function handleRequest(req, res) {
         if (!worker && !automatic) return;
         const check = automatic ? videoWorkers.candidates(manifest.fields, manifest.files)
           : videoWorkers.preflight(worker, manifest.fields, manifest.files);
-        await check.catch(error => {
+        const status = await check.catch(error => {
           throw httpError(error.statusCode === 413 ? 413 : 422, error.message);
         });
+        if (manifest.fields.uploadPath === "direct") return status.directChunkBytes;
       }));
     } else if (req.method === "GET" && action === "events") {
       const delta = await videoUploads.events(id, url.searchParams, res);
@@ -9418,7 +9419,7 @@ const videoUploads = createVideoUploadStore({
   }
 });
 const server = http.createServer({
-  // Covers legacy multipart clients; resumable browser requests are at most 1 MiB.
+  // Covers legacy multipart clients; resumable browser requests are at most 4 MiB.
   requestTimeout: positiveInteger(env.UPLOAD_REQUEST_TIMEOUT_MS, 24 * 3600_000),
   headersTimeout: 60000, keepAliveTimeout: 65000
 }, dispatchRequest);
