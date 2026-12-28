@@ -1,0 +1,26 @@
+[Unit]
+Description=Video Blog media processing worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=video-worker
+Group=video-worker
+WorkingDirectory=/opt/video-blog-worker
+EnvironmentFile=/etc/video-blog-worker/worker.env
+Environment=HOME=/var/lib/video-blog-worker
+ExecStart=/usr/bin/node apps/api/src/server.cjs --video-worker
+Restart=on-failure
+RestartSec=10
+KillMode=control-group
+StateDirectory=video-blog-worker
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

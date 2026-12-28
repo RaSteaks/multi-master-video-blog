@@ -379,9 +379,12 @@ async function main() {
     await page.getByRole("button", { name: "第 1 张照片的操作", exact: true }).click();
     await page.getByRole("group", { name: "第 1 张照片的操作" }).getByRole("button", { name: "编辑", exact: true }).click();
     const editPhoto = page.getByRole("dialog", { name: "编辑照片信息", exact: true });
-    const hdrGallery = editPhoto.getByRole("region", { name: "远程图库" });
+    // Version originals have their own picker. Follow the HDR section as its
+    // heading changes from pairing to replacement after the first save.
+    const hdrPanel = editPhoto.getByRole("region", { name: /^(手动配对 HDR|替换 HDR 版本)$/ });
+    const hdrGallery = hdrPanel.getByRole("region", { name: "远程图库" });
     await hdrGallery.getByRole("img").first().waitFor();
-    const hdrInput = editPhoto.locator('input[type="file"]');
+    const hdrInput = hdrPanel.locator('input[type="file"]');
     await hdrInput.setInputFiles(limitFiles.oversized);
     await editPhoto.getByRole("button", { name: "上传并配对", exact: true }).click();
     await editPhoto.getByText("HDR 文件不能超过 256 MiB。", { exact: true }).waitFor();

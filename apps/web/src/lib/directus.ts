@@ -4,6 +4,7 @@ import { cache } from "react";
 import { countsArticleView, viewTotal } from "./article-views";
 import { contactFrames, type ContactWork } from "./contact-sheet";
 import { isWebsiteUrl, readWebsiteProject } from "./external-projects";
+import { HOME_LIMITS, homeSelection, readHomeCuration, type HomeRule } from "../../../../shared/home-curation.cjs";
 import { readProjectLayout } from "../../../../shared/project-layouts.cjs";
 import {
   assetUrl as publicAssetUrl,
@@ -11,6 +12,7 @@ import {
   type DirectusFileId,
   type ImageDimensions,
 } from "./asset-url";
+import { embeddedVideo, readVideoVersions } from "../../../../shared/video-versions.cjs";
 import { sanitizeSourceFormat, type SourceFormat } from "../../../../shared/video-source-format.cjs";
 
 // Re-exported so existing importers keep one entry point for asset helpers.
@@ -109,7 +111,7 @@ export type VideoMaster = {
   project_id: number;
   label: string;
   type: "sdr" | "hdr10" | "hlg" | "dolby_vision" | "custom";
-  hls_url: string;
+  hls_url: string | null;
   file_url: string | null;
   codec: string | null;
   resolution_width: number | null;
@@ -223,11 +225,10 @@ const POST_LIST_FIELDS =
 const POST_DETAIL_FIELDS =
   "id,title,slug,content,cover_image,backgroundimage,tags,category,published,created_at,updated_at";
 
-const VIDEO_LIST_FIELDS =
-  "id,title,slug,description,cover_image,category,tags,published,sort_order,created_at," +
-  // verification_status and hls_url decide which masters can play, so cards count only those.
-  "masters.id,masters.label,masters.type,masters.hls_url,masters.hls_video_range," +
-  "masters.dolby_profile,masters.dolby_rpu_present,masters.verification_status,masters.is_default,masters.sort_order";
+const VIDEO_LIST_FIELDS = "id,title,slug,description,cover_image,category,tags,published,sort_order,created_at";
+const VIDEO_LIST_MASTER_FIELDS =
+  "id,project_id,label,type,hls_url,hls_video_range,processing_mode,status,file_url," +
+  "dolby_profile,dolby_rpu_present,verification_status,is_default,sort_order";
 // Explicit fields also bound the props serialized across the server/client boundary.
 const VIDEO_MASTER_FIELDS = [
   "id", "project_id", "label", "type", "hls_url", "file_url", "codec",
@@ -239,9 +240,7 @@ const VIDEO_MASTER_FIELDS = [
   "chroma_location", "hls_video_range", "verification_status", "verified_at",
   "conversion_intent", "uploaded_at", "source_format",
 ] as const satisfies readonly (keyof VideoMaster)[];
-const VIDEO_DETAIL_FIELDS =
-  "id,title,slug,description,cover_image,category,tags,published,sort_order,created_at,updated_at," +
-  VIDEO_MASTER_FIELDS.map((field) => `masters.${field}`).join(",");
+const VIDEO_DETAIL_FIELDS = VIDEO_LIST_FIELDS + ",updated_at";
 const ALBUM_LIST_FIELDS =
   "id,title,slug,description,cover_image,published,created_at,updated_at," +
   "photos.id,photos.sdr_image,photos.hdr_image,photos.published,photos.sort_order";
@@ -377,12 +376,28 @@ async function directusResponse(
   return response;
 }
 
+// Directus reports missing fields and unrelated permission failures with the
+// same status. Only retry a legacy query when the field itself was rejected.
+async function fieldRejected(response: Response, field: "accent_color" | "sort_order") {
+  if (response.status !== 400 && response.status !== 403) return false;
+  const body: unknown = await response.json();
+  const pattern = new RegExp(`\\bfield(?:\\(s\\))?\\s+["'\`]?${field}\\b|\\b${field}\\b["'\`]?\\s+does not exist`, "i");
+  return Boolean(body && typeof body === "object" && "errors" in body && Array.isArray(body.errors)
+    && body.errors.some(error => typeof error?.message === "string" && pattern.test(error.message)));
+}
+
+class SortFieldUnavailable extends Error {}
+
 async function directusFetch<T>(pathname: string, tags: string[] = []): Promise<T> {
   // Container builds must never freeze CMS-offline fallback data into public pages.
   // connection() defers rendering while explicit fetch revalidation remains enabled.
   if (process.env.CMS_RUNTIME_ONLY === "true") await connection();
   const response = await directusResponse(pathname, tags);
   if (!response.ok) {
+    if (pathname.includes("sort=sort_order") && await fieldRejected(response, "sort_order")) {
+      throw new SortFieldUnavailable("CMS does not support sort_order");
+    }
+    if (!response.bodyUsed) await response.body?.cancel();
     throw new Error(`Directus request failed: ${pathname} ${response.status}`);
   }
 
@@ -467,7 +482,8 @@ async function arrangedOrDated<T>(read: (sort: string) => Promise<T>, sort: stri
   if (!sort.startsWith("sort_order,")) return read(sort);
   try {
     return await read(sort);
-  } catch {
+  } catch (error) {
+    if (!(error instanceof SortFieldUnavailable)) throw error;
     return read(dated);
   }
 }
@@ -487,6 +503,61 @@ export async function getPosts(limit = 24, sort = "sort_order,-id", offset = 0) 
     );
     return response.data;
   }, sort, "-id");
+}
+
+/** Read settings only on home. The saved selection can include withdrawn
+ * IDs and must never be serialized wholesale into a client component. */
+export async function getHomeCuration() {
+  try {
+    const result = await directusFetch<{ data: { home_portfolio?: { curation?: unknown } } | null }>(
+      "/items/site_settings?fields=home_portfolio", ["site-settings"],
+    );
+    return readHomeCuration(result.data?.home_portfolio?.curation);
+  } catch (error) {
+    unstable_rethrow(error);
+    // A successful read without curation uses the legacy automatic lists.
+    // An unreadable setting could instead be a deliberately empty manual list.
+    console.warn("首页策展设置暂时无法读取", error);
+    return null;
+  }
+}
+
+type HomeRows = {
+  videos: VideoProject;
+  posts: Post;
+  projects: ProjectFrame & { description?: string; group_name?: string };
+};
+
+const homeCollections = {
+  videos: { name: "video_projects", fields: VIDEO_LIST_FIELDS },
+  posts: { name: "posts", fields: POST_LIST_FIELDS + ",content" },
+  projects: { name: "external_projects", fields: "id,title,description,group_name,url,preview_url,preview_enabled,open_mode,cover_image,published" },
+};
+
+/** Never fetch every manuscript or master to fill a few slots. A pin may
+ * reference a much older item than the strip's newest 200 entries. */
+export async function getHomeWorks<K extends keyof HomeRows>(section: K, rule: HomeRule) {
+  const collection = homeCollections[section];
+  async function read(sort: string, ids?: number[]) {
+    const params = new URLSearchParams({
+      fields: collection.fields, sort, limit: String(ids?.length ?? HOME_LIMITS[section]),
+      "filter[published][_eq]": "true",
+    });
+    if (ids) params.set("filter[id][_in]", ids.join(","));
+    if (section === "posts") params.set("filter[slug][_neq]", "about");
+    const result = await directusFetch<DirectusListResponse<HomeRows[K]>>(
+      `/items/${collection.name}?${params}`, [section + ":list"],
+    );
+    return result.data;
+  }
+  const automatic = rule.mode === "manual" ? [] : await arrangedOrDated(read, "sort_order,-id", "-id");
+  const missing = rule.mode === "auto" ? [] : rule.ids.filter(id => !automatic.some(item => item.id === id));
+  const pinned = missing.length ? await read("id", missing) : [];
+  const selected = homeSelection(section, rule, [...automatic, ...pinned], automatic);
+  if (section === "videos") {
+    return withVideoVersions(selected, VIDEO_LIST_MASTER_FIELDS + ",resolution_width,resolution_height");
+  }
+  return selected;
 }
 
 /** Whether opening this article counts a view: published, and not on a draft-preview site. */
@@ -558,29 +629,41 @@ export async function getVideoProjects(limit = 24, sort = "sort_order,-id", offs
     `/items/video_projects?${params.toString()}`,
     ["videos:list"],
   );
-  return response.data.map(sortMasters);
+  return withVideoVersions(response.data, VIDEO_LIST_MASTER_FIELDS);
 }
 
-export async function getVideoProject(slug: string) {
+async function withVideoVersions<T extends { id: number }>(projects: T[], fields: string, tags = ["videos:list"]) {
+  const versions = await readVideoVersions(projects.map(project => project.id), fields, async path => {
+    const response = await directusFetch<DirectusListResponse<VideoMaster>>(path, tags);
+    return response.data;
+  });
+  return projects.map(project => ({ ...project, masters: versions.get(Number(project.id)) ?? [] }));
+}
+
+// The per-fetch timeout opts out of automatic fetch memoization. Metadata and
+// the player still need the same public projection within one render.
+export const getVideoProject = cache(async (slug: string) => {
   const params = new URLSearchParams({
     fields: VIDEO_DETAIL_FIELDS,
     "filter[slug][_eq]": slug,
     limit: "1",
   });
   addPublishedFilter(params);
+  const tags = ["videos:list", `videos:slug:${slug}`];
   const response = await directusFetch<DirectusListResponse<VideoProject>>(
-    `/items/video_projects?${params.toString()}`,
-    ["videos:list", `videos:slug:${slug}`],
+    `/items/video_projects?${params.toString()}`, tags,
   );
-  const project = response.data[0] ?? null;
-  if (!project) return null;
+  if (!response.data.length) return null;
+  const [project] = await withVideoVersions(response.data, VIDEO_MASTER_FIELDS.join(","), tags);
   // Serialize only the public projection, even if a CMS adapter returns extra
   // properties. The player never receives raw probes or local archive paths.
-  return sortMasters({ ...project, masters: project.masters?.map(master => ({
+  return { ...project, masters: project.masters.map(master => ({
     ...Object.fromEntries(VIDEO_MASTER_FIELDS.map(field => [field, master[field]])) as VideoMaster,
+    // HLS reads only the manifest. Keep original file paths and rejected CMS URLs off the client.
+    file_url: embeddedVideo(master)?.url ?? null,
     source_format: sanitizeSourceFormat(master.source_format)
-  })) });
-}
+  })) };
+});
 
 export function filterPublishedAlbums(albums: Album[]) {
   return albums
@@ -603,12 +686,15 @@ function addPublicAlbumFilters(params: URLSearchParams) {
   params.set("deep[photos][_sort]", "sort_order,id");
 }
 
-export async function getAlbums(limit = 100, sort = "sort_order,-created_at,-id") {
-  const albums = await arrangedOrDated(async order => {
+const ALBUM_SORT = "sort_order,-created_at,-id";
+
+export async function getAlbums(limit: number, offset: number) {
+  const rows = await arrangedOrDated(async order => {
     const params = new URLSearchParams({
       fields: ALBUM_LIST_FIELDS,
       sort: order,
-      limit: String(limit),
+      limit: String(limit + 1),
+      offset: String(offset),
     });
     addPublicAlbumFilters(params);
     // The list needs one fallback cover; counts come from a grouped query, not full galleries.
@@ -617,18 +703,37 @@ export async function getAlbums(limit = 100, sort = "sort_order,-created_at,-id"
       `/items/albums?${params}`, ["albums:list"],
     );
     return filterPublishedAlbums(response.data);
-  }, sort, "-created_at,-id");
-  if (!albums.length) return albums;
+  }, ALBUM_SORT, "-created_at,-id");
+  const albums = rows.slice(0, limit);
+  if (!albums.length) return { albums, hasNext: false };
   const counts = new URLSearchParams({ "filter[album_id][_in]": albums.map(a => a.id).join(","),
     "filter[published][_eq]": "true", "filter[album_id][published][_eq]": "true",
     "aggregate[count]": "id,hdr_image", "groupBy[]": "album_id", limit: String(albums.length) });
   const groups = await directusFetch<{ data: Array<{ album_id: number; count: { id: string; hdr_image: string } }> }>(
     `/items/album_photos?${counts}`, ["albums:list"],
   );
-  return albums.map(album => {
+  const counted = albums.map(album => {
     const count = groups.data.find(g => Number(g.album_id) === Number(album.id))?.count;
     return { ...album, photo_count: Number(count?.id || 0), hdr_photo_count: Number(count?.hdr_image || 0) };
   });
+  return { albums: counted, hasNext: rows.length > limit };
+}
+
+// Only the upload/film dialogs need targets beyond the current page. Avoid
+// fetching covers, photo counts and private draft metadata for those options.
+export async function getAlbumOptions() {
+  type Option = Pick<Album, "id" | "title" | "slug" | "description" | "published">;
+  return arrangedOrDated(async sort => {
+    const albums: Option[] = [];
+    const params = new URLSearchParams({ fields: "id,title,slug,description,published", sort,
+      "filter[published][_eq]": "true", limit: "100" });
+    for (let offset = 0; ; offset += 100) {
+      params.set("offset", String(offset));
+      const batch = await directusFetch<DirectusListResponse<Option>>(`/items/albums?${params}`, ["albums:list"]);
+      albums.push(...batch.data.filter(isPublished));
+      if (batch.data.length < 100) return albums;
+    }
+  }, ALBUM_SORT, "-created_at,-id");
 }
 
 // The metadata and gallery share all photo pages and dimensions within one server render.
@@ -696,15 +801,8 @@ async function readSiteSettings(signal: AbortSignal): Promise<SiteSettings | nul
   const baseQuery = "/items/site_settings?fields=background_image,background_blur,background_images.directus_files_id";
   const tags = ["site-settings"];
   let response = await directusResponse(`${baseQuery},accent_color`, tags, signal);
-  // Directus names the unavailable field during schema rollout. A general permission
-  // error or an outage cannot be fixed by querying the same collection again.
-  if (response.status === 403 || response.status === 400) {
-    const body: unknown = await response.json();
-    if (body && typeof body === "object" && "errors" in body && Array.isArray(body.errors)
-      && body.errors.some(error => typeof error?.message === "string"
-        && /\bfield(?:\(s\))?\s+["'`]?accent_color\b|\baccent_color\b["'`]?\s+does not exist/i.test(error.message))) {
-      response = await directusResponse(baseQuery, tags, signal);
-    }
+  if (await fieldRejected(response, "accent_color")) {
+    response = await directusResponse(baseQuery, tags, signal);
   }
   if (!response.ok) {
     // The layout clears its deadline on return. Release any unread error stream first,
@@ -738,28 +836,36 @@ export function siteBackgroundImages(
   }));
 }
 
-export async function getCounts() {
+// Runtime-only deployments have no previous HTML to fall back to. Keep only
+// the three last successful totals when their data cache is enabled.
+const lastCounts = new Map<string, number>();
+
+export function getCounts() {
   const params = new URLSearchParams({ "aggregate[count]": "*" });
   addPublishedFilter(params);
   const qs = params.toString();
+  const staticHome = process.env.NODE_ENV === "production" && process.env.CMS_RUNTIME_ONLY !== "true" && REVALIDATE_SECONDS > 0;
 
-  const [postsRes, videosRes, albumsRes] = await Promise.all([
-    directusFetch<DirectusAggregateResponse>(`/items/posts?${qs}`, [
-      "posts:list",
-    ]),
-    directusFetch<DirectusAggregateResponse>(
-      `/items/video_projects?${qs}`,
-      ["videos:list"],
-    ),
-    directusFetch<DirectusAggregateResponse>(`/items/albums?${qs}`, [
-      "albums:list",
-    ]),
-  ]);
+  async function count(collection: "posts" | "video_projects" | "albums", tag: string) {
+    try {
+      const result = await directusFetch<DirectusAggregateResponse>(`/items/${collection}?${qs}`, [tag]);
+      const total = aggregateCount(result);
+      if (!staticHome && REVALIDATE_SECONDS > 0) lastCounts.set(collection, total);
+      return total;
+    } catch (error) {
+      unstable_rethrow(error);
+      // ISR must see the failure to retain the last successfully generated
+      // page, including the first refresh after the Web process restarts.
+      if (staticHome) throw error;
+      console.warn("[home] Count unavailable", collection, error);
+      return lastCounts.get(collection) ?? null;
+    }
+  }
 
   return {
-    posts: aggregateCount(postsRes),
-    videos: aggregateCount(videosRes),
-    albums: aggregateCount(albumsRes),
+    posts: count("posts", "posts:list"),
+    videos: count("video_projects", "videos:list"),
+    albums: count("albums", "albums:list"),
   };
 }
 
@@ -797,7 +903,7 @@ export async function getContactSheet() {
       getFrameRows<WorkFrame>("video_projects", FRAME_FIELDS, ["videos:list"]),
       getFrameRows<WorkFrame>("posts", FRAME_FIELDS, ["posts:list"]),
       getFrameRows<AlbumFrame>("albums", `${FRAME_FIELDS},photos.sdr_image`, ["albums:list"]),
-      getFrameRows<ProjectFrame>("external_projects", "id,title,url,preview_url,preview_enabled,open_mode,cover_image,published,created_at"),
+      getFrameRows<ProjectFrame>("external_projects", "id,title,url,preview_url,preview_enabled,open_mode,cover_image,published,created_at", ["projects:list"]),
     ]);
     const works: ContactWork[] = [
       ...posts.map(post => ({ key: `post-${post.id}`, title: post.title, href: `/posts/${post.slug}`, external: false,
@@ -834,17 +940,6 @@ function aggregateCount(response: DirectusAggregateResponse) {
   }
 
   return Number(count ?? 0);
-}
-
-function sortMasters(project: VideoProject) {
-  return {
-    ...project,
-    masters: [...(project.masters ?? [])].sort((a, b) => {
-      const orderA = a.sort_order ?? 0;
-      const orderB = b.sort_order ?? 0;
-      return orderA !== orderB ? orderA - orderB : a.id - b.id;
-    }),
-  };
 }
 
 export type AssetDimensions = { width: number; height: number };

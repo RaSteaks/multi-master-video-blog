@@ -1,0 +1,10 @@
+{
+  "posts": "posts:list",
+  "video_projects": "videos:list",
+  "video_masters": "videos:list",
+  "albums": "albums:list",
+  "album_photos": "albums:list",
+  "album_photo_renditions": "albums:list",
+  "external_projects": "projects:list",
+  "site_settings": "site-settings"
+}

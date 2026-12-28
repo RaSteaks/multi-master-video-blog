@@ -11,6 +11,7 @@ const { finished, pipeline } = require("node:stream/promises");
 const { execFile } = require("node:child_process");
 const { promisify } = require("node:util");
 const { createVideoStorage } = require("../src/video-storage.cjs");
+const { createVideoUploadStore } = require("../src/video-upload-store.cjs");
 const { canReadMedia } = require("../src/media-access.cjs");
 const { startS3Fixture } = require("../../../tests/helpers/s3-fixture.cjs");
 const { loadServer } = require("./helpers/imf-server.cjs");
@@ -55,6 +56,45 @@ test("OSS configuration is opt-in and validates credentials, endpoint and object
   assert.equal(createVideoStorage({}).enabled, false);
   assert.throws(() => createVideoStorage({ env: { VIDEO_STORAGE: "s3" } }), /VIDEO_STORAGE/);
   assert.throws(() => createVideoStorage({ env: { VIDEO_STORAGE: "oss" } }), /VIDEO_OSS_BUCKET/);
+});
+
+test("target selection is bounded to configured volumes and never creates or aliases a missing NAS", async t => {
+  const f = await fixture(t);
+  assert.deepEqual(f.storage.targets, ["oss", "local"]);
+  assert.equal(f.storage.target(), "oss");
+  assert.equal(f.storage.target("local"), "local");
+  assert.throws(() => f.storage.target("nas"), { statusCode: 400 });
+  assert.throws(() => f.storage.target("../media"), { statusCode: 400 });
+  const nas = path.join(f.root, "../nas");
+  const selected = createVideoStorage({ mediaRoot: f.root, privateRoots: [f.journal], env: { VIDEO_NAS_ROOT: nas } });
+  assert.deepEqual(selected.targets, ["local", "nas"]);
+  assert.equal(selected.target("nas"), "nas");
+  await assert.rejects(selected.checkNas(), { statusCode: 503 });
+  await assert.rejects(fsp.stat(nas), { code: "ENOENT" });
+  await fsp.mkdir(nas);
+  await selected.checkNas();
+  assert.equal(selected.rootForFile(path.join(nas, "movie")), nas);
+  assert.equal(selected.rootForFile(path.join(f.root, "movie")), f.root);
+  for (const unsafe of [f.root, f.journal, path.dirname(nas)]) {
+    const storage = createVideoStorage({ mediaRoot: f.root, privateRoots: [f.journal], env: { VIDEO_NAS_ROOT: unsafe } });
+    await assert.rejects(storage.checkNas(), { statusCode: 503 });
+  }
+});
+
+test("a published NAS playlist authorizes its own segments, not other volumes or source archives", async () => {
+  let published = true;
+  const request = async route => {
+    assert.equal(new URL(route, "http://fixture").searchParams.get("filter[project_id][slug][_eq]"), "film");
+    return { data: published ? [{ hls_url: "/media/_nas/film/sdr/v1/master.m3u8" }] : [] };
+  };
+  const segment = "_nas/film/sdr/v1/part.m4s";
+  assert.equal(await canReadMedia(segment, {}, request), true);
+  for (const name of ["clip.cmfv", "audio.cmfa", "init.m4a"]) assert.equal(await canReadMedia("_nas/film/sdr/v1/" + name, {}, request), true);
+  assert.equal(await canReadMedia("_nas/film/source/unlisted.cmfa", {}, request), false);
+  assert.equal(await canReadMedia("film/sdr/v1/part.m4s", {}, request), false);
+  assert.equal(await canReadMedia("_nas/film/source-package/archive.mp4", {}, request), false);
+  published = false;
+  assert.equal(await canReadMedia(segment, {}, request), false);
 });
 
 test("package sources and all HLS artifacts reach OSS before local eviction, without deleting another master", async t => {
@@ -156,6 +196,68 @@ test("the real video processing pipeline publishes verified HLS before CMS write
   assert.deepEqual(await fsp.readdir(f.root), []);
 });
 
+test("partial OSS delivery resumes with the same objects after restart and publishes once", async t => {
+  const f = await fixture(t);
+  const api = loadServer(f.root);
+  const sourcePath = await f.write("film/source/take.mp4", "original");
+  const playlistPath = await f.write("film/sdr/v1/master.m3u8", "#EXTM3U");
+  await f.write("film/sdr/v1/clip.cmfv", "fragment");
+  api.videoStorage = f.storage;
+  const writes = [];
+  api.directusLogin = async () => "fixture";
+  api.directusUploadFile = async () => null;
+  api.directusRequest = async (route, _token, options) => {
+    if (!options) return { data: [] };
+    writes.push(route);
+    return { data: { id: writes.length, ...options.body } };
+  };
+  let preparations = 0, releases = 0;
+  api.receiveWorkerVideo = async (_id, _parsed, _metadata, { checkpoint }) => {
+    preparations++;
+    await checkpoint("verifying_delivery", undefined, undefined, "fixture-receipt");
+    return { sourcePath, probe: {}, sourceContract: {}, finalized: { playlistPath, outputContract: {},
+      verification: { status: "ready", errors: [] } } };
+  };
+  const upload = f.objectStore.upload;
+  f.objectStore.upload = async entry => {
+    if (f.uploads.length) throw new Error("isolated OSS outage");
+    return upload(entry);
+  };
+  const open = () => createVideoUploadStore({
+    root: path.join(f.root, "../uploads"), mediaRoot: f.root, maxFileBytes: 1024, maxCoverBytes: 1024,
+    directUploads: { seal: async () => {}, release: async () => { releases++; } },
+    completeStorage: f.storage.complete,
+    processUpload: (parsed, checkpoint) => api.handleUploadNow(null, null, { parsedInput: parsed, background: true, checkpoint })
+  });
+  let store = open();
+  await store.init();
+  try {
+    const id = crypto.randomUUID(), fingerprint = "f".repeat(64);
+    await store.create(id, { fields: { sourceKind: "embedded", title: "Film", slug: "film", storageTargetId: "oss",
+      processingServerId: crypto.randomUUID(), uploadPath: "direct" },
+      files: [{ field: "video", name: "take.mp4", size: 8, fingerprint }] });
+    await store.complete(id, [fingerprint]);
+    await store.drain();
+    assert.equal(store.status(id).phase, "storing");
+    assert.equal(store.status(id).canRetryProcessing, true);
+    assert.equal(store.status(id).deliveryReview, undefined);
+    assert.deepEqual(writes, []);
+    assert.equal(releases, 0);
+    await store.close();
+    store = open();
+    await store.init();
+    f.objectStore.upload = upload;
+    await store.retryProcessing(id);
+    await store.drain();
+    assert.equal(store.status(id).state, "completed", store.status(id).error);
+    assert.deepEqual(writes, ["/items/video_projects", "/items/video_masters"]);
+    assert.equal(preparations, 1);
+    assert.equal(releases, 1);
+    assert.equal(f.uploads.length, 3);
+    assert.equal(new Set(f.uploads).size, 3);
+  } finally { await store.close(); }
+});
+
 test("cleanup verifies the whole publication and resumes its durable receipt after restart", async t => {
   const f = await fixture(t);
   const sourcePath = await f.write("film/source/original.mp4", "source");
@@ -218,7 +320,7 @@ function mediaHandler(f, hlsUrl = "/media/film/sdr/v1/master.m3u8") {
   const source = fs.readFileSync(path.join(__dirname, "../src/server.cjs"), "utf8");
   let published = true;
   const context = vm.createContext({ fs, fsp, path, Buffer, AbortController, AbortSignal, pipeline,
-    ...require("../src/http-utils.cjs"), ...require("../src/media-security.cjs"),
+    ...require("../src/http-utils.cjs"), ...require("../src/media-security.cjs"), ...require("../src/hls-metadata.cjs"),
     MEDIA_ROOT: f.root, FILM_SCAN_ROOT: path.join(f.root, "../private/scans"), videoStorage: f.storage,
     JSON_COMPRESSION_MIN_BYTES: Infinity, TRUST_PROXY: false, PUBLIC_MEDIA_FILES: new Set(),
     assetAccess: () => ({}), assetBudget: { consume() {} }, assetSlots: { acquire: async () => () => {} },
@@ -235,6 +337,28 @@ function mediaHandler(f, hlsUrl = "/media/film/sdr/v1/master.m3u8") {
     return response;
   } };
 }
+
+test("a visitor can fetch every CMAF resource in a published NAS playlist", async t => {
+  const f = await fixture(t);
+  const nas = path.join(f.root, "../nas");
+  const prefix = "film/sdr/v2";
+  await fsp.mkdir(path.join(nas, prefix), { recursive: true });
+  const playlist = "#EXTM3U\n#EXT-X-MAP:URI=\"initial.mp4\"\n#EXTINF:1,\nclip.cmfv\n#EXT-X-ENDLIST\n";
+  for (const [name, data] of [["master.m3u8", "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nvideo.m3u8\n"],
+    ["video.m3u8", playlist], ["initial.mp4", "init"], ["clip.cmfv", "fragment"]]) {
+    await fsp.writeFile(path.join(nas, prefix, name), data);
+  }
+  const base = "_nas/" + prefix + "/";
+  const handler = mediaHandler({ ...f, storage: createVideoStorage({ mediaRoot: f.root, env: { VIDEO_NAS_ROOT: nas } }) },
+    "/media/" + base + "master.m3u8");
+  for (const file of ["master.m3u8", "video.m3u8", "initial.mp4"]) assert.equal((await handler.request(base + file)).status, 200);
+  const segment = await handler.request(base + "clip.cmfv");
+  assert.equal(segment.status, 200);
+  assert.equal(segment.headers["Content-Type"], "video/mp4");
+  assert.equal(segment.bytes().toString(), "fragment");
+  handler.setPublished(false);
+  assert.equal((await handler.request(base + "clip.cmfv")).status, 404);
+});
 
 test("evicted videos preserve /media playback, Range, HEAD and validators, with publication checks before OSS access", async t => {
   const f = await fixture(t);

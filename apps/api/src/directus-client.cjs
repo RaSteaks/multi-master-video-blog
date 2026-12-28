@@ -223,6 +223,10 @@ async function readDirectusResponse(response, method, pathname, description = `D
   if (!response.ok) {
     const detail = data?.errors?.[0];
     const error = directusHttpError(response, description, detail?.message || text);
+    // Preserve a single definite field rejection without exposing the submitted value.
+    if (response.status === 400 && data?.errors?.length === 1 && detail?.extensions?.code === "FAILED_VALIDATION") {
+      error.directusValidation = { field: detail.extensions.field, type: detail.extensions.type };
+    }
     // Directus 12 reports the instance lock before checking collection permissions.
     if (response.status === 403 && detail?.extensions?.code === "RESOURCE_RESTRICTED" &&
         ["items", "login"].includes(detail.extensions.category)) {

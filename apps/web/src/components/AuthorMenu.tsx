@@ -14,13 +14,14 @@ import { authorTaskHref, authorTaskLabel, useAuthorTasks } from "@/lib/author-ta
 // The film-scan import is development-only, like its dialog in AlbumsToolbar.
 const FILM_SCAN_ENABLED = process.env.NODE_ENV !== "production";
 
-const DROP_HIDDEN_ON = new Set(["/write", "/upload", "/studio"]);
+const DROP_HIDDEN_ON = new Set(["/write", "/upload", "/studio", "/studio/home"]);
 
 const GROUPS: ActionMenuGroup[] = [
   {
     items: [
       { label: "写文章", href: "/write", icon: <PenIcon />, shortcut: "W" },
       { label: "上传视频", href: "/upload", icon: <VideoIcon />, shortcut: "V", description: "SDR / HDR10 / HLG / Dolby Vision" },
+      { label: "首页策展", href: "/studio/home", icon: <WebsiteIcon />, description: "精选、排序与个人介绍" },
     ],
   },
   {

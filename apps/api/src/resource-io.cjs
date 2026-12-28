@@ -3,6 +3,20 @@ const { constants } = require("node:fs");
 const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 
+// FFmpeg 9 checks key URIs against its HLS media extensions as well. Keep the
+// media list bounded and add .key only for playlists, never allowed_extensions=ALL.
+const { hlsExtensions } = require("./hls-metadata.cjs");
+
+function mediaInputArgs(input, worker) {
+  const playlist = /\.m3u8$/i.test(input);
+  const args = [];
+  // crypto wraps local AES-128 segments. The worker must never open a network
+  // protocol, including through nested playlists or the full Dolby scan.
+  if (worker) args.push("-protocol_whitelist", playlist ? "file,pipe,crypto" : "file,pipe");
+  if (playlist) args.push("-allowed_extensions", hlsExtensions);
+  return args;
+}
+
 // Apply decoder options before each input and encoder options before each output.
 function mediaThreadArgs(args, threads, probe = false) {
   if (!threads || args.includes("-version") || args.includes("-filters")) return args;
@@ -73,4 +87,4 @@ async function moveUploadFile(source, destination) {
   }
 }
 
-module.exports = { mediaThreadArgs, downloadToFile, moveUploadFile };
+module.exports = { mediaInputArgs, mediaThreadArgs, downloadToFile, moveUploadFile };

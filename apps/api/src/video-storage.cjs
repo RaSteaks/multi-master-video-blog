@@ -3,6 +3,7 @@ const fsp = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { createOssObjects } = require("./object-storage.cjs");
+const { hlsResourceType } = require("./hls-metadata.cjs");
 
 const fail = (statusCode, message) => Object.assign(new Error(message), { statusCode });
 const inside = (root, file) => {
@@ -16,8 +17,47 @@ async function fileSha256(filename) {
   return hash.digest("hex");
 }
 
-/** Video processing stays on disk; only verified, registered publications may be evicted. */
-function createVideoStorage({ mediaRoot, journalRoot, env = {}, objectStore }) {
+/** The API owns the paths. Uploads carry only one of the advertised target IDs. */
+function createVideoStorage(options) {
+  const { mediaRoot, env = {}, privateRoots = [] } = options;
+  const archive = createVideoArchive(options);
+  const targets = archive.enabled ? ["oss", "local"] : ["local"];
+  const nas = env.VIDEO_NAS_ROOT?.trim();
+  if (nas && !path.isAbsolute(nas)) throw new Error("VIDEO_NAS_ROOT must be an absolute directory.");
+  const nasRoot = nas && path.resolve(nas);
+  if (nasRoot) targets.push("nas");
+
+  function target(id = targets[0]) {
+    if (!targets.includes(id)) throw fail(400, "Video storage target is not configured.");
+    return id;
+  }
+
+  async function checkNas() {
+    // Never create the mount itself. A disconnected share must not fill the system disk.
+    if (!nasRoot) throw fail(404, "Media file not found.");
+    const real = await fsp.realpath(nasRoot).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+      throw fail(503, "NAS storage is unavailable. Check the mount.");
+    });
+    if (!(await fsp.stat(real)).isDirectory()) throw fail(503, "NAS storage is not a directory.");
+    for (const root of [mediaRoot, ...privateRoots]) {
+      const other = await fsp.realpath(root);
+      if (real === other || inside(real, other) || inside(other, real)) {
+        throw fail(503, "NAS storage must be separate from local media and private files.");
+      }
+    }
+  }
+
+  return {
+    ...archive, targets, target, nasRoot, checkNas,
+    // OSS still uses local scratch files until remote verification is complete.
+    workingRoot: id => id === "nas" ? nasRoot : mediaRoot,
+    rootForFile: filename => nasRoot && !inside(mediaRoot, filename) && inside(nasRoot, filename) ? nasRoot : mediaRoot
+  };
+}
+
+/** Only verified, registered OSS publications may be evicted from local disk. */
+function createVideoArchive({ mediaRoot, journalRoot, env = {}, objectStore }) {
   const driver = env.VIDEO_STORAGE || "local";
   if (!["local", "oss"].includes(driver)) throw new Error("VIDEO_STORAGE must be local or oss.");
   if (driver === "local") return {
@@ -211,9 +251,7 @@ function videoOssConfig(env) {
 }
 
 function videoContentType(filename) {
-  return ({ ".m3u8": "application/vnd.apple.mpegurl", ".m4s": "video/iso.segment",
-    ".mp4": "video/mp4", ".ts": "video/mp2t", ".aac": "audio/aac", ".vtt": "text/vtt",
-    ".json": "application/json", ".xml": "application/xml", ".mov": "video/quicktime" })[path.extname(filename).toLowerCase()]
+  return hlsResourceType(filename) || ({ ".json": "application/json", ".xml": "application/xml", ".mov": "video/quicktime" })[path.extname(filename).toLowerCase()]
     || "application/octet-stream";
 }
 

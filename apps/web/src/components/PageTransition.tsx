@@ -222,6 +222,14 @@ export function PageTransition({ children }: { children: ReactNode }) {
       clearSnapshotStyles();
     }
 
+    function onTrayFocus(event: FocusEvent) {
+      // WebKit can hit the root snapshot instead of the sector under the
+      // pointer. Finish the wipe when a held Tab actually opens the tray.
+      if (event.target instanceof HTMLElement && event.target.classList.contains("author-tray")) {
+        activeTransitionRef.current?.skipTransition();
+      }
+    }
+
     function onClick(event: MouseEvent) {
       if (shouldIgnoreClick(event)) {
         return;
@@ -380,12 +388,14 @@ export function PageTransition({ children }: { children: ReactNode }) {
     // Listen at the end of the bubbling phase. The editor's unsaved-change
     // guard stops cancelled navigations before they can reach this handler.
     document.documentElement.addEventListener("click", onClickCapture, true);
+    document.addEventListener("focusin", onTrayFocus);
     window.addEventListener("click", onClick);
     window.addEventListener("popstate", onPopState);
     window.addEventListener("pageshow", clearTransition);
 
     return () => {
       document.documentElement.removeEventListener("click", onClickCapture, true);
+      document.removeEventListener("focusin", onTrayFocus);
       window.removeEventListener("click", onClick);
       window.removeEventListener("popstate", onPopState);
       window.removeEventListener("pageshow", clearTransition);

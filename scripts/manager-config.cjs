@@ -18,6 +18,7 @@ function createConfigTransfer(root, systemDir = process.platform === "linux" ? "
   }
   // Use stable logical paths across machines, including customized deployment profiles.
   for (const name of [
+    "deployment/video-worker/worker.env",
     "deployment/docker/runtime.env", "deployment/docker/.release.env",
     "deployment/docker/compose.yaml", "deployment/docker/compose.override.yaml",
     "deployment/docker/compose.admin-local.yaml", "deployment/docker/compose.low-2gb.yaml",
@@ -40,12 +41,14 @@ function createConfigTransfer(root, systemDir = process.platform === "linux" ? "
 
   async function inspect(name) {
     const file = target(name);
+    if (!file) throw invalid("Unsupported configuration target.");
     // Resolve only fixed deployment slots. Reject linked files and linked subdirectories.
+    if (name.startsWith("systemd/") && !(await fs.lstat(systemDir)).isDirectory()) throw invalid("Linked configuration directory.");
     const base = await fs.realpath(name.startsWith("systemd/") ? systemDir : root);
     const parent = path.dirname(file);
     if (await fs.realpath(parent) !== path.resolve(base, path.relative(name.startsWith("systemd/") ? systemDir : root, parent))) throw invalid("Linked configuration directories are unsupported: " + name);
     const stat = await fs.lstat(file).catch(error => { if (error.code !== "ENOENT") throw error; });
-    if (stat && (!stat.isFile() || stat.size > maxBytes)) throw invalid("Unsupported configuration file: " + name);
+    if (stat && (!stat.isFile() || stat.nlink !== 1 || stat.size > maxBytes)) throw invalid("Unsupported configuration file: " + name);
     return stat;
   }
 
@@ -79,7 +82,7 @@ function createConfigTransfer(root, systemDir = process.platform === "linux" ? "
     return { format, data: Buffer.concat([salt, iv, cipher.getAuthTag(), data]).toString("base64") };
   }
 
-  async function importConfig(passphrase, archive) {
+  async function importConfig(passphrase, archive, beforeApply) {
     password(passphrase);
     if (archive?.format !== format || typeof archive.data !== "string" || archive.data.length > 2 * maxBytes) throw invalid("Unsupported configuration backup.");
     const bytes = Buffer.from(archive.data, "base64");
@@ -100,7 +103,7 @@ function createConfigTransfer(root, systemDir = process.platform === "linux" ? "
         if (content.toString("base64") !== value) throw invalid("Invalid file encoding.");
         const temp = file + "." + crypto.randomUUID();
         const original = stat ? await fs.readFile(file) : null;
-        staged.push({ file, temp, original, stat });
+        staged.push({ name, file, temp, original, content, stat });
         await fs.writeFile(temp, content, { flag: "wx", mode: 0o600 });
         if (stat && process.platform !== "win32") {
           await fs.chown(temp, stat.uid, stat.gid);
@@ -108,6 +111,7 @@ function createConfigTransfer(root, systemDir = process.platform === "linux" ? "
         }
       }
       // Validate and stage every destination before replacing any live file.
+      if (beforeApply) await beforeApply(staged);
       for (const item of staged) {
         await fs.rename(item.temp, item.file);
         applied.push(item);
@@ -123,6 +127,6 @@ function createConfigTransfer(root, systemDir = process.platform === "linux" ? "
     }
     return Object.keys(files);
   }
-  return { exportConfig, importConfig };
+  return { exportConfig, importConfig, target, inspect };
 }
-module.exports = { createConfigTransfer };
+module.exports = { createConfigTransfer, maxBytes };

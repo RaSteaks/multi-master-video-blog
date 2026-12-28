@@ -11,9 +11,9 @@ export function liquidReadingScale(pathname: string) {
   return /^\/(posts|videos)\/[^/]+\/?$/.test(pathname) ? READING_SPEED_SCALE : 1;
 }
 
-/** Seconds only: reject negative, non-finite and ambiguous formatted timestamps. */
-export function playbackLinkTime(value: string | null) {
-  if (!value || !/^\d+(?:\.\d+)?$/.test(value)) return 0;
+/** A valid zero still selects HLS. Invalid or absent times leave the project default alone. */
+export function playbackLinkTime(value: string | string[] | null | undefined) {
+  if (typeof value !== "string" || !/^\d+(?:\.\d+)?$/.test(value)) return undefined;
   const seconds = Number(value);
-  return Number.isFinite(seconds) ? seconds : 0;
+  return Number.isFinite(seconds) ? seconds : undefined;
 }

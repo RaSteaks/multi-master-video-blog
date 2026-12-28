@@ -4,6 +4,7 @@ import Link from "next/link";
 import Image from "next/image";
 import {
   memo,
+  useCallback,
   useDeferredValue,
   useEffect,
   useLayoutEffect,
@@ -19,7 +20,14 @@ import {
 import { flushSync } from "react-dom";
 import { defaultUrlTransform, type Components } from "react-markdown";
 import type { Root } from "mdast";
-import { MarkdownContent } from "./MarkdownContent";
+import { renderArticleMarkdown } from "./MarkdownContent";
+import { ArticleReader, LanguageSwitcher, ReadingValue, revealArticleTarget } from "./ArticleReadingMode";
+import { articleImageKey } from "@/lib/article-media";
+import type { AssetDimensions } from "@/lib/directus";
+import { articleAsIs, hasArticleBody, setArticleAsIs } from "../../../../shared/article-reading-directive.cjs";
+import { ArticleInferenceReport, type ReportAction } from "./ArticleInferenceReport";
+import { keepEdit } from "@/lib/article-report";
+import { MarkdownPre } from "./MarkdownPre";
 import { SiteDialog } from "./SiteDialog";
 import styles from "./ArticleEditor.module.css";
 import { AuthenticatedAssetImage } from "./AuthenticatedAssetImage";
@@ -241,16 +249,20 @@ function sourceImageIndex(content: string, snapshot: ImageSnapshot | null) {
 
 const ArticlePreview = memo(function ArticlePreview({
   content,
+  title,
   images,
   token,
   indexImages,
   onImageIndex,
+  onReportAction,
 }: {
   content: string;
+  title: string;
   images: PendingImage[];
-  token: string;
+  token?: string;
   indexImages: boolean;
   onImageIndex: (snapshot: ImageSnapshot) => void;
+  onReportAction: ReportAction;
 }) {
   const capture = useMemo(() => {
     if (!indexImages) return null;
@@ -258,7 +270,7 @@ const ArticlePreview = memo(function ArticlePreview({
     // Inspect the tree already parsed by ReactMarkdown. Publish it after this
     // render commits, so a discarded deferred render cannot replace the index.
     return {
-      plugins: [remarkImagePositions, () => (tree: Root) => { index = collectMarkdownImages(tree); }],
+      plugins: [remarkImagePositions, () => (tree: Root) => { index = collectMarkdownImages(tree, content); }],
       publish() { if (index) onImageIndex({ content, index, keys: new Set(index.byKey.keys()) }); },
     };
   }, [content, indexImages, onImageIndex]);
@@ -267,8 +279,11 @@ const ArticlePreview = memo(function ArticlePreview({
     () => new Map(images.map((image) => [image.key, image])),
     [images],
   );
+  const [dimensions, setDimensions] = useState<ReadonlyMap<string, AssetDimensions>>(() => new Map());
+  const bodyRef = useRef<HTMLElement>(null);
   const components = useMemo<Components>(
     () => ({
+      pre: MarkdownPre,
       img: ({ src, alt, node, ...props }) => {
         const source = typeof src === "string" ? src : undefined;
         const key = source?.startsWith(ARTICLE_IMAGE_PREFIX)
@@ -276,29 +291,37 @@ const ArticlePreview = memo(function ArticlePreview({
           : null;
         const localImage = key ? imageMap.get(key) : null;
 
-        if (key && !localImage) {
+        if (key && !localImage && !node?.data?.inPicture) {
           return (
-            <span className={styles.missingImage} role="note">
+            <span className={styles.missingImage} role="note" data-report-offset={node?.position?.start.offset}>
               图片附件尚未选择：{alt || key}
             </span>
           );
         }
 
-        return (
-          <span className={styles.previewImage}>
-            {/* Local previews stay blobs; persisted draft images use the editor's in-memory token. */}
-            <AuthenticatedAssetImage
-              {...props}
-              token={token}
-              src={localImage?.previewUrl ?? source}
-              alt={alt ?? ""}
-              data-image-key={localImage?.key}
-              data-source-start={localImage ? node?.position?.start.offset : undefined}
-              tabIndex={localImage ? -1 : undefined}
-            />
-            {alt ? <span>{alt}</span> : null}
-          </span>
-        );
+        const asset = articleImageKey(source);
+        const image = <AuthenticatedAssetImage
+          {...props}
+          token={token}
+          src={key ? localImage?.previewUrl : source}
+          alt={key && !localImage ? `图片附件尚未选择：${alt || key}` : alt ?? ""}
+          data-image-key={localImage?.key}
+          data-source-start={localImage ? node?.position?.start.offset : undefined}
+          tabIndex={localImage ? -1 : undefined}
+          onLoad={asset && !node?.data?.inPicture ? event => {
+            // Natural dimensions come from the authorized preview (or local blob).
+            // In a picture they would describe the selected source, not its fallback.
+            const { naturalWidth: width, naturalHeight: height } = event.currentTarget;
+            if (!width || !height) return;
+            setDimensions(current => {
+              const known = current.get(asset);
+              if (known?.width === width && known.height === height) return current;
+              return new Map(current).set(asset, { width, height });
+            });
+          } : undefined}
+        />;
+        if (node?.data?.inPicture) return image;
+        return <span className={styles.previewImage}>{image}{alt ? <span>{alt}</span> : null}</span>;
       },
       a: ({ href, children, node: _node, ...props }) => {
         const local = href?.startsWith(ARTICLE_IMAGE_PREFIX) ? imageMap.get(href.slice(ARTICLE_IMAGE_PREFIX.length)) : undefined;
@@ -318,7 +341,20 @@ const ArticlePreview = memo(function ArticlePreview({
     [imageMap, token],
   );
 
-  if (!content.trim()) {
+  const rendered = useMemo(() => hasArticleBody(content) ? renderArticleMarkdown({
+    children: content, components, remarkPlugins: capture?.plugins, urlTransform: previewUrlTransform,
+  }, true, dimensions) : undefined, [content, components, capture, dimensions]);
+  const presentation = rendered?.forTitle(title);
+  const duplicate = presentation?.duplicate;
+  useLayoutEffect(() => {
+    if (!duplicate) return;
+    const heading = bodyRef.current?.querySelector<HTMLElement>("[data-title-candidate]");
+    if (!heading) return;
+    heading.dataset.duplicateTitle = "true";
+    heading.setAttribute("aria-hidden", "true");
+    return () => { delete heading.dataset.duplicateTitle; heading.removeAttribute("aria-hidden"); };
+  }, [rendered, duplicate]);
+  if (!rendered || !presentation) {
     return (
       <div className={styles.previewEmpty}>
         <span aria-hidden="true">Aa</span>
@@ -329,11 +365,16 @@ const ArticlePreview = memo(function ArticlePreview({
   }
 
   return (
-    <article className={styles.previewBody}>
-      <MarkdownContent components={components} remarkPlugins={capture?.plugins} urlTransform={previewUrlTransform}>
-        {content}
-      </MarkdownContent>
-    </article>
+    <>
+      {presentation.report && <ArticleInferenceReport report={presentation.report} source={content} onAction={onReportAction} />}
+      <ArticleReader articleKey="author-preview" revision={rendered.body} languages={Object.keys(rendered.languageMinutes)}>
+        <div className={styles.previewBody}>
+          {title && <h1 data-report-title><ReadingValue all={presentation.translatedTitle?.text ?? presentation.title} values={presentation.translatedTitle?.texts} /></h1>}
+          <LanguageSwitcher />
+          <article ref={bodyRef} className="markdown-flow">{rendered.body}</article>
+        </div>
+      </ArticleReader>
+    </>
   );
 });
 
@@ -377,8 +418,11 @@ function ToolbarButton({
 }
 
 export function ArticleEditor() {
-  useAuthorSession();
+  const session = useAuthorSession();
   const [token, setToken] = useState("");
+  // A guest composing a manuscript can read published originals. A supplied
+  // token or a live session always uses the authenticated, in-memory image path.
+  const previewToken = canAuthorize(token, "upload", session) ? token : undefined;
   const [showToken, setShowToken] = useState(false);
   const [title, setTitle] = useState("");
   const [slug, setSlug] = useState("");
@@ -427,6 +471,64 @@ export function ArticleEditor() {
   const previewRef = useRef<HTMLDivElement>(null);
   const previewContentRef = useRef<HTMLDivElement>(null);
   const alignedScroll = useRef<{ editor: number; preview: number } | null>(null);
+  const clearHighlight = useRef<(() => void) | null>(null);
+  useEffect(() => () => clearHighlight.current?.(), []);
+  const onReportAction = useCallback<ReportAction>((entry, source, action) => {
+    const editor = textareaRef.current;
+    const preview = previewRef.current;
+    if (!editor || !preview) return "";
+    // Textareas normalize CRLF in .value and selection indices. Report offsets
+    // always address the original draft, including imported line endings.
+    const normalized = source.includes("\r") ? source.replace(/\r\n?/g, "\n") : source;
+    if (editor.value !== normalized) return "正在更新报告，请稍后重试。";
+    const caret = (offset: number) => normalized === source ? offset : source.slice(0, offset).replace(/\r\n?/g, "\n").length;
+    if (action === "keep" && entry.keep) {
+      const edit = keepEdit(source, entry.keep, entry.keep.marker === undefined);
+      if (!edit) return "标记与其他内容共用一行，请在源码中调整。";
+      const pane = editor.parentElement!;
+      // Preview-only mode normally removes this pane from layout. Make it focusable
+      // for the native undo transaction without moving the visible preview.
+      pane.dataset.reportEditing = "true";
+      editor.focus({ preventScroll: true });
+      editor.setSelectionRange(caret(edit.start), caret(edit.end));
+      try {
+        const applied = document.execCommand(edit.text ? "insertText" : "delete", false, edit.text.replace(/\r\n/g, "\n"));
+        if (!applied || source !== normalized) setContent(source.slice(0, edit.start) + edit.text + source.slice(edit.end));
+      } finally {
+        delete pane.dataset.reportEditing;
+      }
+      preview.querySelector<HTMLElement>("[data-inference-report] > summary")?.focus({ preventScroll: true });
+      return edit.text ? "已加入保持原样标记。" : "已取消保持原样。";
+    }
+    const atOffset = `[data-report-offset="${entry.offset}"]`;
+    const anchor = entry.id && preview.querySelector<HTMLElement>(`article [id="${CSS.escape(entry.id)}"]`);
+    const target = (entry.tag && preview.querySelector<HTMLElement>(`article ${CSS.escape(entry.tag)}${atOffset}`)) || anchor ||
+      preview.querySelector<HTMLElement>(entry.title ? "[data-report-title]" : `article ${atOffset}`);
+    if (!target) return "此位置仅见于源码。";
+    clearHighlight.current?.();
+    revealArticleTarget(target);
+    target.dataset.reportHighlight = "true";
+    // A repeated title is normally clipped and hidden from assistive technology.
+    // Expose it for keyboard and screen-reader users while inspecting the change.
+    if (target.hasAttribute("data-duplicate-title")) target.removeAttribute("aria-hidden");
+    target.tabIndex = -1;
+    target.scrollIntoView({ block: "center", behavior: "instant" });
+    if (viewMode === "split" && entry.offset !== undefined) {
+      const start = caret(entry.offset);
+      revealSourceRange(editor, { start, end: start });
+      alignedScroll.current = { editor: editor.scrollTop, preview: preview.scrollTop };
+      if (matchMedia("(max-width: 760px)").matches) target.scrollIntoView({ block: "center", behavior: "instant" });
+    } else if (viewMode === "split" && entry.title) titleRef.current?.focus();
+    else target.focus({ preventScroll: true });
+    const timer = window.setTimeout(() => clearHighlight.current?.(), 2200);
+    clearHighlight.current = () => {
+      window.clearTimeout(timer);
+      delete target.dataset.reportHighlight;
+      if (target.hasAttribute("data-duplicate-title")) target.setAttribute("aria-hidden", "true");
+      clearHighlight.current = null;
+    };
+    return entry.line ? `已定位到第 ${entry.line} 行。` : "已定位到标题。";
+  }, [viewMode]);
   const importSequence = useRef(0);
   const coverInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -484,7 +586,8 @@ export function ArticleEditor() {
     [tagInput, tags],
   );
   const deferredContent = useDeferredValue(content);
-  const indexImages = deferredContent.includes("![") && (images.length > 0 || deferredContent.includes("article-image"));
+  const deferredTitle = useDeferredValue(title);
+  const indexImages = (deferredContent.includes("![") || /<img\b/i.test(deferredContent)) && (images.length > 0 || deferredContent.includes("article-image"));
   const [imageSnapshot, setImageSnapshot] = useState<ImageSnapshot | null>(null);
   const imageIndexer = useRef<ReturnType<typeof createSourceImageIndexer> | null>(null);
   const [workerAvailable, setWorkerAvailable] = useState(true);
@@ -533,6 +636,7 @@ export function ArticleEditor() {
         setViewMode("write");
         return;
       }
+      if (image) revealArticleTarget(image);
       image?.scrollIntoView({ block: "center", behavior: "instant" });
       if (viewMode === "preview") {
         image?.focus({ preventScroll: true });
@@ -1047,7 +1151,7 @@ export function ArticleEditor() {
     const missing = index.byKey.size - attachments.length;
     if (missing > 0) return { field: textareaRef, message: `正文中有 ${missing} 张图片缺少本地附件` };
     if (hasMisplacedImageTarget(content, index)) return { field: textareaRef, message: "本地附件地址必须用于图片，或用于图片和链接共用的引用定义" };
-    if (published && !content.trim()) return { field: textareaRef, message: "发布前请填写 Markdown 正文" };
+    if (published && !hasArticleBody(content)) return { field: textareaRef, message: "发布前请填写 Markdown 正文" };
     return null;
   }
 
@@ -1610,7 +1714,7 @@ export function ArticleEditor() {
                 spellCheck
                 aria-invalid={
                   attempted &&
-                  ((attemptedAction === "publish" && !content.trim()) ||
+                  ((attemptedAction === "publish" && !hasArticleBody(content)) ||
                     referencedKeys.size > referencedImageCount)
                 }
                 aria-describedby="article-content-hint"
@@ -1627,6 +1731,8 @@ export function ArticleEditor() {
             >
               <div className={styles.paneLabel}>
                 <span>实时预览</span>
+                <label><input type="checkbox" checked={articleAsIs(content)}
+                  onChange={event => setContent(setArticleAsIs(content, event.target.checked))} /> 原样显示</label>
                 <small>{deferredContent !== content ? "正在排版…" : "GFM"}</small>
               </div>
               <div
@@ -1639,8 +1745,8 @@ export function ArticleEditor() {
                 {/* CSS hiding alone still parses Markdown and creates image elements while typing. */}
                 {viewMode !== "write" ? (
                   <div ref={previewContentRef}>
-                    <ArticlePreview content={deferredContent} images={images} token={token}
-                      indexImages={indexImages} onImageIndex={setImageSnapshot} />
+                    <ArticlePreview title={deferredTitle} content={deferredContent} images={images} token={previewToken}
+                      indexImages={indexImages} onImageIndex={setImageSnapshot} onReportAction={onReportAction} />
                   </div>
                 ) : null}
               </div>

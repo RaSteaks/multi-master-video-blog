@@ -1,0 +1,22 @@
+[Unit]
+Description=Video Blog managed video worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Use the same unprivileged checkout owner and directory as Manager.
+User=admin
+WorkingDirectory=/home/admin/multi-master-video-blog
+EnvironmentFile=/etc/video-blog/worker.env
+ExecStart=/usr/bin/node apps/api/src/server.cjs --video-worker --managed
+Restart=on-failure
+RestartSec=15
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

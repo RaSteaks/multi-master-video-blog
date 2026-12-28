@@ -1,7 +1,7 @@
 import { portfolioFit, portfolioImage, portfolioRound, type PortfolioFeed, type PortfolioFrame } from "./home-portfolio";
 
-export async function readPortfolioFeed(signal: AbortSignal): Promise<PortfolioFeed> {
-  const response = await fetch("/api/home-portfolio", { signal, cache: "no-store" });
+export async function readPortfolioFeed(signal: AbortSignal, gallery = false): Promise<PortfolioFeed & { allowAlbumCovers?: boolean }> {
+  const response = await fetch(gallery ? "/api/home-portfolio?gallery=1" : "/api/home-portfolio", { signal, cache: "no-store" });
   if (!response.ok) throw new Error("作品暂时无法加载");
   return response.json();
 }

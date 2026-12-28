@@ -1,3 +1,20 @@
+const path = require("node:path");
+
+// These are delivery resources. Input containers such as a source MOV can
+// still be uploaded, but never become public merely by sharing a directory.
+const hlsTypes = {
+  ".m3u8": "application/vnd.apple.mpegurl", ".ts": "video/mp2t", ".mpegts": "video/mp2t",
+  ".mp4": "video/mp4", ".m4s": "video/iso.segment", ".fmp4": "video/mp4",
+  ".cmfv": "video/mp4", ".cmfa": "audio/mp4", ".m4a": "audio/mp4",
+  ".aac": "audio/aac", ".ac3": "audio/ac3", ".eac3": "audio/eac3", ".ec3": "audio/eac3",
+  ".mp3": "audio/mpeg", ".vtt": "text/vtt", ".webvtt": "text/vtt", ".key": "application/octet-stream"
+};
+const hlsExtensions = Object.keys(hlsTypes).map(ext => ext.slice(1)).join(",");
+
+function hlsResourceType(filename) {
+  return hlsTypes[path.extname(filename).toLowerCase()];
+}
+
 function metadataError(message) {
   return Object.assign(new Error(`HLS verification failed: ${message}`), { statusCode: 422 });
 }
@@ -136,6 +153,7 @@ function hlsAttributesFromProbe(probe, contract = {}, additionalAudio = []) {
 }
 
 module.exports = {
+  hlsExtensions, hlsResourceType,
   probeExtraData, videoCodecFromProbe, audioCodecFromProbe,
   codecStringFromProbe, hlsAttributesFromProbe
 };

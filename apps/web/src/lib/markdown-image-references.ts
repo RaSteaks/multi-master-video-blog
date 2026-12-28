@@ -46,6 +46,11 @@ export function editArticleImage(content: string, key: string, alt?: string) {
       if (image.imageOnlyDefinition) {
         edits.set(image.imageOnlyDefinition.start, { ...image.imageOnlyDefinition, text: "" });
       }
+    } else if (image.html) {
+      const attr = image.html.alt;
+      const at = attr?.start ?? image.start + 4; // Immediately after <img if alt is new.
+      const value = alt.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+      edits.set(at, { start: at, end: attr?.end ?? at, text: (attr ? "" : " ") + `alt="${value}"` });
     } else if (image.referenceType === "collapsed" || image.referenceType === "shortcut") {
       // Changing the alt on ![label][] would otherwise select a different definition.
       const label = content.slice(image.start + 2, image.altEnd);

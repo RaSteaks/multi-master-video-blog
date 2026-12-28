@@ -1,0 +1,1150 @@
+{
+  "gallery": {
+    "size": [
+      2560,
+      1440
+    ],
+    "states": [
+      "closed",
+      "center",
+      "lit"
+    ],
+    "camera": {
+      "position": [
+        0,
+        1.55,
+        7.85
+      ],
+      "target": [
+        0,
+        1.55,
+        6.85
+      ],
+      "height": 1.55,
+      "shift": [
+        0,
+        -0.0225
+      ],
+      "type": "perspective",
+      "lens": 35,
+      "sensor": 36,
+      "fov": 32.268802,
+      "horizon": 0.46
+    },
+    "anchors": {
+      "frame-1": [
+        0.1027191,
+        0.3136305,
+        0.1696256,
+        0.2257266
+      ],
+      "frame0": [
+        0.3586454,
+        0.2713068,
+        0.2827092,
+        0.310374
+      ],
+      "frame1": [
+        0.7276554,
+        0.3136305,
+        0.1696256,
+        0.2257266
+      ]
+    },
+    "depth": {
+      "stage": 9.801,
+      "foreground": 6.23
+    },
+    "layers": {
+      "back": {
+        "closed": "closed",
+        "center": "center",
+        "lit": "lit"
+      },
+      "bench": {
+        "closed": "closed-bench",
+        "center": "center-bench",
+        "lit": "lit-bench"
+      }
+    },
+    "masks": {
+      "bounce": "bounce"
+    },
+    "files": {
+      "closed": {
+        "1280": {
+          "avif": {
+            "path": "/home/gallery/closed-1280.avif",
+            "bytes": 1888
+          },
+          "webp": {
+            "path": "/home/gallery/closed-1280.webp",
+            "bytes": 3454
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/gallery/closed-1920.avif",
+            "bytes": 3785
+          },
+          "webp": {
+            "path": "/home/gallery/closed-1920.webp",
+            "bytes": 7442
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/gallery/closed-2560.avif",
+            "bytes": 7460
+          },
+          "webp": {
+            "path": "/home/gallery/closed-2560.webp",
+            "bytes": 12580
+          }
+        }
+      },
+      "center": {
+        "1280": {
+          "avif": {
+            "path": "/home/gallery/center-1280.avif",
+            "bytes": 5799
+          },
+          "webp": {
+            "path": "/home/gallery/center-1280.webp",
+            "bytes": 8668
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/gallery/center-1920.avif",
+            "bytes": 11426
+          },
+          "webp": {
+            "path": "/home/gallery/center-1920.webp",
+            "bytes": 18016
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/gallery/center-2560.avif",
+            "bytes": 20788
+          },
+          "webp": {
+            "path": "/home/gallery/center-2560.webp",
+            "bytes": 27094
+          }
+        }
+      },
+      "lit": {
+        "1280": {
+          "avif": {
+            "path": "/home/gallery/lit-1280.avif",
+            "bytes": 9541
+          },
+          "webp": {
+            "path": "/home/gallery/lit-1280.webp",
+            "bytes": 13362
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/gallery/lit-1920.avif",
+            "bytes": 21359
+          },
+          "webp": {
+            "path": "/home/gallery/lit-1920.webp",
+            "bytes": 30108
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/gallery/lit-2560.avif",
+            "bytes": 46572
+          },
+          "webp": {
+            "path": "/home/gallery/lit-2560.webp",
+            "bytes": 50194
+          }
+        }
+      },
+      "closed-bench": {
+        "1280": {
+          "avif": {
+            "path": "/home/gallery/closed-bench-1280.avif",
+            "bytes": 1273
+          },
+          "webp": {
+            "path": "/home/gallery/closed-bench-1280.webp",
+            "bytes": 4616
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/gallery/closed-bench-1920.avif",
+            "bytes": 1604
+          },
+          "webp": {
+            "path": "/home/gallery/closed-bench-1920.webp",
+            "bytes": 8340
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/gallery/closed-bench-2560.avif",
+            "bytes": 2730
+          },
+          "webp": {
+            "path": "/home/gallery/closed-bench-2560.webp",
+            "bytes": 11156
+          }
+        }
+      },
+      "center-bench": {
+        "1280": {
+          "avif": {
+            "path": "/home/gallery/center-bench-1280.avif",
+            "bytes": 1888
+          },
+          "webp": {
+            "path": "/home/gallery/center-bench-1280.webp",
+            "bytes": 5048
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/gallery/center-bench-1920.avif",
+            "bytes": 2750
+          },
+          "webp": {
+            "path": "/home/gallery/center-bench-1920.webp",
+            "bytes": 9132
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/gallery/center-bench-2560.avif",
+            "bytes": 3593
+          },
+          "webp": {
+            "path": "/home/gallery/center-bench-2560.webp",
+            "bytes": 12698
+          }
+        }
+      },
+      "lit-bench": {
+        "1280": {
+          "avif": {
+            "path": "/home/gallery/lit-bench-1280.avif",
+            "bytes": 3001
+          },
+          "webp": {
+            "path": "/home/gallery/lit-bench-1280.webp",
+            "bytes": 5466
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/gallery/lit-bench-1920.avif",
+            "bytes": 5051
+          },
+          "webp": {
+            "path": "/home/gallery/lit-bench-1920.webp",
+            "bytes": 10210
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/gallery/lit-bench-2560.avif",
+            "bytes": 6360
+          },
+          "webp": {
+            "path": "/home/gallery/lit-bench-2560.webp",
+            "bytes": 16562
+          }
+        }
+      },
+      "bounce": {
+        "1280": {
+          "avif": {
+            "path": "/home/gallery/bounce-1280.avif",
+            "bytes": 4020
+          },
+          "webp": {
+            "path": "/home/gallery/bounce-1280.webp",
+            "bytes": 13170
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/gallery/bounce-1920.avif",
+            "bytes": 7902
+          },
+          "webp": {
+            "path": "/home/gallery/bounce-1920.webp",
+            "bytes": 24182
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/gallery/bounce-2560.avif",
+            "bytes": 13226
+          },
+          "webp": {
+            "path": "/home/gallery/bounce-2560.webp",
+            "bytes": 33748
+          }
+        }
+      }
+    },
+    "seam": {
+      "top": "#020304",
+      "bottom": "#020202"
+    }
+  },
+  "cinema": {
+    "size": [
+      2560,
+      1440
+    ],
+    "states": [
+      "dark",
+      "beam",
+      "house"
+    ],
+    "camera": {
+      "position": [
+        0,
+        1.55,
+        7.42
+      ],
+      "target": [
+        0,
+        1.55,
+        6.42
+      ],
+      "height": 1.55,
+      "shift": [
+        0,
+        -0.0225
+      ],
+      "type": "perspective",
+      "lens": 35,
+      "sensor": 36,
+      "fov": 32.268802,
+      "horizon": 0.46
+    },
+    "anchors": {
+      "screen": [
+        0.2950044,
+        0.1199647,
+        0.4099912,
+        0.4099913
+      ],
+      "reels": [
+        [
+          0.1175935,
+          0.2891028,
+          0.0348591,
+          0.0815233
+        ],
+        [
+          0.1588769,
+          0.5562462,
+          0.0314105,
+          0.0771556
+        ]
+      ]
+    },
+    "depth": {
+      "stage": 9.113,
+      "foreground": 4.955
+    },
+    "layers": {
+      "back": {
+        "dark": "dark",
+        "beam": "beam",
+        "house": "house"
+      },
+      "projector": {
+        "dark": "dark-projector",
+        "beam": "beam-projector",
+        "house": "house-projector"
+      },
+      "beam": "shaft"
+    },
+    "masks": {
+      "bounce": "bounce"
+    },
+    "files": {
+      "dark": {
+        "1280": {
+          "avif": {
+            "path": "/home/cinema/dark-1280.avif",
+            "bytes": 1141
+          },
+          "webp": {
+            "path": "/home/cinema/dark-1280.webp",
+            "bytes": 2416
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/cinema/dark-1920.avif",
+            "bytes": 2072
+          },
+          "webp": {
+            "path": "/home/cinema/dark-1920.webp",
+            "bytes": 5470
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/cinema/dark-2560.avif",
+            "bytes": 3496
+          },
+          "webp": {
+            "path": "/home/cinema/dark-2560.webp",
+            "bytes": 9342
+          }
+        }
+      },
+      "beam": {
+        "1280": {
+          "avif": {
+            "path": "/home/cinema/beam-1280.avif",
+            "bytes": 17339
+          },
+          "webp": {
+            "path": "/home/cinema/beam-1280.webp",
+            "bytes": 20272
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/cinema/beam-1920.avif",
+            "bytes": 35340
+          },
+          "webp": {
+            "path": "/home/cinema/beam-1920.webp",
+            "bytes": 38738
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/cinema/beam-2560.avif",
+            "bytes": 62917
+          },
+          "webp": {
+            "path": "/home/cinema/beam-2560.webp",
+            "bytes": 63600
+          }
+        }
+      },
+      "house": {
+        "1280": {
+          "avif": {
+            "path": "/home/cinema/house-1280.avif",
+            "bytes": 25184
+          },
+          "webp": {
+            "path": "/home/cinema/house-1280.webp",
+            "bytes": 31336
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/cinema/house-1920.avif",
+            "bytes": 51522
+          },
+          "webp": {
+            "path": "/home/cinema/house-1920.webp",
+            "bytes": 58268
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/cinema/house-2560.avif",
+            "bytes": 93153
+          },
+          "webp": {
+            "path": "/home/cinema/house-2560.webp",
+            "bytes": 94802
+          }
+        }
+      },
+      "dark-projector": {
+        "1280": {
+          "avif": {
+            "path": "/home/cinema/dark-projector-1280.avif",
+            "bytes": 5050
+          },
+          "webp": {
+            "path": "/home/cinema/dark-projector-1280.webp",
+            "bytes": 11230
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/cinema/dark-projector-1920.avif",
+            "bytes": 8181
+          },
+          "webp": {
+            "path": "/home/cinema/dark-projector-1920.webp",
+            "bytes": 19728
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/cinema/dark-projector-2560.avif",
+            "bytes": 11683
+          },
+          "webp": {
+            "path": "/home/cinema/dark-projector-2560.webp",
+            "bytes": 21556
+          }
+        }
+      },
+      "beam-projector": {
+        "1280": {
+          "avif": {
+            "path": "/home/cinema/beam-projector-1280.avif",
+            "bytes": 16709
+          },
+          "webp": {
+            "path": "/home/cinema/beam-projector-1280.webp",
+            "bytes": 23246
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/cinema/beam-projector-1920.avif",
+            "bytes": 30601
+          },
+          "webp": {
+            "path": "/home/cinema/beam-projector-1920.webp",
+            "bytes": 42590
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/cinema/beam-projector-2560.avif",
+            "bytes": 44458
+          },
+          "webp": {
+            "path": "/home/cinema/beam-projector-2560.webp",
+            "bytes": 58414
+          }
+        }
+      },
+      "house-projector": {
+        "1280": {
+          "avif": {
+            "path": "/home/cinema/house-projector-1280.avif",
+            "bytes": 22035
+          },
+          "webp": {
+            "path": "/home/cinema/house-projector-1280.webp",
+            "bytes": 31274
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/cinema/house-projector-1920.avif",
+            "bytes": 41599
+          },
+          "webp": {
+            "path": "/home/cinema/house-projector-1920.webp",
+            "bytes": 56752
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/cinema/house-projector-2560.avif",
+            "bytes": 62948
+          },
+          "webp": {
+            "path": "/home/cinema/house-projector-2560.webp",
+            "bytes": 81554
+          }
+        }
+      },
+      "shaft": {
+        "1280": {
+          "avif": {
+            "path": "/home/cinema/shaft-1280.avif",
+            "bytes": 12011
+          },
+          "webp": {
+            "path": "/home/cinema/shaft-1280.webp",
+            "bytes": 38944
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/cinema/shaft-1920.avif",
+            "bytes": 27887
+          },
+          "webp": {
+            "path": "/home/cinema/shaft-1920.webp",
+            "bytes": 79710
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/cinema/shaft-2560.avif",
+            "bytes": 46159
+          },
+          "webp": {
+            "path": "/home/cinema/shaft-2560.webp",
+            "bytes": 109556
+          }
+        }
+      },
+      "bounce": {
+        "1280": {
+          "avif": {
+            "path": "/home/cinema/bounce-1280.avif",
+            "bytes": 6430
+          },
+          "webp": {
+            "path": "/home/cinema/bounce-1280.webp",
+            "bytes": 17092
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/cinema/bounce-1920.avif",
+            "bytes": 11943
+          },
+          "webp": {
+            "path": "/home/cinema/bounce-1920.webp",
+            "bytes": 29936
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/cinema/bounce-2560.avif",
+            "bytes": 18066
+          },
+          "webp": {
+            "path": "/home/cinema/bounce-2560.webp",
+            "bytes": 42792
+          }
+        }
+      }
+    },
+    "seam": {
+      "top": "#010000",
+      "bottom": "#000000"
+    }
+  },
+  "journal": {
+    "size": [
+      2560,
+      1440
+    ],
+    "states": [
+      "moon",
+      "lamp"
+    ],
+    "camera": {
+      "position": [
+        0,
+        4.39,
+        0
+      ],
+      "target": [
+        0,
+        3.39,
+        0
+      ],
+      "height": 4.39,
+      "shift": [
+        0,
+        0
+      ],
+      "type": "orthographic",
+      "width": 4.8
+    },
+    "anchors": {
+      "lampPool": [
+        0.5,
+        0.5,
+        0.325
+      ],
+      "paper": [
+        0.15,
+        0.05,
+        0.6999999,
+        0.9
+      ]
+    },
+    "depth": {
+      "stage": 3.63,
+      "foreground": 3.63
+    },
+    "layers": {
+      "back": {
+        "moon": "moon",
+        "lamp": "lamp"
+      }
+    },
+    "masks": {},
+    "files": {
+      "moon": {
+        "1280": {
+          "avif": {
+            "path": "/home/journal/moon-1280.avif",
+            "bytes": 11181
+          },
+          "webp": {
+            "path": "/home/journal/moon-1280.webp",
+            "bytes": 14900
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/journal/moon-1920.avif",
+            "bytes": 23576
+          },
+          "webp": {
+            "path": "/home/journal/moon-1920.webp",
+            "bytes": 31606
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/journal/moon-2560.avif",
+            "bytes": 42759
+          },
+          "webp": {
+            "path": "/home/journal/moon-2560.webp",
+            "bytes": 49796
+          }
+        }
+      },
+      "lamp": {
+        "1280": {
+          "avif": {
+            "path": "/home/journal/lamp-1280.avif",
+            "bytes": 25169
+          },
+          "webp": {
+            "path": "/home/journal/lamp-1280.webp",
+            "bytes": 34148
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/journal/lamp-1920.avif",
+            "bytes": 56788
+          },
+          "webp": {
+            "path": "/home/journal/lamp-1920.webp",
+            "bytes": 76246
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/journal/lamp-2560.avif",
+            "bytes": 110825
+          },
+          "webp": {
+            "path": "/home/journal/lamp-2560.webp",
+            "bytes": 114650
+          }
+        }
+      }
+    },
+    "seam": {
+      "top": "#060a16",
+      "bottom": "#050914"
+    }
+  },
+  "lab": {
+    "size": [
+      2560,
+      1440
+    ],
+    "states": [
+      "night",
+      "signal"
+    ],
+    "camera": {
+      "position": [
+        0,
+        1.55,
+        1.361111
+      ],
+      "target": [
+        0,
+        1.55,
+        0
+      ],
+      "height": 1.55,
+      "shift": [
+        -0.139,
+        -0.0225
+      ],
+      "type": "perspective",
+      "lens": 35,
+      "sensor": 36,
+      "fov": 32.268802,
+      "fStop": 4,
+      "focus": 1.361111,
+      "horizon": 0.46
+    },
+    "anchors": {
+      "screen": [
+        0.439,
+        0.2377778,
+        0.4,
+        0.4444443
+      ]
+    },
+    "depth": {
+      "stage": 1.361,
+      "foreground": 1.361
+    },
+    "layers": {
+      "back": {
+        "night": "night",
+        "signal": "signal"
+      },
+      "monitor": {
+        "night": "night-monitor",
+        "signal": "signal-monitor"
+      }
+    },
+    "masks": {},
+    "files": {
+      "night": {
+        "1280": {
+          "avif": {
+            "path": "/home/lab/night-1280.avif",
+            "bytes": 5177
+          },
+          "webp": {
+            "path": "/home/lab/night-1280.webp",
+            "bytes": 9706
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/lab/night-1920.avif",
+            "bytes": 10318
+          },
+          "webp": {
+            "path": "/home/lab/night-1920.webp",
+            "bytes": 20366
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/lab/night-2560.avif",
+            "bytes": 17406
+          },
+          "webp": {
+            "path": "/home/lab/night-2560.webp",
+            "bytes": 26924
+          }
+        }
+      },
+      "signal": {
+        "1280": {
+          "avif": {
+            "path": "/home/lab/signal-1280.avif",
+            "bytes": 9859
+          },
+          "webp": {
+            "path": "/home/lab/signal-1280.webp",
+            "bytes": 29938
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/lab/signal-1920.avif",
+            "bytes": 20073
+          },
+          "webp": {
+            "path": "/home/lab/signal-1920.webp",
+            "bytes": 52236
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/lab/signal-2560.avif",
+            "bytes": 34296
+          },
+          "webp": {
+            "path": "/home/lab/signal-2560.webp",
+            "bytes": 49006
+          }
+        }
+      },
+      "night-monitor": {
+        "1280": {
+          "avif": {
+            "path": "/home/lab/night-monitor-1280.avif",
+            "bytes": 3476
+          },
+          "webp": {
+            "path": "/home/lab/night-monitor-1280.webp",
+            "bytes": 7442
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/lab/night-monitor-1920.avif",
+            "bytes": 5704
+          },
+          "webp": {
+            "path": "/home/lab/night-monitor-1920.webp",
+            "bytes": 14856
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/lab/night-monitor-2560.avif",
+            "bytes": 8913
+          },
+          "webp": {
+            "path": "/home/lab/night-monitor-2560.webp",
+            "bytes": 18754
+          }
+        }
+      },
+      "signal-monitor": {
+        "1280": {
+          "avif": {
+            "path": "/home/lab/signal-monitor-1280.avif",
+            "bytes": 5598
+          },
+          "webp": {
+            "path": "/home/lab/signal-monitor-1280.webp",
+            "bytes": 9646
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/lab/signal-monitor-1920.avif",
+            "bytes": 10146
+          },
+          "webp": {
+            "path": "/home/lab/signal-monitor-1920.webp",
+            "bytes": 19144
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/lab/signal-monitor-2560.avif",
+            "bytes": 15209
+          },
+          "webp": {
+            "path": "/home/lab/signal-monitor-2560.webp",
+            "bytes": 27558
+          }
+        }
+      }
+    },
+    "model": {
+      "path": "/home/lab/monitor.glb",
+      "bytes": 78220,
+      "extensionsRequired": [
+        "EXT_meshopt_compression",
+        "KHR_mesh_quantization"
+      ]
+    },
+    "seam": {
+      "top": "#050914",
+      "bottom": "#050914"
+    }
+  },
+  "studio": {
+    "size": [
+      2560,
+      1440
+    ],
+    "states": [
+      "predawn",
+      "morning"
+    ],
+    "camera": {
+      "position": [
+        0,
+        1.55,
+        6.95
+      ],
+      "target": [
+        0,
+        1.55,
+        5.95
+      ],
+      "height": 1.55,
+      "shift": [
+        -0.13,
+        -0.0225
+      ],
+      "type": "perspective",
+      "lens": 35,
+      "sensor": 36,
+      "fov": 32.268802,
+      "horizon": 0.46
+    },
+    "anchors": {
+      "iris": [
+        0.5,
+        0.5000001
+      ]
+    },
+    "depth": {
+      "stage": 8.1,
+      "foreground": 5.46
+    },
+    "layers": {
+      "back": {
+        "predawn": "predawn",
+        "morning": "morning"
+      },
+      "chair": {
+        "predawn": "predawn-chair",
+        "morning": "morning-chair"
+      }
+    },
+    "masks": {},
+    "files": {
+      "predawn": {
+        "1280": {
+          "avif": {
+            "path": "/home/studio/predawn-1280.avif",
+            "bytes": 8531
+          },
+          "webp": {
+            "path": "/home/studio/predawn-1280.webp",
+            "bytes": 11132
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/studio/predawn-1920.avif",
+            "bytes": 16821
+          },
+          "webp": {
+            "path": "/home/studio/predawn-1920.webp",
+            "bytes": 23470
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/studio/predawn-2560.avif",
+            "bytes": 28214
+          },
+          "webp": {
+            "path": "/home/studio/predawn-2560.webp",
+            "bytes": 34706
+          }
+        }
+      },
+      "morning": {
+        "1280": {
+          "avif": {
+            "path": "/home/studio/morning-1280.avif",
+            "bytes": 31446
+          },
+          "webp": {
+            "path": "/home/studio/morning-1280.webp",
+            "bytes": 45106
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/studio/morning-1920.avif",
+            "bytes": 63944
+          },
+          "webp": {
+            "path": "/home/studio/morning-1920.webp",
+            "bytes": 90614
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/studio/morning-2560.avif",
+            "bytes": 98220
+          },
+          "webp": {
+            "path": "/home/studio/morning-2560.webp",
+            "bytes": 148774
+          }
+        }
+      },
+      "predawn-chair": {
+        "1280": {
+          "avif": {
+            "path": "/home/studio/predawn-chair-1280.avif",
+            "bytes": 1366
+          },
+          "webp": {
+            "path": "/home/studio/predawn-chair-1280.webp",
+            "bytes": 4524
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/studio/predawn-chair-1920.avif",
+            "bytes": 2074
+          },
+          "webp": {
+            "path": "/home/studio/predawn-chair-1920.webp",
+            "bytes": 8986
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/studio/predawn-chair-2560.avif",
+            "bytes": 3016
+          },
+          "webp": {
+            "path": "/home/studio/predawn-chair-2560.webp",
+            "bytes": 11980
+          }
+        }
+      },
+      "morning-chair": {
+        "1280": {
+          "avif": {
+            "path": "/home/studio/morning-chair-1280.avif",
+            "bytes": 4556
+          },
+          "webp": {
+            "path": "/home/studio/morning-chair-1280.webp",
+            "bytes": 8300
+          }
+        },
+        "1920": {
+          "avif": {
+            "path": "/home/studio/morning-chair-1920.avif",
+            "bytes": 8037
+          },
+          "webp": {
+            "path": "/home/studio/morning-chair-1920.webp",
+            "bytes": 16280
+          }
+        },
+        "2560": {
+          "avif": {
+            "path": "/home/studio/morning-chair-2560.avif",
+            "bytes": 10808
+          },
+          "webp": {
+            "path": "/home/studio/morning-chair-2560.webp",
+            "bytes": 24130
+          }
+        }
+      }
+    },
+    "seam": {
+      "top": "#13161d",
+      "bottom": "#0d0d0d"
+    }
+  }
+}

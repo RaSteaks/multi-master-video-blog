@@ -21,7 +21,10 @@ async function checkPhoneContents(page, fixture) {
   );
   await page.goto(`${fixture.url}/posts/reading-contents`, { waitUntil: "networkidle" });
   await page.locator("article h2").last().evaluate(h => h.scrollIntoView({ block: "start", behavior: "instant" }));
-  await page.waitForFunction(() => document.querySelector('.article-toc a[aria-current="location"]')?.textContent === "放映与交付");
+  // Chapter links now include reading time. Check focus and selection against
+  // the heading ID, independently of the duration displayed beside its title.
+  const chapter = await page.locator("article h2").last().getAttribute("id");
+  await page.waitForFunction(id => document.querySelector('.article-toc a[aria-current="location"]')?.dataset.tocId === id, chapter);
   const readingY = await page.evaluate(() => scrollY);
   const tools = page.getByRole("button", { name: "页面工具", exact: true });
   const toc = page.getByRole("navigation", { name: "本页目录", exact: true });
@@ -43,8 +46,10 @@ async function checkPhoneContents(page, fixture) {
   }
   await tools.tap();
   await toc.waitFor();
-  assert.deepEqual(await toc.getByRole("link").allTextContents(), headings.map(h => h.slice(h.indexOf(" ") + 1)));
-  await page.waitForFunction(() => document.activeElement?.textContent === "放映与交付" && document.activeElement.matches('.page-tools-toc a[aria-current="location"]'));
+  const labels = await toc.getByRole("link").allTextContents();
+  assert.deepEqual(labels.map(text => text.replace(/ \d+ 分钟$/, "")), headings.map(h => h.slice(h.indexOf(" ") + 1)));
+  assert.equal(labels.filter(text => / \d+ 分钟$/.test(text)).length, 3);
+  await page.waitForFunction(id => document.activeElement?.dataset.tocId === id && document.activeElement.matches('.page-tools-toc a[aria-current="location"]'), chapter);
   const current = toc.locator('[aria-current="location"]');
   assert.ok(await current.evaluate(link => {
     const list = link.parentElement;
@@ -145,7 +150,7 @@ async function prepareHdrPresentation(fixture) {
     dolby_profile: contract.dolbyMetadata.profile, dolby_level: contract.dolbyMetadata.level, dolby_compatibility_id: "4",
     dolby_rpu_present: contract.dolbyMetadata.rpuPresent, dolby_bl_present: contract.dolbyMetadata.blPresent, dolby_el_present: contract.dolbyMetadata.elPresent };
   fixture.collections.video_masters.push(master);
-  fixture.collections.video_projects.push({ id: 53, slug: "phase6-hdr", title: "HDR 呈现", published: true, masters: [master] });
+  fixture.collections.video_projects.push({ id: 53, slug: "phase6-hdr", title: "HDR 呈现", published: true });
   // Native HLS can fetch outside Playwright. Decode the served master and all
   // its fragments before attributing any browser failure to decoder support.
   const original = await signals(source);
@@ -335,11 +340,15 @@ async function main() {
     execFileSync(process.env.FFMPEG_PATH || "/opt/homebrew/bin/ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24", "-t", "12", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "24", "-hls_time", "1", "-hls_list_size", "0", path.join(media, "master.m3u8")]);
     const masters = [1, 2].map(id => ({ id, project_id: 50, label: `SDR ${id}`, type: "sdr", verification_status: "ready", is_default: id === 1, sort_order: id,
       hls_url: `/media/phase6/master.m3u8?master=${id}`, resolution_width: 320, resolution_height: 180, codec: "H.264 / AVC", hls_video_range: "SDR", status: "published" }));
-    fixture.collections.video_projects.push({ id: 50, title: "观看体验验收", slug: "phase6-video", published: true, description: "母版切换与时间点链接。", masters });
     fixture.collections.video_projects.push(
-      { id: 51, title: "手动恢复", slug: "phase6-manual", published: true, masters: masters.map((master, i) => ({
-        ...master, label: i ? "另一母版" : "手动母版", type: "hdr10", hls_video_range: "PQ" })) },
-      { id: 52, title: "加载重试", slug: "phase6-retry", published: true, masters: [{ ...masters[0], hls_url: "/media/phase6/master.m3u8?retry=1" }] },
+      { id: 50, title: "观看体验验收", slug: "phase6-video", published: true, description: "母版切换与时间点链接。" },
+      { id: 51, title: "手动恢复", slug: "phase6-manual", published: true },
+      { id: 52, title: "加载重试", slug: "phase6-retry", published: true },
+    );
+    fixture.collections.video_masters.push(...masters,
+      ...masters.map((master, i) => ({ ...master, id: i + 3, project_id: 51,
+        label: i ? "另一母版" : "手动母版", type: "hdr10", hls_video_range: "PQ" })),
+      { ...masters[0], id: 5, project_id: 52, hls_url: "/media/phase6/master.m3u8?retry=1" },
     );
     for (const slug of ["phase6-video", "phase6-manual", "phase6-retry"]) await fetch(`${fixture.url}/videos/${slug}`);
     browser = await engine.launch({ headless: true });

@@ -28,7 +28,7 @@ function apiFixture(names, extra = {}) {
     requestAddress: () => "fixture", TRUST_PROXY: false,
     videoStorage: { enabled: false },
     contentArchive: { status: async () => ({ enabled: false, pending: 0 }) },
-    assetAccess: () => ({}), canReadMedia: async () => true, PUBLIC_MEDIA_FILES: new Set(), ...media, ...require("../apps/api/src/http-utils.cjs"), ...extra });
+    assetAccess: () => ({}), canReadMedia: async () => true, PUBLIC_MEDIA_FILES: new Set(), ...media, ...require("../apps/api/src/http-utils.cjs"), ...require("../apps/api/src/hls-metadata.cjs"), ...extra });
   context.authorizeAsset = async (id, access) => (extra.canReadAsset || canReadAsset)(id, access,
     route => context.directusRequest(route, "service-token"), context.PUBLIC_ASSET_IDS);
   context.imageLibrary = createImageLibrary({
@@ -604,6 +604,29 @@ test("Manager fails closed without credentials and every POST requires same-orig
     assert.equal((await mgr.post(route, good)).status, route === "/api/upload-tokens" ? 200 : 202);
   }
   assert.equal(mgr.effects.length, 4);
+});
+
+test("publishing verification checks the two effective scopes and sharing mode without disclosing either value", async () => {
+  const api = apiFixture(["handleRequest", "handleHealth", "httpError", "tokenMatches", "sendJson"], {
+    maintenanceMode: false, UPLOAD_API_TOKEN: "media-fixture", ARTICLE_API_TOKEN: "writer-fixture",
+    ARTICLE_USES_UPLOAD_TOKEN: false
+  });
+  async function health(headers) {
+    const res = new Reply();
+    await api.handleRequest({ method: "GET", url: "/health", headers: { host: "fixture", ...headers } }, res);
+    await finished(res);
+    return JSON.parse(res.text());
+  }
+  assert.deepEqual(await health({}), { status: "ok" });
+  const separate = { "x-upload-token": "media-fixture", "x-article-token": "writer-fixture", "x-verify-publishing": "separate" };
+  assert.deepEqual(await health(separate), { publishingVerified: true });
+  await assert.rejects(health({ ...separate, "x-upload-token": "old" }), { statusCode: 401 });
+  await assert.rejects(health({ ...separate, "x-article-token": "old" }), { statusCode: 401 });
+  api.ARTICLE_API_TOKEN = api.UPLOAD_API_TOKEN;
+  const shared = { ...separate, "x-article-token": "media-fixture", "x-verify-publishing": "shared" };
+  await assert.rejects(health(shared), { statusCode: 401 });
+  api.ARTICLE_USES_UPLOAD_TOKEN = true;
+  assert.deepEqual(await health(shared), { publishingVerified: true });
 });
 
 test("health requests share a short probe, cache failures and refresh once after TTL", async () => {

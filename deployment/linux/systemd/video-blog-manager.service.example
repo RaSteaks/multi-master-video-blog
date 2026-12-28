@@ -1,0 +1,20 @@
+[Unit]
+Description=Video Blog Service Manager
+After=network.target
+
+[Service]
+# Match the checkout owner and the exact grants in manager.sudoers.
+User=admin
+WorkingDirectory=/home/admin/multi-master-video-blog
+Environment=MANAGER_HOST=127.0.0.1
+Environment=CMS_ENV_FILE=/etc/video-blog/cms.env
+EnvironmentFile=-/etc/video-blog/manager.env
+ExecStart=/usr/bin/node scripts/manager-dashboard.cjs
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

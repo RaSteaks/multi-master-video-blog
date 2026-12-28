@@ -11,7 +11,7 @@ const LISTED = 20;
 const LOCK_WRITE_DENIED = /\.lock': Permission denied/i;
 // These inputs define the automatic, non-destructive CMS upgrade contract.
 const SCHEMA_FILES = ["scripts/setup-directus-schema.cjs", "scripts/directus-db-utils.cjs",
-  "scripts/directus-asset-presets.cjs", "config/directus-asset-presets.json", "shared/project-layouts.cjs"];
+  "scripts/directus-asset-presets.cjs", "config/directus-asset-presets.json", "shared/project-layouts.cjs", "scripts/video-version-schema.cjs"];
 
 function dependencyGraph(packages, workspace) {
   const graph = new Map();
@@ -52,7 +52,7 @@ function dependencyGraph(packages, workspace) {
   return graph;
 }
 
-function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform, loadedFiles = () => [], fetchTimeoutMs = 120000 }) {
+function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform, loadedFiles = () => [], schemaFiles = () => SCHEMA_FILES, fetchTimeoutMs = 120000 }) {
   const outLog = path.join(root, "logs", "git.out.log");
   const errLog = path.join(root, "logs", "git.err.log");
   // Manager runs hidden on Windows and under systemd on Linux. Nothing can answer
@@ -153,16 +153,40 @@ function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform
     const loaded = new Set(loadedFiles());
     const any = test => files.some(test);
     const dependencies = await dependencyImpact(files, from, to);
-    const all = dependencies.root || any(file => ["scripts/run-service.cjs", "config/resource-profile.cjs"].includes(file));
+    let schema = any(file => schemaFiles().includes(file));
+    if (!schema && files.includes("scripts/manager-repo.cjs")) {
+      // Never execute a remote module during review. An edited input list can
+      // change the signature even when every existing input stayed untouched.
+      const declarations = await Promise.all([from, to].map(async revision => {
+        const source = await git(["show", revision + ":scripts/manager-repo.cjs"]).catch(() => "");
+        return source.match(/const\s+SCHEMA_FILES\s*=\s*\[[^\]]*\]/)?.[0];
+      }));
+      schema = !declarations[0] || declarations[0] !== declarations[1];
+    }
+    const all = dependencies.root || dependencies.rootScripts
+      || any(file => ["scripts/run-service.cjs", "config/resource-profile.cjs"].includes(file));
     const shared = file => file.startsWith("shared/") || file === "config/directus-asset-presets.json";
+    // The local app install skips both scopes. A migration runs the new
+    // scripts from the project root and can require packages from either.
+    const rootOrCmsDependencies = dependencies.root || dependencies.cms;
+    // npm start:cms reads the workspace manifest. run-service loads storage and
+    // the public-access check (including db-utils) before Directus can listen.
+    // The workspace README and .env.example are not startup inputs. Keep the
+    // existing broader workspace restart policy for systemd units.
+    const cmsRuntime = rootOrCmsDependencies || any(file => file === "apps/cms/directus/package.json" || file === "apps/cms/directus/.env"
+      || file.startsWith("apps/cms/directus/extensions/") || ["config/storage.cjs", "config/directus-runtime.json",
+        "config/private-cms-collections.json", "scripts/directus-db-utils.cjs", "scripts/directus-public-access.cjs"].includes(file)
+      || (platform === "linux" ? file.startsWith("apps/cms/") : file === "scripts/directus-health.cjs"));
     return {
       manager: any(file => loaded.has(file)),
       dependencies: Object.values(dependencies).some(Boolean),
-      schema: any(file => SCHEMA_FILES.includes(file)),
-      api: all || dependencies.api || any(file => file.startsWith("apps/api/") || shared(file) || file === "config/storage.cjs"),
+      schema,
+      api: all || dependencies.api || any(file => file.startsWith("apps/api/") || shared(file)
+        || ["config/storage.cjs", "config/video-workers.cjs"].includes(file)),
       web: all || dependencies.web || any(file => file.startsWith("apps/web/") || shared(file)),
-      cms: all || dependencies.cms || any(file => file.startsWith("apps/cms/") || ["config/storage.cjs", "config/directus-runtime.json", "config/private-cms-collections.json",
-        "scripts/directus-db-utils.cjs", "scripts/directus-public-access.cjs"].includes(file)),
+      cms: all || cmsRuntime,
+      cmsRuntime,
+      rootOrCmsDependencies,
       deployment: any(file => file.startsWith("deployment/"))
     };
   }
@@ -171,7 +195,7 @@ function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform
     const workspaces = { root: "", cms: "apps/cms/directus", api: "apps/api", web: "apps/web" };
     const manifests = Object.values(workspaces).map(dir => dir ? dir + "/package.json" : "package.json");
     if (!files.some(file => file === "package-lock.json" || manifests.includes(file))) {
-      return { root: false, cms: false, api: false, web: false };
+      return { root: false, rootScripts: false, cms: false, api: false, web: false };
     }
     // Read both committed dependency graphs: a Web-only lockfile update must not
     // restart CMS/API, but changed shared transitive packages affect every consumer.
@@ -185,20 +209,23 @@ function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform
           [id, JSON.parse(await git(["show", revision + ":" + dir + "/package.json"]))]));
         return { lock, manifest, manifests: { root: manifest, ...Object.fromEntries(changedManifests) } };
       }));
-      return Object.fromEntries(Object.entries(workspaces).map(([id, dir]) => {
+      const changes = Object.fromEntries(Object.entries(workspaces).map(([id, dir]) => {
         const snapshots = revisions.map(({ lock, manifest, manifests }) => {
           const graph = dependencyGraph(lock.packages, dir);
           const declared = Object.fromEntries(["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"].map(field =>
             [field, manifests[id]?.[field]]));
-          // Root scripts and overrides can change service launch/install behavior;
-          // descriptive metadata and engine declarations do not reload a service.
-          return id === "root" ? { graph, declared, scripts: manifest.scripts, overrides: manifest.overrides, workspaces: manifest.workspaces } : { graph, declared };
+          // Overrides and workspace membership affect npm resolution even
+          // before the lockfile is regenerated.
+          return id === "root" ? { graph, declared, overrides: manifest.overrides, workspaces: manifest.workspaces } : { graph, declared };
         });
         return [id, !isDeepStrictEqual(...snapshots)];
       }));
+      // Script edits retain the all-service restart hint without implying
+      // that the root install must change before a schema upgrade.
+      return { ...changes, rootScripts: !isDeepStrictEqual(...revisions.map(({ manifest }) => manifest.scripts)) };
     } catch {
       // Old, missing or incomplete lockfiles cannot prove which services are safe.
-      return { root: true, cms: true, api: true, web: true };
+      return { root: true, rootScripts: true, cms: true, api: true, web: true };
     }
   }
 
@@ -263,6 +290,33 @@ function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform
       return await readStatus();
     } catch (error) {
       return { available: false, root, error: error.message };
+    }
+  }
+
+  // Compare a running worker with the primary's last fetched upstream. The
+  // peer supplies no ref names, repository URLs or instructions to fetch.
+  async function workerUpdate(build, repo) {
+    const target = repo.upstreamHead?.hash;
+    if (!repo.available || !COMMIT_ID.test(target)) return { state: "unknown" };
+    const result = { target, lastFetchedAt: repo.lastFetchedAt, state: "unknown" };
+    const commit = build?.commit;
+    if (typeof commit !== "string" || !COMMIT_ID.test(commit)) return result;
+    if (build.modified !== false) return { ...result, state: "unverified" };
+    if (commit === target) return { ...result, state: "current" };
+    try {
+      if (!await isAncestor(commit, target)) {
+        return { ...result, state: await isAncestor(target, commit) ? "ahead" : "diverged" };
+      }
+      const files = await changedFiles(commit, target);
+      const dependencies = await dependencyImpact(files, commit, target);
+      const affected = dependencies.root || dependencies.api || files.some(file =>
+        file.startsWith("apps/api/src/") || file.startsWith("shared/") || file.startsWith("config/") ||
+        file.startsWith("deployment/video-worker/") || file === "scripts/package-video-worker.cjs");
+      return { ...result, state: affected ? "available" : "unchanged" };
+    } catch {
+      // Shallow clones and commits built on another branch may lack history.
+      // Connection and capability checks are independent of Git availability.
+      return result;
     }
   }
 
@@ -360,7 +414,7 @@ function createRepoUpdater({ root, execFile, gitPath = "git", env = {}, platform
     });
   }
 
-  return { status, fetch: fetchUpdates, prepare, fastForward };
+  return { status, fetch: fetchUpdates, prepare, fastForward, workerUpdate };
 }
 
 function gitError(args, error, stderr, timeout) {

@@ -121,7 +121,7 @@ and monospace faces; the stacks name PingFang SC, Hiragino Sans GB, Microsoft Ya
 and Noto Sans CJK SC so Chinese resolves the same way on every platform. Chinese
 labels describe actions; HEX, dates, counts and numeric readouts use the monospace
 family with tabular figures. Do not introduce fonts for individual settings; the
-one exception is the author-only `/write` editorial desk (below).
+exceptions are printed matter on the home desk and the author-only `/write` editor (below).
 
 Chinese text is never set below 12px (0.75rem) on public pages, and display
 headings keep near-zero tracking (-0.01em), because CJK glyphs fill their em square.
@@ -446,6 +446,32 @@ readout controls and the em-relative station signs use the `support*` radii.
   inside the opening; albums and laboratory sites dissolve in place. It may wait up
   to 3s for real pixels, then switches directly as any late navigation does.
 
+- `HomeExhibition` continues beneath the contact strip. The bottom edge of
+  the home screen reveals the gallery. Each following room stays pinned over its
+  predecessor while the camera follows a work. The gallery mount, cinema screen,
+  newspaper and monitor are the reference rectangles. Their images dissolve
+  in a common crop. The laboratory is the exception: a 3px #FFBC7A line wipes
+  it in from left to right while the camera is closest, over the still and the
+  desk alike, so a live site never ghosts through a photograph.
+  With no cover the camera follows the physical surface.
+  Plate anchors and depth come from `public/home/scenes.json`. The film list
+  leaves room for the grading console. The monitor opens onto the studio
+  before the WebGL handoff. Only the room at rest accepts input.
+  Adjacent index and paging actions travel through one cut. Longer jumps
+  dim the viewport during the move. A wheel, key or touch cancels travel.
+  Reduced motion shows fully lit rooms in document order without snapping.
+- The journal keeps its heading and archive link on the desk. Up to four
+  issues overlap on ivory newsprint (#ECE5D4) with a centred Songti masthead,
+  double rule, dark ink (#25211B), a photographic print and columns of real
+  article copy. The coverless layout uses a larger headline and a drop cap.
+  A single issue opens directly. With several issues, choose one to fan out
+  the pile and centre that issue, then open it from the sheet or 阅读全文.
+  A mouse over a rear issue draws it aside and raises it above the others
+  without choosing it. An issue that slides beneath a resting pointer stays back.
+  Arrows and horizontal swipes change issues, Escape closes the fan. Back
+  restores the chosen issue and reading position. On a phone the fourth
+  masthead peeks above the others to leave all four targets reachable.
+
 - The loading line ramps from pure black at the left to pure white at its leading
   end, and on finishing reaches the right edge before it fades. SDR is a CSS gradient. `@media (dynamic-range: high)` layers a cICP-tagged
   BT.2100 HLG PNG (`scripts/generate-hlg-ramp.cjs`), whose peak signal follows the
@@ -525,17 +551,28 @@ readout controls and the em-relative station signs use the `support*` radii.
   during operations, retain keyboard focus across polling, and show actual named
   phases and terminal failures rather than estimated percentages. The command
   and recovery contract is documented in `docs/deployment.md`.
-  From 1200px a two-column console keeps stack health, the 2 × 2 service cards
-  and live output in the main column. A 380px rail holds the current task, then
-  the source repository and the Manager itself. The current-task card is the
-  only sticky element. It merges the live phase, the latest command feedback
-  and the latest operation's steps, which fold once that operation succeeds.
-  Rail items span every row, so a tall task card never pushes the services
-  down. Narrower layouts use one column in the same priority order, which is
-  also the DOM and focus order; from 900px the repository and Manager panels
-  pair up. Settings (credentials, configuration backup, database facts) form a
-  separate band after the console. The rail shows the three newest incoming
-  commits; checkout details and commands stay in disclosures.
+  A 232px sidebar groups every feature into hash-routed pages in one document
+  (spec: `docs/manager-console-redesign.md`): 总览; 运行 (服务, 任务, 日志);
+  视频处理 (处理节点); 维护 (代码更新, 环境变量, 发布凭据, 备份迁移); 系统
+  (Manager). Navigation, page titles and new components are Chinese; copy inside
+  older panels is unchanged until a separate language pass. Each link carries a
+  status badge as text plus tone (healthy count, new commits, unsaved drafts,
+  `!` for attention), and the active link uses an accent-tinted fill, not a
+  colored edge. Hidden pages keep receiving status updates, so switching is
+  instant and drafts survive; reload, Back and deep links (`#logs/api`,
+  `#services/web`) reopen the same page. User navigation moves focus to the page
+  heading. Below 900px the sidebar becomes a drawer behind 菜单 with inert
+  content. The overview shows a compact health banner, a service table with
+  lifecycle, log and open actions plus the whole-stack controls, a 健康检查 list
+  (attention rows first, each linking to the page that fixes it, with one
+  全部检查 action: status, node connection tests, then a Git fetch that is skipped
+  while work runs), and the current-task card. From 1360px the table and the
+  checks sit side by side. The current-task card moves between 总览 and 任务;
+  other pages show a slim sticky task strip while work runs or after a failure
+  seen in this page. Live output polls only while 日志 is open. Node connections
+  and the configuration editor load when their page opens and clear revealed
+  pairing codes or tokens when it closes. Worker quick setup, GPU test, startup
+  and pairing live on 处理节点; media jobs live on 任务.
   Application updates show dependency installation as a named journal phase and
   reuse the existing log viewer for Dependencies. Confirmation explains the
   stop/install/build/start order and failure recovery; percentages are not guessed.
@@ -726,7 +763,7 @@ readout controls and the em-relative station signs use the `support*` radii.
   environment variable name.
 - `/write` keeps its own editorial desk on purpose: a serif display face (Iowan Old
   Style, Noto Serif SC, Songti SC), numbered panels and a decorative ring. This is an
-  author-only exception to the single type system; public pages never borrow it.
+  author-only composition. The public journal uses the serif stack for the printed page.
 - On phones (640px and below), the site name and utility buttons share the first
   header row. The five text links share the full second row, with 44px touch
   targets and horizontal scrolling available when enlarged text needs more room.

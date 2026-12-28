@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { displayRgb, xyToUv1960, xyToUvPrime } from "./color-math";
+import { displayRgb, reflectedSrgb, xyToUv1960, xyToUvPrime } from "./color-math";
 import { D65_SPD, METAMER_BASE, METAMER_PAIR, TM30_SOURCES } from "./color-science-data";
 import { hueLines, isotherms, locus, macadamEllipses, planckianLocus } from "./chromaticity";
 import { BIT_DEPTHS, SUBSAMPLING_MODES, bayerChannel, demosaic, lightMix, mosaic, pigmentMix, quantise, reflectanceColor, subsample, testPatch } from "./pixel-demos";
@@ -16,6 +16,18 @@ import {
   pqEncode,
   sLog3Encode,
 } from "./transfer-curves";
+
+it("integrates scene bounce in linear light over the visible part of the opening", () => {
+  const samples = new Uint8ClampedArray([255, 255, 0, 255, 0, 255, 0, 255]);
+  const [red, green, blue] = reflectedSrgb(samples, 1);
+  expect(red).toBeCloseTo(.735357, 5);
+  expect(green).toBeCloseTo(1);
+  expect(blue).toBe(0);
+  samples[7] = 0;
+  const masked = reflectedSrgb(samples, .5);
+  expect(masked[0]).toBeCloseTo(.537099, 5);
+  expect(masked[1]).toBeCloseTo(masked[0]);
+});
 
 // Reference values from colour-science 0.4.4.
 describe("spectral loci", () => {

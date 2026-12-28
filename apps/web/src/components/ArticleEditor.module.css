@@ -1549,3 +1549,32 @@
     min-height: 44px;
   }
 }
+
+.previewBody > :global(.reading-language) { margin-block-end: 1em; }
+
+.inferenceReport {
+  color: var(--desk-ink);
+  background: #eee8dc;
+  border-bottom: 1px solid #cfc5b4;
+  padding: 0 clamp(14px, 3vw, 32px);
+  font: .87rem/1.55 "Iowan Old Style", "Songti SC", Georgia, serif;
+}
+.inferenceReport summary { cursor: pointer; padding-block: 9px; }
+.inferenceReport > summary strong { margin-inline-end: .8em; }
+.inferenceReport > summary span, .reportSection small { color: #625b50; font-size: .79rem; }
+.reportDetails { max-height: min(44vh, 28rem); overflow: auto; padding: 0 4px 12px; }
+.reportDetails p { margin: .35em 0 .65em; }
+.reportSection { border-top: 1px solid #d4ccbf; }
+.reportSection ul { list-style: none; margin: 0; padding: 0 0 8px 12px; }
+.reportSection li { padding: 5px 0; overflow-wrap: anywhere; }
+.reportJump, .reportKeep { color: inherit; font: inherit; text-align: start; cursor: pointer; }
+.reportJump { border: 0; padding: 1px; background: none; }
+.reportJump:hover { text-decoration: underline; }
+.reportKeep { border: 1px solid #aaa08f; background: transparent; border-radius: 4px; padding: 2px 7px; font-size: .78rem; }
+.reportStatus:empty { display: none; }
+.inferenceReport :focus-visible { outline: 2px solid #76582b; outline-offset: 1px; }
+.previewBody [data-report-highlight] { outline: 2px solid #946c29; outline-offset: 2px; background-color: #f9e7af; }
+.previewBody [data-report-highlight][data-empty-paragraph] { display: block !important; min-height: 1em; }
+.previewBody [data-report-highlight][data-duplicate-title] { position: static !important; width: auto; height: auto; clip-path: none; }
+.workspace[data-view="preview"] .writePane[data-report-editing] { display: block; position: absolute; opacity: 0; pointer-events: none; }
+.reportSection li > .reportJump { display: block; }

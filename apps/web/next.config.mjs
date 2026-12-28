@@ -84,14 +84,16 @@ const nextConfig = {
     agentUpgrade: "security",
     cpus: resources.buildWorkers,
     memoryBasedWorkersCount: !resources.enabled,
-    // Development/direct-Next uploads must allow a 1 MiB chunk on very slow links.
+    // Development/direct-Next uploads must allow a 4 MiB chunk on very slow links.
     // Production Nginx routes /api directly; this matches the browser's chunk deadline.
     proxyTimeout: 300_000
   },
   ...(allowedDevOrigins.length > 0 ? { allowedDevOrigins } : {}),
   async headers() {
-    // Let the self-hosted Nginx proxy forward the profile while the contact strip loads.
-    const rules = [{ source: "/", headers: [{ key: "X-Accel-Buffering", value: "no" }] }];
+    // Forward the profile and manuscript before optional CMS data is ready.
+    const rules = ["/", "/posts/:slug"].map(source => ({
+      source, headers: [{ key: "X-Accel-Buffering", value: "no" }]
+    }));
     if (process.env.NODE_ENV === "development") {
       // Dev stylesheets keep the same URL across edits.
       rules.push({ source: "/_next/static/chunks/:file(.*\\.css)", headers: [{ key: "Cache-Control", value: "no-store" }] });

@@ -6,9 +6,10 @@ import { invalidateAuthorSession } from "./author-session";
 
 export type AuthorTask = { id: string; kind: "video" | "film"; label: string; state: string; progress: number | null };
 const ACTIVE = new Set(["receiving", "queued", "processing", "uploaded", "analyzing", "rendering", "resource_blocked"]);
-const FAILED = new Set(["failed", "interrupted"]);
+const FAILED = new Set(["failed", "interrupted", "delivery_review"]);
 const COMPLETE = new Set(["completed", "review_required", "committed"]);
 const LABELS: Record<string, string> = { receiving: "正在上传", queued: "等待处理", processing: "正在转码",
+  delivery_review: "交付待核对，请检查作品和原片备份",
   uploaded: "等待分析", analyzing: "正在分帧", rendering: "正在生成照片", resource_blocked: "等待可用资源", failed: "任务失败，请检查", interrupted: "处理中断，请检查结果" };
 export const authorTaskLabel = (task: AuthorTask) => LABELS[task.state] || task.state;
 

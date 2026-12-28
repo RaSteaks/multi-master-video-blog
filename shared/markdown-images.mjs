@@ -2,8 +2,11 @@ import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
-import { visit } from "unist-util-visit";
+import { toHast } from "mdast-util-to-hast";
+import { raw } from "hast-util-raw";
+import { SKIP, visit } from "unist-util-visit";
 import { ARTICLE_IMAGE_PREFIX } from "./article-image-target.cjs";
+import { collectHtmlImages, REMOVED_HTML_TAGS } from "./article-html.mjs";
 
 const destination = Symbol("Markdown destination");
 const altEnd = Symbol("end of Markdown image description");
@@ -35,12 +38,36 @@ export function remarkImagePositions() {
 
 const parser = unified().use(remarkParse).use(remarkGfm).use(remarkMath).use(remarkImagePositions);
 
-export function collectMarkdownImages(tree) {
+// Use the reader's Markdown and raw HTML parsers to decide ancestry. Joining
+// isolated HTML snippets loses list/quote boundaries and changes how unclosed
+// tags are repaired. Source offsets keep editing independent of render order.
+function visibleImageOffsets(tree, source, notes) {
+  // The editor must also retain attachments in not-yet-referenced footnotes.
+  const root = notes.length ? { ...tree, children: [...tree.children, ...notes] } : tree;
+  const rendered = raw(toHast(root, { allowDangerousHtml: true }), { file: source });
+  const offsets = new Set();
+  visit(rendered, "element", node => {
+    if (REMOVED_HTML_TAGS.includes(node.tagName)) return SKIP;
+    if (node.tagName === "img") offsets.add(node.position.start.offset);
+  });
+  return offsets;
+}
+
+export function collectMarkdownImages(tree, source) {
   const definitions = new Map();
   const linkedDefinitions = new Set();
   const literals = [];
+  const candidates = new Map();
+  const notes = [];
+  let hasHtml = false;
   let misplacedLink = false;
   visit(tree, node => {
+    if (node.type === "html") {
+      hasHtml = true;
+      collectHtmlImages(node, source, candidates);
+    }
+    if (node.type === "image" || node.type === "imageReference") candidates.set(node.position.start.offset, node);
+    if (node.type === "footnoteDefinition") notes.push({ type: "footnoteReference", identifier: node.identifier });
     if (node.type === "definition" && !definitions.has(node.identifier)) definitions.set(node.identifier, node);
     if (node.type === "linkReference") linkedDefinitions.add(node.identifier);
     if (node.type === "link" && node.url.startsWith(ARTICLE_IMAGE_PREFIX)) misplacedLink = true;
@@ -52,10 +79,26 @@ export function collectMarkdownImages(tree) {
   const images = [];
   const byKey = new Map();
   const destinations = new Map();
-  visit(tree, node => {
-    if (node.type !== "image" && node.type !== "imageReference") return;
+  function add(image, span) {
+    images.push(image);
+    if (!image.url.startsWith(ARTICLE_IMAGE_PREFIX)) return;
+    const key = image.url.slice(ARTICLE_IMAGE_PREFIX.length);
+    const occurrences = byKey.get(key);
+    if (occurrences) occurrences.push(image);
+    else byKey.set(key, [image]);
+    destinations.set(span.start, { ...span, key });
+  }
+  const visible = hasHtml && candidates.size ? visibleImageOffsets(tree, source, notes) : null;
+  // HTML table repair can move a later image before the table in the DOM.
+  const ordered = visible ? [...candidates].sort((a, b) => a[0] - b[0]) : candidates;
+  for (const [offset, node] of ordered) {
+    if (visible && !visible.has(offset)) continue;
+    if (node.html) {
+      add(node, node.html.src);
+      continue;
+    }
     const target = node.type === "image" ? node : definitions.get(node.identifier);
-    if (!target) return;
+    if (!target) continue;
     const start = node.position.start.offset;
     const image = {
       url: target.url, alt: node.alt ?? "", title: target.title,
@@ -66,17 +109,10 @@ export function collectMarkdownImages(tree) {
       if (linkedDefinitions.has(target.identifier)) image.sharedDestination = target[destination];
       else image.imageOnlyDefinition = { start: target.position.start.offset, end: target.position.end.offset };
     }
-    images.push(image);
-    if (!target.url.startsWith(ARTICLE_IMAGE_PREFIX)) return;
-    const key = target.url.slice(ARTICLE_IMAGE_PREFIX.length);
-    const occurrences = byKey.get(key);
-    if (occurrences) occurrences.push(image);
-    else byKey.set(key, [image]);
     // Only a definition used by an actual image authorizes its destination. A
     // link sharing that definition follows the same single edit automatically.
-    const span = target[destination];
-    destinations.set(span.start, { ...span, key });
-  });
+    add(image, target[destination]);
+  }
   // Check decoded definitions too: Markdown character references may spell a URL
   // differently in the source. Only a definition used by an image qualifies.
   for (const node of definitions.values()) {
@@ -86,10 +122,10 @@ export function collectMarkdownImages(tree) {
 }
 
 export function parseMarkdownImages(content) {
-  if (!content.includes("]") && !content.includes(ARTICLE_IMAGE_PREFIX)) {
+  if (!content.includes("]") && !content.includes(ARTICLE_IMAGE_PREFIX) && !/<img\b/i.test(content)) {
     return { images: [], byKey: new Map(), targets: [], literals: [], misplacedLink: false };
   }
-  return collectMarkdownImages(parser.parse(content));
+  return collectMarkdownImages(parser.parse(content), content);
 }
 
 export function hasMisplacedImageTarget(content, { targets, literals, misplacedLink }) {

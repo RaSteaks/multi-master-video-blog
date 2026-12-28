@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const http = require("node:http");
 const path = require("node:path");
 const sharp = require("sharp");
-const { webkit } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
+const { firefox, webkit } = require(process.env.PLAYWRIGHT_MODULE || "playwright");
 const { startFixture } = require("./helpers/create-menu-fixture.cjs");
 
 async function checkGitHubContributions(page, browser, fixture) {
@@ -96,6 +96,11 @@ async function checkGitHubContributions(page, browser, fixture) {
       { width: 768, height: 1024 }, { width: 1024, height: 768 }]) {
       await mobile.setViewportSize(viewport);
       await checkPlacement(mobile, { dockBeside: viewport.height < 500 });
+      if (viewport.width <= 640 || viewport.height < 500) {
+        const lines = await mobile.locator(".profile-hub .summary").evaluate(node =>
+          node.getBoundingClientRect().height / parseFloat(getComputedStyle(node).lineHeight));
+        assert.ok(Math.abs(lines - 2) < .1, `Keep the two short bio lines intact at ${viewport.width}px, got ${lines} lines`);
+      }
     }
     for (const viewport of [{ width: 320, height: 650 }, { width: 375, height: 667 }]) {
       await mobile.setViewportSize(viewport);
@@ -123,7 +128,8 @@ async function main() {
       preview_enabled: false, cover_image: null, published: true, sort_order: 1, created_at: "2026-03-01T00:00:00Z" });
     fixture.collections.external_projects.push({ id: 2, title: "草稿网站", url: "http://127.0.0.1:18078/draft", open_mode: "iframe",
       preview_enabled: false, cover_image: null, published: false, sort_order: 2, created_at: "2026-04-01T00:00:00Z" });
-    browser = await webkit.launch({ headless: true, executablePath: process.env.WEBKIT_EXECUTABLE || undefined });
+    const engine = process.env.HOME_BROWSER === "firefox" ? firefox : webkit;
+    browser = await engine.launch({ headless: true, executablePath: engine === webkit ? process.env.WEBKIT_EXECUTABLE || undefined : undefined });
     const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
     const page = await context.newPage();
     page.on("pageerror", error => errors.push(error.message));
@@ -132,6 +138,18 @@ async function main() {
     const summary = page.locator(".profile-hub .summary");
     assert.equal(await summary.innerText(), "第一行说明\n第二行说明");
     pass("a literal \\n in the profile bio breaks the line");
+
+    assert.deepEqual(await page.locator(".collection-links a").evaluateAll(links => links.map(link => link.pathname)),
+      ["/albums", "/videos", "/posts", "/about", "/support"]);
+    assert.equal(await page.locator("#laboratory header a").getAttribute("href"), "/project");
+    assert.equal(await page.locator("#laboratory [data-stage]").evaluate(stage => stage.inert), true,
+      "Offscreen rooms do not accept keyboard input.");
+    assert.equal(await page.locator('#laboratory picture').count(), 0, "The lab does not preload on the home screen.");
+    assert.equal(await page.locator("[data-exhibition] [data-stage]:visible").count(), 0,
+      "The pinned exhibition stays behind the profile and contact strip before scrolling.");
+    assert.equal(await page.locator('#journal [data-paper] a[aria-current="true"]').getAttribute("href"), "/posts/fixture-post");
+    assert.equal(await page.locator("#cinema button").count(), 0, "A single film has no switching controls.");
+    pass("home collections follow the exhibition order and the laboratory links to all projects");
 
     const frames = page.locator(".contact-frame");
     assert.deepEqual(await frames.evaluateAll(links => links.map(link => link.querySelector(".contact-frame-label").textContent)),
@@ -206,7 +224,8 @@ async function main() {
     cover.append("title", "cover");
     cover.append("file", new Blob([await sharp({ create: { width: 1280, height: 720, channels: 3, background: "#c0392b" } }).png().toBuffer()], { type: "image/png" }), "cover.png");
     fixture.collections.posts[0].cover_image = (await (await fetch(`${fixture.cmsUrl}/files`, { method: "POST", body: cover })).json()).data.id;
-    const phone = await browser.newContext({ viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: true, reducedMotion: "reduce" });
+    // Firefox accepts touch input and a phone viewport, but not isMobile.
+    const phone = await browser.newContext({ viewport: { width: 320, height: 568 }, hasTouch: true, isMobile: engine === webkit, reducedMotion: "reduce" });
     const mobile = await phone.newPage();
     await mobile.goto(fixture.url, { waitUntil: "networkidle" });
     const caption = title => mobile.waitForFunction(expected => {
@@ -228,7 +247,8 @@ async function main() {
     assert.ok(thumb.x + thumb.width <= disclosure.x && thumb.y < disclosure.y + disclosure.height
       && thumb.y + thumb.height > disclosure.y, "The cover and the disclosure share a row.");
     await toggle.tap();
-    await mobile.getByRole("link", { name: "第二节", exact: true }).tap();
+    // Progress ticks share the section name. The directory also shows reading time.
+    await mobile.locator(".article-toc").getByRole("link", { name: /^第二节(?:\s|$)/ }).tap();
     assert.ok(await mobile.locator("article h2").last().evaluate(element => element === document.activeElement));
     assert.equal(await toggle.getAttribute("aria-expanded"), "false");
     await phone.close();
@@ -562,6 +582,9 @@ async function main() {
     await page.getByRole("group", { name: "叠加", exact: true }).getByRole("button", { name: "无", exact: true }).click();
     // Start from the initial orientation, independent of earlier drag tests.
     await page.reload({ waitUntil: "networkidle" });
+    // Firefox may restore the previous phone scroll offset on reload.
+    // Let Playwright bring the canvas back under the pointer before measuring.
+    await solid.hover();
     const wideVolume = await solid.boundingBox();
     const volumeStart = await pixels();
     const centreX = wideVolume.x + wideVolume.width / 2, centreY = wideVolume.y + wideVolume.height / 2;
@@ -788,23 +811,26 @@ async function main() {
     await checkGitHubContributions(page, browser, fixture);
     pass("the compact Halloween calendar aligns beneath the profile and above the dock, fitting the desktop year and scrolling to recent weeks on phones without JavaScript");
 
-    // The home layout hides the header; a home page that failed to load keeps it.
+    // A missing count must leave the profile and the other navigation links intact.
     const failed = await context.newPage();
     fixture.unavailableCollections.add("posts");
     try {
       await failed.goto(`${fixture.url}/`, { waitUntil: "networkidle" });
-      await failed.getByRole("heading", { name: "这一页暂时没能打开" }).waitFor();
-      await failed.getByRole("banner").waitFor({ state: "visible" });
-      assert.equal(await failed.getByRole("navigation", { name: "主要导航" }).isVisible(), true);
+      await failed.locator("#home-title").waitFor();
+      const posts = failed.locator('.collection-links a[href="/posts"]');
+      await posts.locator('[aria-label="数量暂不可用"]').waitFor();
+      assert.equal(await posts.isVisible(), true);
+      assert.equal(await failed.locator(".collection-links data").count(), 2);
+      assert.equal(await failed.locator('[data-route-status="error"]').count(), 0);
       fixture.unavailableCollections.delete("posts");
-      await failed.getByRole("button", { name: "重试", exact: true }).click();
-      await failed.locator(".profile-hub").waitFor();
+      await failed.reload({ waitUntil: "networkidle" });
+      await posts.locator("data").waitFor();
       await failed.waitForFunction(() => document.querySelector(".site-header").hidden);
     } finally {
       fixture.unavailableCollections.delete("posts");
       await failed.close();
     }
-    pass("a failed home page keeps the site header and the recovered home hides it again");
+    pass("a failed count leaves home navigation usable and recovers on the next visit");
 
     // Put a scrollport inside the viewport: the fourth card is partially visible,
     // while the fifth sits inside the window but outside the scrollport.
