@@ -337,6 +337,20 @@ Linux 只负责主站、Windows 负责处理时，无需在 Linux 上安装 Work
 
 Manager 只监听本机（默认 `127.0.0.1:8070/manager`）。从本机或受信任的 SSH 隧道登录，禁止直接开放到公网。**Configuration / 配置** 按服务显示文件来源和加载顺序。先选文件，搜索变量名或中英文说明，再点 **预览改动**。每次处理一个文件。空白输入框中的默认值只是提示，未编辑的项目不会写入文件。
 
+**直接从项目目录启动**。如果 systemd 没有为服务指定独立的 `EnvironmentFile`，或只加载共享的 `resources.env`，Manager 会从自身脚本所在的项目根目录查找配置。项目可以安装在任意位置，无需将文件复制到 `/etc/video-blog`。更新后重启 Manager，在「环境变量」中点击「重新读取」即可核对相对路径。
+
+| 服务 | 项目内的配置文件 |
+| --- | --- |
+| Upload API | `apps/api/.env`，处理节点连接也从这里读取主站上传令牌 |
+| Directus CMS | `apps/cms/directus/.env` |
+| Frontend Web | 优先 `apps/web/.env.local`，缺少时读取已有的 `apps/web/.env` |
+| Video Worker | `deployment/video-worker/worker.env`，单元需使用 `--worker-config` 或明确加载该文件 |
+| Manager | 根目录 `.env`，只用于 Manager 自身设置 |
+
+项目文件沿用服务启动器的 dotenv 规则，systemd 已注入的共享资源变量优先。若单元明确将项目文件列为最后一个 `EnvironmentFile`，则按 systemd 语法解析。Manager 会核对单元是否以非 root 账号在当前项目或对应服务目录运行。无法确认时，环境变量页仍可查看已脱敏的项目文件，但会禁止保存和应用。项目文件不经过下方的特权写入助手。
+
+**外置配置**。单元明确加载 `/etc/video-blog/<服务名>.env` 时，仍以该文件为准。其他未识别的外置路径不会自动改写项目副本。可用 `systemctl show video-blog-api.service -p User -p WorkingDirectory -p EnvironmentFiles` 核对实际配置。
+
 | 配置 | 生效范围 |
 | --- | --- |
 | `worker.env` | 仅重启已配置的 Video Worker，使用配对令牌和独立处理目录 |
@@ -378,7 +392,7 @@ systemctl show video-blog-{api,cms,web}.service -p User -p EnvironmentFiles
 
 #### Manager 的发布令牌
 
-标准 systemd 部署从 `/etc/video-blog/api.env` 加载令牌。自定义路径时，将 Manager 的 `API_ENV_FILE` 设为 API 单元最后一个 `EnvironmentFile` 的绝对路径。面板在保存前重新核对单元，文件无法确认或权限不足时会禁用令牌编辑。默认由 root 管理的配置可继续通过受控的运维流程修改，无需给 Manager 提升权限。
+从当前项目启动且未指定外置文件时，发布凭据页自动使用 `apps/api/.env`。标准 systemd 部署从 `/etc/video-blog/api.env` 加载令牌。自定义外置路径时，将 Manager 的 `API_ENV_FILE` 设为 API 单元最后一个 `EnvironmentFile` 的绝对路径。面板在保存前重新核对单元，文件无法确认或权限不足时会禁用令牌编辑。默认由 root 管理的配置可继续通过受控的运维流程修改，无需给 Manager 提升权限。
 
 保存操作在同目录原子替换文件，保留属主和属组，并限制权限。请同时更新 API 与 Manager。只有重启后 API 验证了两个令牌及文章共享设置，面板才会报告已生效。若提示未确认，文件已经写入，应核对实际服务版本和环境覆盖，避免把文件指纹当作运行时状态。
 

@@ -14,8 +14,37 @@ const changed = "环境文件已更改，请刷新后重新预览。";
 const noWriter = "无法通过受限助手访问配置。请检查文件、权限、video-blog-env-writer 和 sudoers。";
 
 function environmentFiles(unit) {
-  return (unit.EnvironmentFiles || "").replace(/\s*\(ignore_errors=(?:yes|no)\)/g, "")
-    .trim().split(/\s+/).filter(Boolean).map(file => file.replace(/^-/, ""));
+  // systemctl appends a marker to each path. Splitting on spaces alone
+  // loses checkout names such as "Video Blog".
+  const value = (unit.EnvironmentFiles || "").trim();
+  const paths = value.includes("(ignore_errors=")
+    ? value.split(/\s*\(ignore_errors=(?:yes|no)\)\s*/) : value.split(/\s+/);
+  return paths.filter(Boolean).map(file => file.replace(/^-/, ""));
+}
+
+// Resolve only service-specific slots. A shared resource profile alone
+// doesn't replace the dotenv file read by the checkout launcher.
+function projectEnv(root, file, files = []) {
+  const local = slots.get(file);
+  if (!local) return;
+  const candidates = file === "web" ? [local, "apps/web/.env"] : [local];
+  const declared = files.at(-1);
+  const explicit = declared && candidates.find(name => path.resolve(root, name) === path.resolve(root, declared));
+  if (explicit) return { slot: explicit, unitFile: declared };
+  if (files.some(name => name !== "/etc/video-blog/resources.env")) return;
+  return { slot: candidates.find(name => fs.existsSync(path.join(root, name))) || local, unitFile: null };
+}
+
+function projectUnit(root, file, unit) {
+  if (unit.LoadState !== "loaded" || !unit.User || ["root", "0"].includes(unit.User) || !unit.WorkingDirectory) return false;
+  try {
+    const directory = fs.realpathSync(root);
+    const cwd = fs.realpathSync(unit.WorkingDirectory);
+    return cwd === directory || (file !== "worker" && cwd === path.dirname(path.join(directory, slots.get(file))));
+  } catch {
+    // A removed release or inaccessible working directory cannot establish ownership.
+    return false;
+  }
 }
 
 // Only the fixed name goes into sudo's command line and audit logs. Never
@@ -44,13 +73,13 @@ function createEnvFiles({ root, platform, config, readUnit, managerUnit, process
   systemd = platform === "linux", container = platform === "linux" && (fs.existsSync("/.dockerenv") || fs.existsSync("/run/.containerenv")) }) {
   async function locate(file) {
     if (!slots.has(file)) throw invalid("不支持的配置文件。");
-    const local = slots.get(file);
+    const local = platform === "linux" && file === "web" ? projectEnv(root, file).slot : slots.get(file);
     const native = file !== "manager" && systemd;
     const slot = native ? "systemd/" + file + ".env" : local;
     const filename = slot && config.target(slot);
     const source = {
       file, path: native ? "/etc/video-blog/" + file + ".env" : local,
-      loader: file === "web" ? "Next.js · .env.local" : "本地文件 · .env",
+      loader: file === "web" ? "Next.js · " + path.basename(local) : "本地文件 · .env",
       unused: [], consumers: [], systemd: native, canApply: file !== "manager" && (native || platform === "win32" || file === "worker")
     };
     const docker = processEnv.container === "docker" || container
@@ -85,7 +114,8 @@ function createEnvFiles({ root, platform, config, readUnit, managerUnit, process
     // current edit does not trigger a build. Check its account on every save.
     if (services.includes("web")) services.push("web-build");
     const units = await Promise.all(services.map(async id => {
-      const unit = await readUnit("video-blog-" + id + ".service", "LoadState,EnvironmentFiles,User,WorkingDirectory").catch(() => ({}));
+      const properties = "LoadState,EnvironmentFiles,User,WorkingDirectory" + (id === "worker" ? ",ExecStart" : "");
+      const unit = await readUnit("video-blog-" + id + ".service", properties).catch(() => ({}));
       return { id, unit, files: environmentFiles(unit) };
     }));
     source.loader = "systemd · " + units.map(item => item.id + " " + (item.files.join(" → ") || "未确认")).join(" · ");
@@ -103,8 +133,28 @@ function createEnvFiles({ root, platform, config, readUnit, managerUnit, process
         source.blocked = "不能确认哪些单元加载共享资源文件。";
       }
     } else {
-      const files = units[0].files;
+      const { files, unit } = units[0];
       source.shared = files.includes("/etc/video-blog/resources.env");
+      const project = projectEnv(root, file, files);
+      if (project) {
+        source.project = true;
+        source.unitFile = project.unitFile;
+        source.path = project.slot;
+        source.unused = [];
+        source.loader = project.unitFile ? "systemd · 项目内 EnvironmentFile" : "项目目录 · " + path.basename(project.slot);
+        if (source.shared) source.loader += " · systemd 共享资源";
+        if (file === "web") source.loader += "（Next.js 模式专用配置可能覆盖同名变量）";
+        if (!projectUnit(root, file, unit)) {
+          source.blocked = "无法确认服务以非 root 账号从当前项目启动，请核对 systemd 的 User 和 WorkingDirectory。";
+        } else if (file === "web" && units[1].unit.LoadState === "loaded" && !projectUnit(root, file, units[1].unit)) {
+          source.blocked = "请确认 Web 构建单元以非 root 账号从当前项目启动。";
+        } else if (file === "worker" && !project.unitFile && !unit.ExecStart?.includes("--worker-config")) {
+          source.blocked = "当前节点未使用项目内的 worker.env，请核对单元的 EnvironmentFile 或 --worker-config。";
+        }
+        source.canApply = !source.blocked;
+        source.consumers = source.canApply ? [file] : [];
+        return { source, slot: project.slot, filename: config.target(project.slot) };
+      }
       if (!source.consumers.length || files.at(-1) !== source.path) {
         if (!source.consumers.length) source.unused.push(source.path);
         source.path = files.at(-1) || null;
@@ -114,11 +164,14 @@ function createEnvFiles({ root, platform, config, readUnit, managerUnit, process
     return { source, slot, filename, unitDirectory: units[0].unit.WorkingDirectory };
   }
 
-  async function open(file) {
+  async function open(file, { inspectProject = false } = {}) {
     const { source, slot, filename, unitDirectory } = await locate(file);
-    if (source.blocked) return { source };
+    // An unconfirmed checkout can be displayed with masking, but its
+    // credentials must not be used to contact a different running service.
+    if (source.blocked && !(source.project && inspectProject)) return { source };
+    const external = source.systemd && !source.project;
     let content, history, write;
-    if (source.systemd && (helper !== privileged || fs.existsSync(writer))) {
+    if (external && (helper !== privileged || fs.existsSync(writer))) {
       try {
         content = (await helper(file, { op: "read" })).content;
         history = {
@@ -140,13 +193,14 @@ function createEnvFiles({ root, platform, config, readUnit, managerUnit, process
     if (content === undefined) {
       try {
         const stat = await config.inspect(slot);
-        if (source.systemd && !stat) throw conflict(noWriter);
+        if (external && !stat) throw conflict(noWriter);
+        if (!stat && source.blocked) return { source };
         source.missing = !stat;
         content = stat ? fs.readFileSync(filename, "utf8") : "";
         if (stat) fs.accessSync(filename, fs.constants.W_OK);
         fs.accessSync(path.dirname(filename), fs.constants.W_OK);
-        if (source.systemd && (stat.uid !== process.getuid() || stat.uid === 0)) throw conflict(noWriter);
-        history = localHistory(root, file);
+        if (external && (stat.uid !== process.getuid() || stat.uid === 0)) throw conflict(noWriter);
+        history = localHistory(root, slot === "apps/web/.env" ? "webBase" : file);
         write = async (previous, next, keys, { rollback = false } = {}) => {
           const current = await config.inspect(slot);
           if (Boolean(current) !== (rollback || Boolean(stat)) ||
@@ -158,13 +212,13 @@ function createEnvFiles({ root, platform, config, readUnit, managerUnit, process
           atomicWrite(filename, next, current);
         };
       } catch (error) {
-        source.blocked = source.systemd ? noWriter : "文件或目录不可访问。请检查权限、路径、链接和 1 MiB 大小限制。";
+        source.blocked = external ? noWriter : "文件或目录不可访问。请检查权限、路径、链接和 1 MiB 大小限制。";
         if (error.statusCode === 400) source.blocked = error.message;
       }
     }
     if (content === undefined) return { source };
     let parsed;
-    try { parsed = parseEnvFile(content, source.systemd, file); }
+    try { parsed = parseEnvFile(content, external || Boolean(source.unitFile), file); }
     catch (error) {
       if (!error.statusCode) throw error;
       source.blocked = error.message;
@@ -175,7 +229,7 @@ function createEnvFiles({ root, platform, config, readUnit, managerUnit, process
       return { source };
     }
     const apiDirectory = unitDirectory?.endsWith(path.join("apps", "api")) ? unitDirectory : path.join(unitDirectory || root, "apps/api");
-    return { source, parsed, history, write, apiDirectory };
+    return source.blocked ? { source, parsed, apiDirectory } : { source, parsed, history, write, apiDirectory };
   }
   async function verifyNativeSpool(previous, next) {
     const command = ["/usr/bin/sudo", "-n", "-u", "video-blog", "--", "/usr/local/libexec/video-blog-verify-upload-spool"];
@@ -190,4 +244,4 @@ function createEnvFiles({ root, platform, config, readUnit, managerUnit, process
   return { open, verifyNativeSpool };
 }
 
-module.exports = { createEnvFiles, environmentFiles, privileged };
+module.exports = { createEnvFiles, environmentFiles, privileged, projectEnv, projectUnit };

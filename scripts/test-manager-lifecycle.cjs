@@ -111,6 +111,29 @@ test("publishing settings follow the API unit's final environment file, independ
   if (process.platform !== "win32") assert.equal(fs.statSync(file).mode & 0o777, 0o640);
 });
 
+test("Linux publishing credentials follow a checkout API without an external environment file", async t => {
+  const root = temporaryRoot(t);
+  const file = path.join(root, "apps/api/.env");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "export PORT=8060\nUPLOAD_API_TOKEN=previous\n");
+  const { context } = harness(root, {}, "linux");
+  delete context.process.env.API_ENV_FILE;
+  const unit = { LoadState: "loaded", User: "admin", WorkingDirectory: root, EnvironmentFiles: "" };
+  context.readUnit = async () => unit;
+  context.handleAction = async () => {};
+  context.fetch = async () => Response.json({ publishingVerified: true });
+  const status = context.uploadTokenStatus(await context.apiTokenFile(unit));
+  assert.equal(status.path, "apps/api/.env");
+  assert.equal(status.tokens[0].configured, true);
+  const token = "checkout-publishing-token-test";
+  const result = await context.handleUploadTokenChange({ uploadToken: token, articleUsesUploadToken: true });
+  assert.equal(result.uploadTokens.path, status.path);
+  assert.ok(!JSON.stringify(result).includes(token));
+  assert.equal(require("node:util").parseEnv(fs.readFileSync(file, "utf8")).UPLOAD_API_TOKEN, token);
+  unit.EnvironmentFiles = "/custom/other.env";
+  await assert.rejects(context.handleUploadTokenChange({ uploadToken: token }), { statusCode: 409 });
+});
+
 test("stopping article token sharing requires an explicit replacement before any write or restart", async t => {
   const root = temporaryRoot(t);
   const { context } = harness(root);
