@@ -5,6 +5,7 @@ const { html } = require("../../scripts/manager-dashboard.cjs");
 async function startFixture(port = 0) {
   // Serve the real UI against synthetic state; never invoke host services.
   const fixture = { operation: null, offline: false };
+  fixture.manager = { host: "127.0.0.1", port, pid: 123, uptime: 1, node: process.version };
   const services = [
     ["postgres", "PostgreSQL"], ["cms", "Directus CMS"], ["api", "Upload API"], ["web", "Frontend Web"]
   ].map(([id, name]) => ({ id, name, running: true, healthy: true,
@@ -26,9 +27,10 @@ async function startFixture(port = 0) {
     let data;
     if (pathname === "/api/status") data = {
       updatedAt: new Date().toISOString(), services, database: { healthy: true }, uploadTokens: { path: "fixture", tokens: [] },
-      manager: { host: "127.0.0.1", port, pid: 123, uptime: 1, node: process.version }, operation: fixture.operation
+      manager: fixture.manager, operation: fixture.operation
     };
     else if (pathname.startsWith("/api/operations/")) data = { ok: true, operation: fixture.operation };
+    else if (pathname === "/api/logs/manager" && req.url.endsWith("?errors=1")) data = { errorLog: fixture.managerLog || "" };
     else if (pathname.startsWith("/api/logs/")) data = { serviceId: "web", stdout: "", stderr: "", files: {} };
     else if (req.method === "POST" && pathname.startsWith("/api/services/")) {
       const [, , , id, action, mode] = pathname.split("/");

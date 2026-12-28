@@ -1428,6 +1428,7 @@ async function launchManagerRestart() {
   const attempt = managerRestart;
   const release = releaseManagerRestartLock;
   releaseManagerRestartLock = null;
+  let launcher;
   const fail = error => {
     if (managerRestart !== attempt) return;
     managerRestart = { ...managerRestart, state: "failed", message: "Manager restart failed: " + cleanPowerShellError(error) };
@@ -1444,16 +1445,18 @@ async function launchManagerRestart() {
       fs.mkdirSync(path.dirname(logFile), { recursive: true });
       const output = fs.openSync(logFile, "w");
       try {
+        fs.writeSync(output, "[" + attempt.requestedAt + "] Launching PowerShell for Manager PID " + process.pid + " on port " + PORT + ".\n");
         // The detached PowerShell outlives this process: it stops Manager, waits for
         // the port to close and starts the successor, exactly like npm run manager:restart.
-        const child = childProcess.spawn("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", WINDOWS_MANAGER_SCRIPT,
+        launcher = childProcess.spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", WINDOWS_MANAGER_SCRIPT,
           "restart", "-Port", String(PORT), "-ExpectedPid", String(process.pid), "-NodePath", process.execPath],
           { cwd: ROOT, detached: true, windowsHide: true, stdio: ["ignore", output, output] });
-        child.once("error", fail);
-        child.once("exit", (code, signal) => {
-          if (code !== 0) fail(new Error("Windows launcher exited (" + (code ?? signal) + "). Check logs/manager.restart.log."));
+        launcher.once("error", fail);
+        launcher.once("exit", (code, signal) => {
+          // A successful handoff kills this process before the launcher exits.
+          fail(new Error("Windows launcher exited (" + (code ?? signal) + ") while Manager was still running. Check logs/manager.restart.log."));
         });
-        child.unref();
+        launcher.unref();
       } finally {
         fs.closeSync(output);
       }
@@ -1463,7 +1466,12 @@ async function launchManagerRestart() {
     return;
   }
   setTimeout(() => {
-    if (managerRestart === attempt) fail(new Error("Manager is still running after 60 s. Check logs/manager.restart.log or the Manager unit journal."));
+    if (managerRestart !== attempt) return;
+    if (!launcher) return fail(new Error("Manager is still running after 60 s. Check the Manager unit journal."));
+    // A stalled launcher must not resume and stop this PID after a retry.
+    const stopped = launcher.kill();
+    fail(new Error("Manager is still running after 60 s. Windows launcher " +
+      (stopped ? "was cancelled." : "could not be confirmed stopped.") + " Check logs/manager.restart.log."));
   }, 60000).unref();
 }
 
@@ -2461,7 +2469,7 @@ async function pullSystemdCheckout(plan, restartManager) {
   return repoUpdateResult(summary.join(" "), plan, restartManager);
 }
 
-async function readServiceLogs(serviceId) {
+async function readServiceLogs(serviceId, { errorsOnly = false } = {}) {
   const service = serviceId === "manager"
     ? { id: "manager", name: "Service Manager", logName: "manager" }
     : serviceId === "schema" ? { id: "schema", name: "CMS schema", logName: "schema" }
@@ -2481,22 +2489,33 @@ async function readServiceLogs(serviceId) {
   if (systemd && serviceId === "web-build") return readUnitJournal(service, WEB_BUILD_UNIT);
   // Units send stdout/stderr to journald unless a custom unit redirects them into logs/.
   if (systemd && ["manager", "cms", "api", "web", "worker"].includes(serviceId) && !fs.existsSync(stdoutPath) && !fs.existsSync(stderrPath)) {
-    return readUnitJournal(service, serviceId === "manager" ? MANAGER_UNIT : service.serviceName);
+    const journal = await readUnitJournal(service, serviceId === "manager" ? MANAGER_UNIT : service.serviceName);
+    // journald merges both streams. journalctl's stderr only describes the query.
+    if (errorsOnly) return managerErrorLog([[journal.files.stdout, journal.stdout], ["journalctl stderr", journal.stderr]]);
+    return journal;
   }
 
   const launcher = serviceId === "manager" && process.platform === "win32"
     ? await tailFile(path.join(logDir, "manager.restart.log")) : "";
+  const stderr = await tailFile(stderrPath);
+  if (errorsOnly) return managerErrorLog([["manager.restart.log", launcher], ["manager.err.log", stderr]]);
   return {
     serviceId,
     serviceName: service.name,
     updatedAt: new Date().toISOString(),
     stdout: await tailFile(stdoutPath) + (launcher ? "\n[manager.restart.log]\n" + launcher : ""),
-    stderr: await tailFile(stderrPath),
+    stderr,
     files: {
       stdout: path.relative(ROOT, stdoutPath),
       stderr: path.relative(ROOT, stderrPath)
     }
   };
+}
+
+function managerErrorLog(streams) {
+  const text = streams.filter(([, output]) => output.trim())
+    .map(([source, output]) => "[" + source + "]\n" + output.trim()).join("\n\n");
+  return { errorLog: redactSchemaOutput(text, { ...ROOT_ENV, ...process.env }) };
 }
 
 async function readUnitJournal(service, unit) {
@@ -2748,7 +2767,8 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
 
     const logsMatch = pathname.match(/^\/api\/logs\/([^/]+)$/);
     if (req.method === "GET" && logsMatch) {
-      sendJson(res, 200, await readServiceLogs(logsMatch[1]));
+      const errorsOnly = logsMatch[1] === "manager" && url.searchParams.get("errors") === "1";
+      sendJson(res, 200, await readServiceLogs(logsMatch[1], { errorsOnly }));
       return;
     }
 
@@ -3692,6 +3712,7 @@ function html(csrfToken = "") {
               <button class="button" type="button" data-repo="fetch">Check for updates</button>
               <button class="button primary" type="button" data-repo="pull" disabled>Pull</button>
             </div>
+            <p class="notice" id="schemaFeedback" role="status" hidden></p>
             <div class="repo-foot">
               <details class="command-reference">
                 <summary>Checkout and commands</summary>
@@ -3720,6 +3741,7 @@ function html(csrfToken = "") {
             <div class="svc-ops">
               <button class="button warn" type="button" data-manager="restart" aria-describedby="managerIssue" disabled>Restart Manager</button>
               <button class="button" type="button" data-log="manager" aria-label="Watch Service Manager output">Logs</button>
+              <button class="button" type="button" data-copy-error="manager" aria-label="Copy Service Manager error log">Copy error log</button>
             </div>
             ${process.platform === "win32" ? '<details class="command-reference" id="bootTasks" lang="zh-CN"><summary>Windows 开机自启</summary>'
               + '<p class="service-help">修改本仓库的开机任务，当前进程保持原状。视频节点自启在节点卡片中单独设置。</p>'
@@ -3980,6 +4002,7 @@ function html(csrfToken = "") {
     let state = null;
     let busy = false;
     let submittingOperation = false;
+    let schemaOperationId = null;
     let trackedOperationId = null;
     let trackedOperationStartedAt = "";
     let operationPollTimer = null;
@@ -4136,7 +4159,7 @@ function html(csrfToken = "") {
       const signature = JSON.stringify(operation);
       if (signature !== lastOperationSignature) {
         lastOperationSignature = signature;
-        document.getElementById("operationTitle").textContent = label;
+        document.getElementById("operationTitle").textContent = operation.id === schemaOperationId ? "Apply schema" : label;
         const phase = operation.steps.find(step => step.state === "running");
         const failed = operation.steps.find(step => step.state === "failed");
         document.getElementById("operationSummary").textContent = operation.state === "running"
@@ -4152,6 +4175,12 @@ function html(csrfToken = "") {
           '<li data-state="' + esc(step.state) + '"><strong>' + esc((names[step.serviceId] || step.serviceId) + " · " + (phases[step.phase] || step.phase)) + '</strong> — '
           + esc(step.state === "running" ? "In progress" : step.state === "succeeded" ? "Completed" : "Failed")
           + (step.message ? ': ' + esc(step.message) : '') + '</li>').join("");
+      }
+      if (operation.id === schemaOperationId) {
+        const summary = document.getElementById("operationSummary").textContent;
+        if (operation.state === "running") setSchemaFeedback(summary, "warn");
+        else if (operation.state === "succeeded") setSchemaFeedback(summary, "ok");
+        else setSchemaFeedback("Needs attention · " + (operation.message || summary), "bad");
       }
       if (operation.state === "running") {
         // The operation panel reports progress and results; the readout keeps
@@ -4202,6 +4231,7 @@ function html(csrfToken = "") {
         // Ignore an expired request for an operation that has been superseded.
         if (id !== trackedOperationId) return;
         operationPollFailures++;
+        if (id === schemaOperationId) setSchemaFeedback("Status unavailable. Refresh before retrying.", "bad");
         document.getElementById("taskConnectionStatus").textContent = "任务状态暂时无法更新，以上为最后确认的状态。请刷新重新连接，勿重复提交。";
         setActionReadout("Cannot confirm the command result: " + error.message + ". The operation may still be running. Refresh to reconnect; do not resubmit.", "error");
       } finally {
@@ -4210,21 +4240,43 @@ function html(csrfToken = "") {
       }
     }
 
+    function setSchemaFeedback(message, tone) {
+      const feedback = document.getElementById("schemaFeedback");
+      feedback.hidden = !message;
+      feedback.dataset.tone = tone;
+      const text = message ? "Apply schema · " + message : "";
+      if (feedback.textContent !== text) feedback.textContent = text;
+    }
+
     async function submitOperation(url, label, body = {}) {
-      if (busy || !statusAvailable) return;
+      const applyingSchema = label === "Apply schema";
+      if (busy || !statusAvailable) {
+        if (applyingSchema) setSchemaFeedback("Not submitted. Wait for other work to finish and refresh status.", "bad");
+        return;
+      }
+      if (applyingSchema) setSchemaFeedback("Checking the current commit and pending upgrade…", "warn");
       submittingOperation = true;
       setBusy(true);
       setActionReadout(label + " · requesting operation...");
       try {
         const response = await managerFetch(apiPath(url), { method: "POST", headers: MUTATION_HEADERS, body: JSON.stringify(body), signal: AbortSignal.timeout(15000) });
         const data = await response.json();
+        if (applyingSchema && !response.ok && response.status < 500 && data.error) {
+          setSchemaFeedback("Not accepted · " + data.error, "bad");
+          setActionReadout("Apply schema · " + data.error, "error");
+          return;
+        }
         if (!response.ok || !data.ok) throw new Error(data.error || "Command was not accepted.");
         // An older POST acknowledgement must not replace a newer operation
         // already observed through status polling. renderOperation owns tracking.
         operationPollFailures = 0;
+        // Windows and systemd use different update endpoints. Follow this
+        // specific acknowledgement, never a previous operation from polling.
+        if (applyingSchema) schemaOperationId = data.operation.id;
         renderOperation(data.operation);
       } catch (error) {
         statusAvailable = false;
+        if (applyingSchema) setSchemaFeedback("Result unconfirmed · " + error.message + ". Refresh before retrying.", "bad");
         setActionReadout("Command result is unconfirmed: " + error.message + ". Refresh status before retrying.", "error");
       } finally {
         submittingOperation = false;
@@ -4358,14 +4410,39 @@ function html(csrfToken = "") {
     }
 
     async function copyServiceError(button) {
-      const item = state?.services.find(service => service.id === button.dataset.copyError);
-      const issue = item && issueText(item);
-      if (!issue) { notify("当前没有可复制的错误。"); return; }
-      const detail = item.error && !issue.includes(item.error) ? "\n" + item.error : "";
-      const text = item.name + "\n" + (item.serviceName || item.healthUrl || "") + "\n" + issue + detail;
+      const manager = button.dataset.copyError === "manager";
+      const fallback = manager ? "复制失败，请打开 Logs 手动复制。" : "复制失败，请选中卡片中的错误文本手动复制。";
       button.disabled = true;
       button.setAttribute("aria-busy", "true");
       try {
+        let text, success;
+        if (manager) {
+          // Snapshot the visible failure before polling can replace it. Fetch
+          // fresh logs without changing the live monitor's source or scroll.
+          const issue = managerIssue.dataset.tone === "bad" ? managerIssue.textContent : "";
+          const pid = state?.manager?.pid;
+          let log;
+          try {
+            const response = await managerFetch(apiPath("/api/logs/manager?errors=1"), {
+              cache: "no-store", signal: AbortSignal.timeout(10000)
+            });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || "HTTP " + response.status);
+            log = data.errorLog;
+          } catch (error) {
+            if (!issue) { notify("读取 Manager 错误日志失败：" + error.message); return; }
+          }
+          if (!issue && !log) { notify("当前没有可复制的 Manager 错误日志。"); return; }
+          text = ["Service Manager" + (pid ? " · PID " + pid : ""), issue, log].filter(Boolean).join("\n\n");
+          success = log == null ? "日志读取失败，仅复制了 Manager 报错。" : "已复制 Manager 错误日志。";
+        } else {
+          const item = state?.services.find(service => service.id === button.dataset.copyError);
+          const issue = item && issueText(item);
+          if (!issue) { notify("当前没有可复制的错误。"); return; }
+          const detail = item.error && !issue.includes(item.error) ? "\n" + item.error : "";
+          text = item.name + "\n" + (item.serviceName || item.healthUrl || "") + "\n" + issue + detail;
+          success = "已复制 " + item.name + " 错误。";
+        }
         let copied = false;
         if (navigator.clipboard?.writeText) {
           try { await navigator.clipboard.writeText(text); copied = true; }
@@ -4380,9 +4457,9 @@ function html(csrfToken = "") {
           try { input.select(); copied = document.execCommand("copy"); }
           finally { input.remove(); button.focus({ preventScroll: true }); }
         }
-        notify(copied ? "已复制 " + item.name + " 错误。" : "复制失败，请选中卡片中的错误文本手动复制。");
+        notify(copied ? success : fallback);
       } catch {
-        notify("复制失败，请选中卡片中的错误文本手动复制。");
+        notify(fallback);
       } finally {
         button.disabled = false;
         button.removeAttribute("aria-busy");
@@ -4730,7 +4807,7 @@ function html(csrfToken = "") {
     function renderRepo() {
       const [tone, notice, pullLabel = "Pull"] = repoNotice();
       const text = repo?.signatureError ? repo.signatureError + " " + notice : notice;
-      document.getElementById("activity").classList.toggle("update-pending", Boolean(repo?.updatePending));
+      document.getElementById("activity").classList.toggle("update-pending", Boolean(repo?.updatePending || repo?.schemaPending));
       repoNoticeLine.dataset.tone = tone;
       if (repoNoticeLine.textContent !== text) repoNoticeLine.textContent = text;
       document.querySelector('[data-repo="pull"]').textContent = pullLabel;
@@ -4816,6 +4893,8 @@ function html(csrfToken = "") {
     async function runRepoAction(action) {
       if (busy || !statusAvailable || !repo || repoBlockReason(action)) return;
       if (action === "fetch") {
+        schemaOperationId = null;
+        setSchemaFeedback("", "");
         await submitOperation("/api/repo/fetch", "Check for updates");
         return;
       }
@@ -4828,6 +4907,8 @@ function html(csrfToken = "") {
       const newer = repo.supersedeImpact && repo.upstreamHead;
       const choice = await confirmPlan(repoPullPlan(target, label));
       if (!choice) return;
+      schemaOperationId = null;
+      setSchemaFeedback("", "");
       const replace = choice === "supersede" || choice === "supersede-pull";
       const body = replace ? { target: newer.hash, supersedeTarget: target.hash } : { target: target.hash };
       if (document.querySelector('#actionDialog [name="restartManager"]:checked')) body.restartManager = true;

@@ -18,6 +18,30 @@ const { startFixture } = require("./helpers/manager-task-fixture.cjs");
     await page.goto(fixture.url);
     await page.getByText("当前没有正在执行的任务", { exact: true }).waitFor();
     report.checks.push("Empty state");
+    const copyManager = page.locator('[data-copy-error="manager"]');
+    await copyManager.click();
+    await page.locator("#toast").filter({ hasText: "当前没有可复制的 Manager 错误日志" }).waitFor();
+    fixture.manager.supervisor = { kind: "windows-process", canRestart: true };
+    fixture.manager.restart = { state: "failed", message: "Manager restart failed: Manager is still running after 60 s." };
+    fixture.managerLog = "[manager.restart.log]\nChecking listener\n[manager.err.log]\nFixture error";
+    await page.locator("#managerBadge").filter({ hasText: "Restart failed" }).waitFor();
+    await copyManager.click();
+    await page.locator("#toast").filter({ hasText: "已复制 Manager 错误日志" }).waitFor({ timeout: 5000 });
+    // Capture the clipboard payload only in this disposable page, until reload.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", { value: {
+        writeText: async text => { document.body.dataset.copied = text; }
+      } });
+    });
+    await copyManager.focus();
+    await page.keyboard.press("Enter");
+    await page.locator("#toast").filter({ hasText: "已复制 Manager 错误日志" }).waitFor();
+    assert.equal(await page.locator("body").getAttribute("data-copied"),
+      "Service Manager · PID 123\n\n" + fixture.manager.restart.message + "\n\n" + fixture.managerLog);
+    assert.equal(await page.locator('#outputMonitor [data-log="web"]').getAttribute("aria-pressed"), "true");
+    await page.locator("#managerPanel").screenshot({ path: path.join(output, "manager-copy-error.png") });
+    delete fixture.manager.restart;
+    report.checks.push("Manager copy handles empty logs and includes the restart failure, launcher and stderr without changing the live source");
     Object.assign(fixture.web, { kind: "systemd", serviceName: "video-blog-web.service",
       unitState: "active", subState: "running", mode: "development", modeSwitchAvailable: false });
     await page.reload();

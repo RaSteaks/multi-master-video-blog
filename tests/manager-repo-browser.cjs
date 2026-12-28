@@ -396,7 +396,12 @@ async function main() {
       await waitForNotice("schema upgrades are pending");
       assert.equal(await pull.innerText(), "Apply schema");
       await openPlan("Apply schema");
-      await cancel.click();
+      await confirm.click();
+      await panel.locator('#schemaFeedback[data-tone="ok"]').filter({ hasText: "Applied required CMS schema upgrades." }).waitFor();
+      await waitForNotice("main matches origin/main");
+      assertPull("/api/repo/pull", schema);
+      assert.equal(calls(), "verify,check-build,web:stop,api:stop,schema,api:start,build,web:start");
+      report.checks.push("Apply schema reports completion in the repository panel for a current Linux checkout");
 
       // Release units use the reviewed revision after pulling, even while the
       // checkout reference below the panel still describes the old HEAD.
@@ -407,10 +412,10 @@ async function main() {
       assert.deepEqual(await panel.locator(".afterwards b").allTextContents(), ["Deploy release units"]);
       await checkLayouts(browser, page, root, output, report, "release-schema", "Pull 1 commit");
       await openPlan("Pull 1 commit to " + releaseSchema.slice(0, 7));
-      assert.match(await steps.locator("code").textContent(), new RegExp("update-native\\.sh.* " + releaseSchema + "$"));
+      assert.match(await steps.locator("code").textContent(), new RegExp("update-native\\.sh.* " + releaseSchema + " --upgrade-schema$"));
       await confirm.click();
       await waitForResult("Deploy release units with");
-      assert.ok((await page.locator("#operationSummary").innerText()).includes(releaseSchema));
+      assert.ok((await page.locator("#operationSummary").innerText()).includes(releaseSchema + " --upgrade-schema"));
       assertPull("/api/repo/pull", releaseSchema);
       assert.equal(calls(), "verify,pull");
       await waitForNotice("main matches origin/main");
@@ -570,8 +575,28 @@ async function main() {
     await openPlan("Apply schema");
     assert.equal(await plan.locator("fieldset").count(), 0);
     assert.match(await dialog.innerText(), /rewrite tables/);
+    const feedback = panel.locator("#schemaFeedback");
+    // Hold the real operation at CMS preflight, then fail before any shutdown.
+    vm.runInContext(`
+      var realPreflight = preflightLocalSchema, rejectPreflight;
+      preflightLocalSchema = () => new Promise((_, reject) => { rejectPreflight = reject; });
+    `, fixture.context);
+    await confirm.click();
+    await feedback.filter({ hasText: "Check CMS health and admin access" }).waitFor();
+    assert.equal(await pull.isDisabled(), true);
+    await panel.screenshot({ path: path.join(output, "apply-schema-running.png") });
+    vm.runInContext('preflightLocalSchema = realPreflight; rejectPreflight(new Error("CMS unavailable in fixture"))', fixture.context);
+    await feedback.filter({ hasText: "CMS unavailable in fixture" }).waitFor();
+    assert.equal(await feedback.getAttribute("data-tone"), "bad");
+    assertPull("/api/stack/pull-update", schema, { applySchema: true });
+    assert.equal(calls(), "");
+    await panel.screenshot({ path: path.join(output, "apply-schema-failed.png") });
+    await openPlan("Apply schema");
     await confirm.click();
     await waitForResult("Applied required CMS schema upgrades.");
+    await feedback.filter({ hasText: "Applied required CMS schema upgrades." }).waitFor();
+    assert.equal(await feedback.getAttribute("data-tone"), "ok");
+    report.checks.push("Apply schema shows progress, preflight failure and successful retry beside the repository actions");
     assertPull("/api/stack/pull-update", schema, { applySchema: true });
     assert.equal(calls(), "web:stop,api:stop,install,health,schema,build,api:start,web:start");
     await waitForNotice("main matches origin/main");

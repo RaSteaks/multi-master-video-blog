@@ -14,7 +14,7 @@ function taskHarness() {
   const functions = ["esc", "renderCurrentTasks", "renderOperation"].map(name =>
     script.match(new RegExp("    function " + name + "\\([\\s\\S]*?^    }", "m"))[0]);
   vm.runInContext(`
-    let latestOperationStartedAt='', lastOperationSignature='', trackedOperationId=null;
+    let latestOperationStartedAt='', lastOperationSignature='', trackedOperationId=null, schemaOperationId=null;
     let trackedOperationStartedAt='', submittingOperation=false, refreshPromise=null, statusAvailable=true;
     let operationPollTimer=null; const finishedOperations=new Set();
     function setBusy() {} function setActionReadout() {} function scheduleOperationPoll() {}

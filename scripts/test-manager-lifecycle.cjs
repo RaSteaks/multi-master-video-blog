@@ -469,7 +469,7 @@ function browserOperationHarness() {
     AbortSignal, clearTimeout() {}, fetch() { throw new Error('Unexpected request'); }
   });
   vm.runInContext(`
-    let busy=false, submittingOperation=false, trackedOperationId=null, trackedOperationStartedAt="";
+    let busy=false, submittingOperation=false, trackedOperationId=null, trackedOperationStartedAt="", schemaOperationId=null;
     let operationPollTimer=null, operationPollFailures=0, operationPollInFlight=false;
     let lastOperationSignature="", latestOperationStartedAt="", statusAvailable=true, refreshPromise=null;
     let readout="", refreshes=0; const finishedOperations=new Set(), MUTATION_HEADERS={};
@@ -1528,18 +1528,54 @@ test("Manager restart refuses during work, for foreground processes and when the
   await assert.rejects(run('withOperation("web:start", async () => {})'), error => error.statusCode === 409 && /restarting/.test(error.message));
   await run('launchManagerRestart()');
   assert.equal(spawned[0].file, 'powershell.exe');
-  assert.deepEqual([...spawned[0].args], ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'deployment/windows/manager-service.ps1'), 'restart', '-Port', run('String(PORT)'),
+  assert.deepEqual([...spawned[0].args], ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', path.join(root, 'deployment/windows/manager-service.ps1'), 'restart', '-Port', run('String(PORT)'),
     '-ExpectedPid', String(process.pid), '-NodePath', process.execPath]);
   assert.equal(spawned[0].options.detached, true);
   assert.equal(spawned[0].options.windowsHide, true);
   const log = path.join(root, 'logs/manager.restart.log');
-  assert.ok(fs.existsSync(log));
+  assert.match(fs.readFileSync(log, "utf8"), /Launching PowerShell for Manager PID/);
   fs.writeFileSync(log, "Restart cancelled.");
   launcher.emit("exit", 1, null);
   assert.equal(run("managerRestart.state"), "failed");
   assert.match(run("managerRestart.message"), /Windows launcher exited/);
   assert.match((await run('readServiceLogs("manager")')).stdout, /manager.restart.log.*Restart cancelled/s);
+  fs.writeFileSync(path.join(root, "logs/manager.out.log"), "ordinary stdout");
+  fs.writeFileSync(path.join(root, "logs/manager.err.log"), "启动失败 password=fixture-secret");
+  const { errorLog } = await run('readServiceLogs("manager", { errorsOnly: true })');
+  assert.match(errorLog, /manager.restart.log.*Restart cancelled.*manager.err.log.*启动失败 password=\[redacted\]/s);
+  assert.doesNotMatch(errorLog, /ordinary stdout|fixture-secret/);
   await run('withOperation("api:start", async () => ({ message:"fixture" }))');
+});
+
+test("a live Manager detects an early launcher exit and cancels only its own stalled restart", async t => {
+  const launchers = [];
+  const { run, context } = harness(temporaryRoot(t), {}, "win32", {
+    execFile() {},
+    spawn() {
+      const launcher = new EventEmitter();
+      launcher.unref = () => {};
+      launcher.kill = () => (launcher.cancelled = true);
+      launchers.push(launcher);
+      return launcher;
+    }
+  });
+  const deadlines = [];
+  context.setTimeout = (callback, ms) => {
+    assert.equal(ms, 60000);
+    deadlines.push(callback);
+    return { unref() {} };
+  };
+  await run("acceptManagerRestart(async () => {}); launchManagerRestart()");
+  launchers[0].emit("exit", 0, null);
+  assert.match(run("managerRestart.message"), /launcher exited \(0\)/);
+  await run("acceptManagerRestart(async () => {}); launchManagerRestart()");
+  deadlines[0]();
+  assert.equal(launchers[0].cancelled, undefined);
+  assert.equal(run("managerRestart.state"), "pending");
+  deadlines[1]();
+  assert.equal(launchers[1].cancelled, true);
+  launchers[1].emit("exit", null, "SIGTERM");
+  assert.match(run("managerRestart.message"), /60 s.*cancelled/);
 });
 
 test("Linux restart requires owning the unit and the exact sudoers grant, then queues a non-blocking restart", async t => {
@@ -1571,6 +1607,8 @@ test("Linux restart requires owning the unit and the exact sudoers grant, then q
   const logs = await run('readServiceLogs("manager")');
   assert.deepEqual(calls.at(-1).slice(0, 3), ['/usr/bin/journalctl', '--unit', 'video-blog-manager.service']);
   assert.equal(logs.files.stdout, 'journalctl -u video-blog-manager.service');
+  const { errorLog } = await run('readServiceLogs("manager", { errorsOnly: true })');
+  assert.match(errorLog, /journalctl -u video-blog-manager.service.*LoadState=loaded/s);
   for (const id of ['cms', 'api', 'web']) {
     const unitLogs = await run(`readServiceLogs("${id}")`);
     assert.deepEqual(calls.at(-1).slice(0, 3), ['/usr/bin/journalctl', '--unit', `video-blog-${id}.service`]);

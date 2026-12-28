@@ -246,6 +246,9 @@ run the one-time upgrade, or pass the full current HEAD ID to `stack pull-update
 An unrelated pull or app launch can proceed while the schema is unconfirmed.
 **Apply schema** targets the current HEAD, even on a locally ahead branch. It
 does not fetch or move Git. An incomplete update must be retried first.
+After confirmation, **Source repository** shows the current step and the
+result below the buttons. If the request times out, check **当前任务** before
+retrying. The upgrade may already be running.
 
 #### Recovering a Windows update
 
@@ -357,10 +360,16 @@ scripts). It loads the code on disk in a separate Node process, checks that
 login stays enabled and compares the host, port and base path. For a changed
 address, update the proxy and restart from the original launcher. On Windows it starts
 `deployment/windows/manager-service.ps1 restart` in a detached, hidden
-PowerShell that outlives the old process. PowerShell checks that the requesting
+non-interactive PowerShell that outlives the old process. PowerShell checks that the requesting
 PID still owns the port, uses the same Node executable, environment and elevation,
 and writes `logs/manager.restart.log`. The Manager log viewer includes the
-launcher output. On macOS, restart a foreground Manager in its terminal.
+launcher output. If the original Manager is still running after 60 seconds,
+it tries to cancel the Windows launcher. **Copy error log** copies the displayed
+failure and recent output from `manager.restart.log` and `manager.err.log`.
+The last timestamped step identifies where the handoff stopped progressing.
+On systemd installations using the journal, the copy includes recent combined
+unit output. Review the text before sharing it, even with credential masking.
+On macOS, restart a foreground Manager in its terminal.
 The other services keep running. The page polls a lightweight
 Manager endpoint for up to 90 seconds, including if the restart acknowledgement
 was lost. A new instance identifier confirms the handoff. Sessions are in
