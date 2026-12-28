@@ -10,6 +10,20 @@ const { conflict, diffEnv, invalid, parseEnvFile, rewriteEnv, versionPattern } =
 
 const etagKey = crypto.randomBytes(32);
 const spoolKeys = ["MEDIA_ROOT", "VIDEO_UPLOAD_ROOT", "SERVICE_CWD"];
+const workerTools = [["FFMPEG_PATH", "ffmpeg"], ["FFPROBE_PATH", "ffprobe"]];
+
+async function isExecutableFile(filename) {
+  try {
+    if (!(await fs.stat(filename)).isFile()) return false;
+    await fs.access(filename, fs.constants.X_OK);
+    return true;
+  } catch (error) {
+    // An unavailable installation directory shouldn't hide later PATH entries.
+    if (["ENOENT", "ENOTDIR", "EACCES", "EPERM", "ELOOP"].includes(error.code)) return false;
+    throw error;
+  }
+}
+
 function etag(source, content, shared) {
   // A plain file hash can be an offline password oracle for a one-key file.
   return crypto.createHmac("sha256", etagKey).update(JSON.stringify([source, shared])).update(content).digest("hex");
@@ -134,15 +148,49 @@ function createEnvManager({ files, processEnv, platform = process.platform, acti
     await checkApiSpool(api, { ...api.shared, ...current }, { ...(shared || api.shared), ...(settings || current) });
   }
 
-  async function workerToolPaths() {
-    // Reuse the redacted API view. Only suggest paths for the operator to
-    // review, never execute a command or resolve it relative to Manager's cwd.
-    const api = await view("api");
-    if (api.source.blocked) throw conflict(api.source.blocked);
+  async function workerToolPaths({ local = false } = {}) {
     const windows = platform === "win32";
     const paths = windows ? path.win32 : path.posix;
+    const directories = new Set((processEnv.PATH || "").split(paths.delimiter)
+      .map(entry => windows ? entry.trim().replace(/^"(.*)"$/, "$1") : entry)
+      .filter(entry => paths.isAbsolute(entry)));
     const result = {};
-    for (const [key, command] of [["FFMPEG_PATH", "ffmpeg"], ["FFPROBE_PATH", "ffprobe"]]) {
+    if (local) {
+      // A service account may have a different PATH from the interactive
+      // shell. Check known install locations without walking the filesystem.
+      if (windows) {
+        const add = (root, suffix) => {
+          if (root && paths.isAbsolute(root)) directories.add(paths.join(root, suffix));
+        };
+        add("C:/", "ffmpeg/bin");
+        add("D:/", "ffmpeg/bin");
+        add(processEnv.ProgramFiles || "C:/Program Files", "ffmpeg/bin");
+        add(processEnv.LOCALAPPDATA, "Microsoft/WinGet/Links");
+        add(processEnv.USERPROFILE, "scoop/apps/ffmpeg/current/bin");
+        add(processEnv.USERPROFILE, "scoop/shims");
+        add(processEnv.ChocolateyInstall || "C:/ProgramData/chocolatey", "bin");
+      } else {
+        for (const dir of ["/usr/local/bin", "/usr/bin", "/opt/homebrew/bin", "/snap/bin"]) directories.add(dir);
+      }
+      // Prefer a matching installation, but keep individual hits if split.
+      for (const dir of directories) {
+        const pair = {};
+        for (const [key, command] of workerTools) {
+          const candidate = paths.join(dir, windows ? command + ".exe" : command);
+          if (!await isExecutableFile(candidate)) continue;
+          pair[key] = candidate;
+          result[key] ||= candidate;
+        }
+        if (pair.FFMPEG_PATH && pair.FFPROBE_PATH) return pair;
+      }
+      return result;
+    }
+
+    // Only combined nodes can access the main site's redacted API view.
+    // Keep its explicit paths and resolve bare commands in PATH order.
+    const api = await view("api");
+    if (api.source.blocked) throw conflict(api.source.blocked);
+    for (const [key, command] of workerTools) {
       const field = api.fields.find(item => item.key === key);
       if (!field?.value || field.inherited) continue;
       if (paths.isAbsolute(field.value)) {
@@ -152,17 +200,9 @@ function createEnvManager({ files, processEnv, platform = process.platform, acti
       const executable = windows ? command + ".exe" : command;
       const value = windows ? field.value.toLowerCase() : field.value;
       if (value !== command && value !== executable) continue;
-      for (const entry of (processEnv.PATH || "").split(paths.delimiter)) {
-        const dir = windows ? entry.replace(/^"(.*)"$/, "$1") : entry;
-        if (!paths.isAbsolute(dir)) continue;
+      for (const dir of directories) {
         const candidate = paths.join(dir, executable);
-        try {
-          if (!(await fs.stat(candidate)).isFile()) continue;
-          await fs.access(candidate, fs.constants.X_OK);
-        } catch {
-          // A missing or inaccessible PATH entry doesn't rule out later ones.
-          continue;
-        }
+        if (!await isExecutableFile(candidate)) continue;
         result[key] = candidate;
         break;
       }

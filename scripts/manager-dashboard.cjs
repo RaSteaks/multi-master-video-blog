@@ -2786,8 +2786,9 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
 
     if (req.method === "GET" && pathname === "/api/env/worker-tools") {
       requireService("worker");
-      requireService("api");
-      sendJson(res, 200, { ok: true, paths: await envManager.workerToolPaths() });
+      const local = url.searchParams.get("source") === "local";
+      if (!local) requireService("api");
+      sendJson(res, 200, { ok: true, paths: await envManager.workerToolPaths({ local }) });
       return;
     }
 

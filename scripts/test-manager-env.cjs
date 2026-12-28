@@ -165,6 +165,28 @@ test("worker tool suggestions use absolute API paths or executable commands on t
   assert.deepEqual(await manager.workerToolPaths(), {});
 });
 
+test("local worker discovery prefers an executable pair without reading API configuration", async t => {
+  const processEnv = {};
+  const { root, manager } = await fixture(t, { processEnv, platform: process.platform, files: {
+    open() { assert.fail("local discovery must not open environment files"); }
+  } });
+  const first = path.join(root, "incomplete");
+  const second = path.join(root, "media tools");
+  const windows = process.platform === "win32";
+  const ffmpeg = windows ? "ffmpeg.exe" : "ffmpeg";
+  const ffprobe = windows ? "ffprobe.exe" : "ffprobe";
+  await fs.mkdir(first);
+  await fs.mkdir(second);
+  await fs.writeFile(path.join(first, ffmpeg), "", { mode: 0o700 });
+  await fs.mkdir(path.join(first, ffprobe));
+  await fs.writeFile(path.join(second, ffmpeg), "", { mode: 0o700 });
+  await fs.writeFile(path.join(second, ffprobe), "", { mode: 0o700 });
+  processEnv.PATH = ["relative", first, windows ? '"' + second + '"' : second].join(path.delimiter);
+  assert.deepEqual(await manager.workerToolPaths({ local: true }), {
+    FFMPEG_PATH: path.join(second, ffmpeg), FFPROBE_PATH: path.join(second, ffprobe)
+  });
+});
+
 test("worker settings validate TLS and paths, hide credentials and preserve the previous file on failure", async t => {
   let busy = true;
   const restarts = [];

@@ -178,6 +178,56 @@ const { startAuthFixture } = require("./helpers/manager-auth-fixture.cjs");
     assert.equal(await fs.readFile(controlledApi, "utf8"), "TRUST_PROXY=false\n");
     assert.doesNotMatch(await source.locator("body").innerText(), /fixture-only-private-diagnostic/);
     console.log("PASS explicit force, asynchronous failure reporting and automatic rollback");
+
+    const windows = process.platform === "win32";
+    const worker = await startAuthFixture({ platform: windows ? "win32" : "darwin", env: { MANAGER_SERVER_ROLE: "worker" } });
+    fixtures.push(worker);
+    const tools = path.resolve(worker.context.__dirname, "../media tools");
+    await fs.mkdir(path.resolve(tools, "../deployment/video-worker"), { recursive: true });
+    await fs.mkdir(tools);
+    const ffmpeg = path.join(tools, windows ? "ffmpeg.exe" : "ffmpeg");
+    const ffprobe = path.join(tools, windows ? "ffprobe.exe" : "ffprobe");
+    for (const file of [ffmpeg, ffprobe]) await fs.writeFile(file, "", { mode: 0o700 });
+    worker.context.process.env.PATH = tools;
+    const page = await browser.newPage({ viewport: { width: 375, height: 812 }, colorScheme: "dark" });
+    const url = worker.url + worker.basePath;
+    const route = "/api/env/worker-tools?source=local";
+    assert.equal((await page.request.get(url + route)).status(), 401);
+    assert.equal((await source.request.get(fixtures[0].url + fixtures[0].basePath + route)).status(), 409);
+    await page.goto(url);
+    await page.locator("#username").fill("admin");
+    await page.locator("#password").fill(worker.password);
+    await page.locator("#password").press("Enter");
+    await page.getByRole("button", { name: "快速配置" }).click();
+    assert.equal((await page.request.get(url + "/api/env/worker-tools")).status(), 409);
+    const discover = page.getByRole("button", { name: "自动查找 FFmpeg 和 FFprobe" });
+    await discover.click();
+    await page.locator("#envMessage").filter({ hasText: "已自动填入 2 项" }).waitFor();
+    assert.equal(await page.locator("#field-FFMPEG_PATH").inputValue(), ffmpeg);
+    assert.equal(await page.locator("#field-FFPROBE_PATH").inputValue(), ffprobe);
+    assert.equal(await page.locator("#envCount").textContent(), "未保存 2 项");
+    const setup = page.locator("#envSetup");
+    assert.ok(await setup.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    await setup.screenshot({ path: path.join(output, engine.name() + "-worker-tools.png") });
+    await page.locator("#envFull").click();
+    await page.locator("#envDiscard").click();
+    await page.locator("#field-FFMPEG_PATH").fill("manual");
+    await page.locator("#field-FFPROBE_PATH").fill("ffprobe.exe");
+    await discover.click();
+    await page.locator("#envMessage").filter({ hasText: "已自动填入 1 项" }).waitFor();
+    assert.equal(await page.locator("#field-FFMPEG_PATH").inputValue(), "manual");
+    assert.equal(await page.locator("#field-FFPROBE_PATH").inputValue(), ffprobe);
+    // Model a Windows installation missing FFprobe, independent of host tools.
+    await page.locator("#envDiscard").click();
+    await page.route(url + route, request => request.fulfill({
+      json: { ok: true, paths: { FFMPEG_PATH: "D:/ffmpeg/bin/ffmpeg.exe" } }
+    }), { times: 1 });
+    await discover.click();
+    await page.locator("#envMessage").filter({ hasText: "请手动填写 FFprobe" }).waitFor();
+    assert.equal(await page.locator("#field-FFMPEG_PATH").inputValue(), "D:/ffmpeg/bin/ffmpeg.exe");
+    assert.equal(await page.locator("#field-FFPROBE_PATH").inputValue(), "");
+    await assert.rejects(fs.access(path.resolve(tools, "../deployment/video-worker/worker.env")), { code: "ENOENT" });
+    console.log("PASS worker-only discovery fills quick and full editor drafts, keeps manual paths and never saves automatically");
   } finally {
     await browser?.close();
     await Promise.all(fixtures.map(fixture => fixture.close()));

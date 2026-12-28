@@ -56,6 +56,8 @@ function envStyles() {
     #envSetup .env-controls [data-error]:empty { display: none; }
     #envSetup .env-footer { border-radius: 0; }
     #envSetup .setup-tools { display: flex; flex-wrap: wrap; gap: 8px; padding: 0 16px 14px; }
+    #envDiscover { margin: 10px 0 0; }
+    #envSetup #envDiscover { margin: 0 0 12px; }
     @media (max-width: 740px) {
       #envCenter > summary span { display: block; margin: 4px 0 0 16px; }
       .env-row, .env-version { grid-template-columns: minmax(0, 1fr); }
@@ -94,6 +96,7 @@ function envSection(role = "primary", platform = process.platform) {
         <div class="env-info">
           <p id="envPath"></p><p id="envSource" class="field-help"></p>
           <p id="envBlock" class="notice" data-tone="warn" hidden></p>
+          ${role === "primary" ? "" : '<button type="button" class="button" id="envDiscover" hidden>自动查找 FFmpeg 和 FFprobe</button>'}
           <p id="envMessage" class="notice" role="status" data-tone="warn">配置组件未加载，请刷新页面并确认 Manager 已更新并重启。</p>
         </div>
         <div id="envFields"></div>
@@ -157,7 +160,11 @@ function mountEnvironment(convertUnits) {
     el("Reload").disabled = loading;
     el("File").disabled = loading;
     el("Search").disabled = loading || !data;
-    if (setup) el("SetupReload").disabled = loading;
+    if (setup) {
+      el("SetupReload").disabled = loading;
+      el("Discover").hidden = data?.source.file !== "worker" || fields.hidden;
+      el("Discover").disabled = loading || Boolean(data?.source.blocked);
+    }
     if (el("Tools")) el("Tools").disabled = loading || !data || Boolean(data.source.blocked);
     for (const button of views) button.disabled = loading || !data;
     fields.inert = loading;
@@ -386,7 +393,7 @@ function mountEnvironment(convertUnits) {
     fields.hidden = el("Search").hidden = name !== "fields";
     el("Raw").hidden = name !== "raw";
     el("History").hidden = name !== "history";
-    if (name !== "history") return;
+    if (name !== "history") return sync();
     const history = el("History");
     history.replaceChildren();
     loading = true;
@@ -525,18 +532,24 @@ function mountEnvironment(convertUnits) {
       else if (changes.size) notify("尚未保存，重新打开快速配置可继续填写。");
     };
   }
-  if (el("Tools")) el("Tools").onclick = async () => {
-    const signal = setupRequests.signal;
+  async function fillWorkerTools(local) {
+    const signal = setupRequests?.signal;
+    const timeout = AbortSignal.timeout(10000);
     loading = true;
     sync();
+    note(local ? "正在节点服务器上查找 FFmpeg 和 FFprobe…" : "正在读取主站工具路径…");
     try {
-      const { paths } = await request("/worker-tools", undefined, signal);
-      if (!setup.open) return;
+      const route = local ? "/worker-tools?source=local" : "/worker-tools";
+      const { paths } = await request(route, undefined, signal ? AbortSignal.any([signal, timeout]) : timeout);
+      if (signal?.aborted) return;
       let filled = 0;
       const missing = [];
       for (const [key, name] of [["FFMPEG_PATH", "FFmpeg"], ["FFPROBE_PATH", "FFprobe"]]) {
         const input = document.getElementById("field-" + key);
-        if (!input || input.disabled || input.type !== "text" || input.value) continue;
+        if (!input || input.disabled || input.type !== "text") continue;
+        const value = input.value.trim().toLowerCase();
+        const command = name.toLowerCase();
+        if (value && !(local && (value === command || value === command + ".exe"))) continue;
         if (!paths[key]) {
           missing.push(name);
           continue;
@@ -545,14 +558,21 @@ function mountEnvironment(convertUnits) {
         input.dispatchEvent(new Event("input"));
         filled++;
       }
-      const result = filled ? "已从主站补全 " + filled + " 项。" : "";
+      const prefix = local ? "已自动填入 " : "已从主站补全 ";
+      const result = filled ? prefix + filled + " 项。" : "";
       if (missing.length) note(result + "请手动填写 " + missing.join("、") + " 的绝对路径。");
       else note(result || "没有需要补全的空项。", "ok");
     } catch (error) {
-      if (!signal.aborted) note("无法读取主站工具路径。" + error.message, "bad");
+      if (!signal?.aborted) note((local ? "查找工具失败。" : "无法读取主站工具路径。") + error.message, "bad");
     }
-    finally { loading = false; sync(); }
-  };
+    finally {
+      if (signal?.aborted) note();
+      loading = false;
+      sync();
+    }
+  }
+  if (setup) el("Discover").onclick = () => fillWorkerTools(true);
+  if (el("Tools")) el("Tools").onclick = () => fillWorkerTools(false);
   center.ontoggle = () => {
     if (!center.open) hideWorkerToken();
     else if (!data && !loading) load();
