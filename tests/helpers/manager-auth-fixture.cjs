@@ -4,12 +4,15 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { createRequire } = require("node:module");
 
-async function startAuthFixture({ port = 0, basePath = "/manager", password = "fixture-password-only", root: givenRoot, env = {}, platform, workerExecute } = {}) {
+async function startAuthFixture({ port = 0, basePath = "/manager", password = "fixture-password-only", root: givenRoot, env = {}, platform, workerExecute, readUnit } = {}) {
   // A caller-provided root (for example a Git checkout) stays owned by the caller.
   const root = givenRoot || await fs.mkdtemp(path.join(os.tmpdir(), "manager-auth-test-"));
   const sourcePath = path.resolve(__dirname, "../../scripts/manager-dashboard.cjs");
   const context = vm.createContext({ require: name => name === "./manager-config.cjs"
       ? { createConfigTransfer: dir => require("../../scripts/manager-config.cjs").createConfigTransfer(dir, path.join(dir, "systemd")) }
+      : name === "./manager-env-files.cjs" && readUnit
+        ? { ...require("../../scripts/manager-env-files.cjs"), createEnvFiles: options =>
+          require("../../scripts/manager-env-files.cjs").createEnvFiles({ ...options, systemd: true, container: false, readUnit }) }
       : name === "./manager-startup.cjs" && workerExecute
         ? { windowsStartup: (...args) => require("../../scripts/manager-startup.cjs").windowsStartup(...args, workerExecute) }
       : name === "./manager-worker.cjs" && workerExecute

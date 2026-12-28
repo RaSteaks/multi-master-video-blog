@@ -333,6 +333,119 @@ test("only fixed regular files can be edited, including when the target changes 
   assert.deepEqual(await fs.readdir(path.dirname(filename)), [".env"]);
 });
 
+test("Linux checkout units read service files relative to Manager and apply API changes to the same file", async t => {
+  const unit = { LoadState: "loaded", User: "admin", EnvironmentFiles: "" };
+  const restarted = [];
+  const { root, filename, manager } = await fixture(t, {
+    platform: "linux", readUnit: async () => unit,
+    helper: async () => assert.fail("project files must not use the privileged writer"),
+    activity: async token => {
+      assert.equal(token, "fixture-secret");
+      return { active: 0, pending: 0, writes: 0 };
+    },
+    restart: async service => restarted.push(service)
+  });
+  unit.WorkingDirectory = root;
+  await fs.writeFile(path.join(root, ".env"), "MANAGER_PORT=8071\n");
+  await fs.writeFile(filename, "export PORT=8060\nUPLOAD_API_TOKEN=fixture-secret\n");
+  await fs.mkdir(path.join(root, "apps/cms/directus"), { recursive: true });
+  await fs.writeFile(path.join(root, "apps/cms/directus/.env"), "PORT=8055\n");
+  await fs.mkdir(path.join(root, "apps/web"));
+  await fs.writeFile(path.join(root, "apps/web/.env"), "SITE_TITLE=base\n");
+  assert.equal((await manager.view("manager")).source.path, ".env");
+  assert.equal((await manager.view("cms")).source.path, "apps/cms/directus/.env");
+  assert.equal((await manager.view("web")).source.path, "apps/web/.env");
+  await fs.writeFile(path.join(root, "apps/web/.env.local"), "SITE_TITLE=local\n");
+  assert.equal((await manager.view("web")).source.path, "apps/web/.env.local");
+  unit.WorkingDirectory = path.dirname(filename);
+  const api = await manager.view("api");
+  assert.equal(api.source.path, "apps/api/.env");
+  assert.equal(api.source.blocked, undefined);
+  assert.equal(api.fields.find(field => field.key === "PORT").value, "8060");
+  assert.doesNotMatch(JSON.stringify(api), /fixture-secret/);
+  const payload = { file: "api", etag: api.etag, apply: true, changes: { VIDEO_WORKER_ORIGINS: "https://worker.example:8443" } };
+  await (await manager.prepare(payload, true)).commit();
+  assert.deepEqual(restarted, ["api"]);
+  assert.equal(parseEnv(await fs.readFile(filename, "utf8")).VIDEO_WORKER_ORIGINS, payload.changes.VIDEO_WORKER_ORIGINS);
+  assert.equal(await fs.readFile(path.join(root, ".env"), "utf8"), "MANAGER_PORT=8071\n");
+  assert.equal((await manager.history("api")).length, 1);
+});
+
+test("Linux project paths respect explicit unit files, overrides, linked files and unconfirmed checkouts", async t => {
+  const unit = { LoadState: "loaded", User: "admin" };
+  const { root, filename, manager } = await fixture(t, {
+    platform: "linux", readUnit: async () => unit,
+    helper: async () => assert.fail("do not invoke the external writer")
+  });
+  unit.WorkingDirectory = root;
+  unit.EnvironmentFiles = filename + " (ignore_errors=no)";
+  await fs.writeFile(filename, "PORT=8069\n");
+  const view = await manager.view("api");
+  assert.equal(view.source.path, "apps/api/.env");
+  assert.equal(view.source.blocked, undefined);
+  unit.EnvironmentFiles += " /custom/override.env (ignore_errors=no)";
+  assert.ok((await manager.view("api")).source.blocked);
+  const edit = { file: "api", etag: view.etag, changes: { PORT: "8071" } };
+  await assert.rejects(manager.prepare(edit, true), { statusCode: 409 });
+  unit.EnvironmentFiles = "";
+  await assert.rejects(manager.prepare(edit, true), { statusCode: 409 });
+  unit.WorkingDirectory = path.dirname(root);
+  const other = await manager.view("api");
+  assert.match(other.raw, /PORT=8069/);
+  assert.ok(other.source.blocked);
+  await assert.rejects(manager.prepare({ ...edit, etag: other.etag }, true), { statusCode: 409 });
+  unit.WorkingDirectory = root;
+  unit.User = "root";
+  assert.ok((await manager.view("api")).source.blocked);
+  unit.User = "admin";
+  await fs.rename(filename, path.join(root, ".env"));
+  await fs.symlink(path.join(root, ".env"), filename);
+  const linked = await manager.view("api");
+  assert.ok(linked.source.blocked);
+  assert.equal(linked.raw, "");
+});
+
+test("Linux project dotenv respects injected resources and remains inspectable without systemctl", async t => {
+  const unit = { LoadState: "loaded", User: "admin", EnvironmentFiles: "/etc/video-blog/resources.env" };
+  let unavailable = false;
+  const { manager, files, root, filename } = await fixture(t, {
+    platform: "linux", readUnit: async () => {
+      if (unavailable) throw new Error("systemctl unavailable");
+      return unit;
+    },
+    helper: async file => {
+      assert.equal(file, "resources");
+      return { content: "FFMPEG_THREADS=3\n" };
+    }
+  });
+  unit.WorkingDirectory = root;
+  await fs.writeFile(filename, "FFMPEG_THREADS=2\nPORT=8060\nUPLOAD_API_TOKEN=fixture-secret\n");
+  const api = await manager.view("api");
+  assert.equal(api.source.path, "apps/api/.env");
+  assert.equal(api.fields.find(field => field.key === "FFMPEG_THREADS").inherited, true);
+  await assert.rejects(manager.prepare({ file: "api", etag: api.etag, changes: { FFMPEG_THREADS: "5" } }), /覆盖/);
+  unavailable = true;
+  const view = await manager.view("api");
+  assert.ok(view.source.blocked);
+  assert.match(view.raw, /PORT=8060/);
+  assert.doesNotMatch(JSON.stringify(view), /fixture-secret/);
+  assert.equal((await files.open("api")).parsed, undefined);
+});
+
+test("Linux worker project settings require the worker launcher flag or explicit EnvironmentFile", async t => {
+  const unit = { LoadState: "loaded", User: "admin", ExecStart: "node apps/api/src/server.cjs --video-worker --managed" };
+  const { manager, root } = await fixture(t, { platform: "linux", readUnit: async () => unit });
+  unit.WorkingDirectory = root;
+  await fs.mkdir(path.join(root, "deployment/video-worker"), { recursive: true });
+  await fs.writeFile(path.join(root, "deployment/video-worker/worker.env"), "VIDEO_WORKER_PORT=8064\n");
+  assert.ok((await manager.view("worker")).source.blocked);
+  unit.ExecStart += " --worker-config";
+  const worker = await manager.view("worker");
+  assert.equal(worker.source.path, "deployment/video-worker/worker.env");
+  assert.equal(worker.source.blocked, undefined);
+  assert.equal(worker.fields.find(field => field.key === "VIDEO_WORKER_PORT").value, "8064");
+});
+
 test("systemd follows the actual ordered files and only the units consuming resources", async t => {
   const units = {
     cms: "/etc/video-blog/resources.env (ignore_errors=no) /etc/video-blog/cms.env (ignore_errors=no)",
@@ -449,6 +562,10 @@ test("the Web build must load the same files in the same order as the runtime", 
   assert.equal(checks, 0);
   build = runtime;
   assert.equal(await session.context.checkEnvBuild(source), true);
+  const root = path.resolve(session.context.__dirname, "..");
+  session.context.readUnit = async () => ({ LoadState: "loaded", User: "admin", WorkingDirectory: root,
+    ExecStart: "node scripts/run-service.cjs web", EnvironmentFiles: "" });
+  assert.equal(await session.context.checkEnvBuild({ project: true, path: "apps/web/.env.local" }), true);
   const calls = [];
   session.context.handleAction = async (service, verb) => calls.push([service, verb]);
   session.context.buildSystemdWeb = async () => calls.push(["web", "build"]);

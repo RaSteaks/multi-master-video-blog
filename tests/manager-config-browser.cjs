@@ -163,6 +163,29 @@ async function show(page, name) {
     await center.screenshot({ path: path.join(output, engine.name() + "-worker-origins.png") });
     console.log("PASS Manager saves multiple allowed processing origins without storing a node token in api.env");
 
+    // Linux services launched from a checkout may have no EnvironmentFile.
+    const apiUnit = { LoadState: "loaded", User: "admin", EnvironmentFiles: "" };
+    const linux = await startAuthFixture({ platform: "linux", readUnit: async () => apiUnit });
+    fixtures.push(linux);
+    apiUnit.WorkingDirectory = path.resolve(linux.context.__dirname, "..");
+    const apiFolder = path.join(apiUnit.WorkingDirectory, "apps/api");
+    await fs.mkdir(apiFolder, { recursive: true });
+    await fs.writeFile(path.join(apiFolder, ".env"), "VIDEO_WORKER_ORIGINS=https://node.example:8443\n");
+    const checkout = await browser.newPage();
+    await checkout.goto(linux.url + linux.basePath);
+    await checkout.locator("#username").fill("admin");
+    await checkout.locator("#password").fill(linux.password);
+    await checkout.locator("#password").press("Enter");
+    await show(checkout, "env");
+    await checkout.locator("#envPath").filter({ hasText: "apps/api/.env" }).waitFor();
+    await checkout.locator("#envSearch").fill("VIDEO_WORKER_ORIGINS");
+    const origins = checkout.locator("#field-VIDEO_WORKER_ORIGINS");
+    assert.equal(await origins.inputValue(), "https://node.example:8443");
+    assert.ok(await origins.isEnabled());
+    await checkout.locator("#envCenter").screenshot({ path: path.join(output, engine.name() + "-linux-project.png") });
+    await checkout.close();
+    console.log("PASS Linux checkout displays editable API settings without a systemd EnvironmentFile");
+
     // Exercise real admission, journal polling, and recovery without launching
     // services. No upload token is configured, so activity is unknown.
     const controlled = fixtures[0];

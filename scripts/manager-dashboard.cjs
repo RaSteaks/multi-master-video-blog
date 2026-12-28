@@ -9,7 +9,7 @@ const crypto = require("node:crypto");
 const { createManagerAuth } = require("./manager-auth.cjs");
 const { loginHtml } = require("./manager-login.cjs");
 const { createEnvManager } = require("./manager-env.cjs");
-const { createEnvFiles, environmentFiles } = require("./manager-env-files.cjs");
+const { createEnvFiles, environmentFiles, projectEnv, projectUnit } = require("./manager-env-files.cjs");
 const { createWorkerManager } = require("./manager-worker.cjs");
 const { workerSection, workerStyles, workerScript } = require("./manager-worker-ui.cjs");
 const { windowsStartup } = require("./manager-startup.cjs");
@@ -62,7 +62,7 @@ const WEB_MODE_ENV_KEY = "MANAGER_WEB_MODE";
 // systemd injects API credentials independently of the Manager's checkout.
 // Only write a configured file that the actual service unit consumes.
 const API_ENV_LABEL = systemd ? managerEnv("API_ENV_FILE", "/etc/video-blog/api.env") : "apps/api/.env";
-const API_ENV_PATH = path.resolve(ROOT, API_ENV_LABEL);
+const defaultTokenFile = { label: API_ENV_LABEL, systemd };
 const UPLOAD_TOKEN_PLACEHOLDERS = new Set([
   "__REPLACE_WITH_RANDOM_UPLOAD_TOKEN__",
   "__REPLACE_WITH_RANDOM_ARTICLE_TOKEN__"
@@ -410,28 +410,39 @@ function maskedToken(token) {
   return `•••••••• · ${fingerprint}`;
 }
 
-function apiUsesTokenFile(unit) {
-  // systemctl show lists EnvironmentFiles in load order. Later files can
-  // override earlier assignments, so require our file to be the last one.
-  const last = environmentFiles(unit).at(-1);
-  return unit.LoadState === "loaded" && last === API_ENV_PATH;
+async function apiTokenFile(unit) {
+  if (unit.LoadState !== "loaded") return null;
+  const files = environmentFiles(unit);
+  const project = projectEnv(ROOT, "api", files);
+  // Reuse the editor's allowlist and link checks. A configured external
+  // credential file still has to be the unit's final EnvironmentFile.
+  if (project && (!managerEnv("API_ENV_FILE") || path.resolve(ROOT, API_ENV_LABEL) === configTransfer.target(project.slot))) {
+    if (!projectUnit(ROOT, "api", unit)) return null;
+    // Invalid or inaccessible files disable credential edits without affecting service health.
+    const stat = await configTransfer.inspect(project.slot).catch(() => null);
+    if (!stat) return null;
+    return { label: project.slot, systemd: Boolean(project.unitFile) };
+  }
+  return files.at(-1) === path.resolve(ROOT, API_ENV_LABEL) ? defaultTokenFile : null;
 }
 
-function tokenFileBlockReason(unitMatches) {
-  if (systemd && !unitMatches) return "Cannot confirm the API unit's final EnvironmentFile. Check API_ENV_FILE and the service unit.";
+function tokenFileBlockReason(file) {
+  if (systemd && !file) return "Cannot confirm the API unit's final EnvironmentFile. Check API_ENV_FILE and the service unit.";
   if (!systemd && (process.env.UPLOAD_API_TOKEN !== undefined || process.env.ARTICLE_API_TOKEN !== undefined)) {
     return "The API inherits publishing credentials from the process environment. Update them at their source.";
   }
-  const stat = fs.lstatSync(API_ENV_PATH, { throwIfNoEntry: false });
+  const filename = path.resolve(ROOT, file.label);
+  const stat = fs.lstatSync(filename, { throwIfNoEntry: false });
   if (!stat && !systemd) return "";
   if (!stat?.isFile()) return "The API environment file is missing or is not a regular file.";
-  fs.accessSync(API_ENV_PATH, fs.constants.R_OK | fs.constants.W_OK);
-  fs.accessSync(path.dirname(API_ENV_PATH), fs.constants.W_OK);
+  fs.accessSync(filename, fs.constants.R_OK | fs.constants.W_OK);
+  fs.accessSync(path.dirname(filename), fs.constants.W_OK);
   return "";
 }
 
-function readPublishingTokens(updates = {}) {
-  const saved = fs.existsSync(API_ENV_PATH) ? require("node:util").parseEnv(fs.readFileSync(API_ENV_PATH, "utf8")) : {};
+function readPublishingTokens(file, updates = {}) {
+  const filename = path.resolve(ROOT, file.label);
+  const saved = fs.existsSync(filename) ? require("node:util").parseEnv(fs.readFileSync(filename, "utf8")) : {};
   return publishingTokens({ ...saved, ...updates });
 }
 
@@ -443,18 +454,19 @@ function publishingTokens(env) {
   return { upload, article: inherited ? upload : configuredToken(env.ARTICLE_API_TOKEN), inherited };
 }
 
-function uploadTokenStatus(unitMatches) {
+function uploadTokenStatus(file = systemd ? null : defaultTokenFile) {
+  const label = file?.label || API_ENV_LABEL;
   let tokens;
   try {
-    const blocked = tokenFileBlockReason(unitMatches);
-    if (blocked) return { path: API_ENV_LABEL, blocked, tokens: [] };
-    tokens = readPublishingTokens();
+    const blocked = tokenFileBlockReason(file);
+    if (blocked) return { path: label, blocked, tokens: [] };
+    tokens = readPublishingTokens(file);
   } catch (error) {
-    return { path: API_ENV_LABEL, blocked: "Cannot manage this configuration file: " + error.message, tokens: [] };
+    return { path: label, blocked: "Cannot manage this configuration file: " + error.message, tokens: [] };
   }
 
   return {
-    path: API_ENV_LABEL,
+    path: label,
     tokens: [
       {
         id: "upload",
@@ -1091,9 +1103,12 @@ async function getSystemdStatus(service, database) {
     kind: service.kind, serviceName: service.serviceName, openUrl: service.openUrl,
     port: service.port, running: false, healthy: false };
   try {
-    const properties = "LoadState,ActiveState,SubState,MainPID" + (service.id === "api" ? ",EnvironmentFiles" : "");
+    const properties = "LoadState,ActiveState,SubState,MainPID" + (service.id === "api" ? ",EnvironmentFiles,User,WorkingDirectory" : "");
     const state = await readUnit(service.serviceName, service.id === "web" ? properties + ",ExecStart,User" : properties);
-    if (service.id === "api") status.tokenFileMatches = apiUsesTokenFile(state);
+    if (service.id === "api") {
+      status.tokenFile = await apiTokenFile(state);
+      status.tokenFileMatches = Boolean(status.tokenFile);
+    }
     status.unitState = state.LoadState === "loaded" ? state.ActiveState : state.LoadState;
     status.subState = state.SubState;
     status.pids = Number(state.MainPID) > 0 ? [Number(state.MainPID)] : [];
@@ -1148,7 +1163,10 @@ async function checkEnvBuild(source) {
     const build = await readUnit(WEB_BUILD_UNIT, "EnvironmentFiles");
     const runtimeFiles = environmentFiles(web);
     const buildFiles = environmentFiles(build);
-    if (mode !== "production" || !runtimeFiles.includes(source.path) || runtimeFiles.length !== buildFiles.length ||
+    const usesSource = source.project
+      ? projectUnit(ROOT, "web", web) && projectEnv(ROOT, "web", runtimeFiles)?.slot === source.path
+      : runtimeFiles.includes(source.path);
+    if (mode !== "production" || !usesSource || runtimeFiles.length !== buildFiles.length ||
         runtimeFiles.some((file, index) => file !== buildFiles[index])) throw conflict(WEB_MODE_SETUP);
     await checkWebBuildUnit(web);
     return true;
@@ -1516,7 +1534,7 @@ async function allStatus() {
     manager: { ...managerStatus(), ...runtime },
     services: serviceStatuses,
     database,
-    uploadTokens: serverRole === "worker" ? null : uploadTokenStatus(serviceStatuses.find(service => service.id === "api")?.tokenFileMatches),
+    uploadTokens: serverRole === "worker" ? null : uploadTokenStatus(api?.tokenFile),
     operation: await operationJournal.read()
   };
 }
@@ -1681,12 +1699,13 @@ async function handleUploadTokenChange(payload) {
   // Recheck under the operation lock. A page may have been open during a
   // deployment that changed the service's environment file.
   const api = serviceMap.get("api");
-  const matches = systemd && apiUsesTokenFile(await readUnit(api.serviceName, "LoadState,EnvironmentFiles"));
-  const blocked = tokenFileBlockReason(matches);
+  const file = systemd ? await apiTokenFile(await readUnit(api.serviceName, "LoadState,EnvironmentFiles,User,WorkingDirectory"))
+    : defaultTokenFile;
+  const blocked = tokenFileBlockReason(file);
   if (blocked) throw Object.assign(new Error(blocked), { statusCode: 409 });
   // Verify the intended settings, not whatever the file happens to contain after
   // the write. An empty article setting would silently inherit a rotated token.
-  const tokens = readPublishingTokens(updates);
+  const tokens = readPublishingTokens(file, updates);
   if (payload.articleUsesUploadToken !== undefined && payload.articleUsesUploadToken !== tokens.inherited) {
     const message = tokens.inherited
       ? "Enter a separate article token or enable token sharing."
@@ -1697,7 +1716,7 @@ async function handleUploadTokenChange(payload) {
     throw Object.assign(new Error("Enter at least one new token or enable token sharing."), { statusCode: 400 });
   }
   await requireAppLaunch();
-  setEnvValues(API_ENV_PATH, updates, systemd);
+  setEnvValues(path.resolve(ROOT, file.label), updates, file.systemd);
   try {
     await handleAction("api", "restart");
   } catch (error) {
@@ -1711,7 +1730,7 @@ async function handleUploadTokenChange(payload) {
     restartOk: true,
     verified: true,
     message: "Token settings saved. Upload API restarted and publishing credentials verified.",
-    uploadTokens: uploadTokenStatus(matches)
+    uploadTokens: uploadTokenStatus(file)
   };
 }
 

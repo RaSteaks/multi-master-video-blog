@@ -36,27 +36,34 @@ function masked(field, parsed) {
     /:\/\/[^/\s]*@|[?&][^?&=]*=/.test(parsed.values.get(field.key) || "");
 }
 
+// systemd injects resources before the launcher reads dotenv. A subsequent
+// EnvironmentFile instead overrides those shared values in the unit itself.
+function withResources(source, settings, shared) {
+  return source.project && !source.unitFile ? { ...settings, ...shared } : { ...shared, ...settings };
+}
+
 function describe(source, parsed, processEnv, shared) {
   if (!parsed) return { source, fields: [], raw: "" };
-  const defaults = profileDefaults(parsed.values.get("RESOURCE_PROFILE") ?? shared.RESOURCE_PROFILE);
-  const inputDimension = parsed.values.get("ASSETS_TRANSFORM_IMAGE_MAX_DIMENSION") || shared.ASSETS_TRANSFORM_IMAGE_MAX_DIMENSION;
+  const effective = withResources(source, Object.fromEntries(parsed.values), shared);
+  const defaults = profileDefaults(effective.RESOURCE_PROFILE);
+  const inputDimension = effective.ASSETS_TRANSFORM_IMAGE_MAX_DIMENSION;
   if (/^\d+$/.test(inputDimension)) defaults.ASSETS_TRANSFORM_IMAGE_MAX_OUTPUT_DIMENSION = inputDimension;
-  const entries = new Map(catalog[source.file].filter(field => !field.systemOnly || source.systemd || parsed.values.has(field.key))
+  const entries = new Map(catalog[source.file].filter(field => !field.systemOnly || parsed.systemd || parsed.values.has(field.key))
     .map(field => [field.key, field]));
   const fields = [...new Set([...entries.keys(), ...parsed.values.keys()])].map(key => {
     const field = entries.get(key);
     const value = parsed.values.get(key);
-    const inherited = !source.systemd && Object.hasOwn(processEnv, key);
+    const inherited = !parsed.systemd && Object.hasOwn(source.project ? shared : processEnv, key);
     const details = field || { key, group: "未托管 / Unmanaged", label: "原始字符串，当前值已隐藏 / Custom setting", type: "string", clearable: true, unmanaged: true };
     const data = { ...details, inherited, present: value !== undefined };
-    if (field?.systemOnly && !source.systemd) data.readOnly = true;
+    if (field?.systemOnly && !parsed.systemd) data.readOnly = true;
     if (field && Object.hasOwn(defaults, key)) data.default = defaults[key];
     // Only show shared defaults for the explicitly public resource controls.
     if (field && Object.hasOwn(shared, key) && catalog.resources.some(item => item.key === key) &&
         (/^\d+$/.test(shared[key]) || field.choices?.includes(shared[key]) ||
           (field.type === "boolean" && ["true", "false"].includes(shared[key])))) {
       data.default = shared[key];
-      data.shared = true;
+      data.shared = !inherited;
     }
     if (masked(field, parsed)) return { ...data, secret: { set: Boolean(value), hint: value ? "•••" : "未设置" } };
     return { ...data, value };
@@ -97,8 +104,8 @@ async function mediaActivity(token, request = fetch) {
 
 function createEnvManager({ files, processEnv, platform = process.platform, activity = mediaActivity, checkBuild, restart, appLaunchBlockReason,
   workerIdle, checkWorkerSettings, apiStopped }) {
-  async function read(file) {
-    const current = await files.open(file);
+  async function read(file, options) {
+    const current = await files.open(file, options);
     current.shared = {};
     if (current.source.shared && current.parsed) {
       const resources = await files.open("resources");
@@ -109,7 +116,7 @@ function createEnvManager({ files, processEnv, platform = process.platform, acti
   }
 
   async function view(file) {
-    const current = await read(file);
+    const current = await read(file, { inspectProject: true });
     return describe(current.source, current.parsed, processEnv, current.shared);
   }
 
@@ -140,12 +147,13 @@ function createEnvManager({ files, processEnv, platform = process.platform, acti
     if (!changes.size) return;
     const api = await read("api");
     if (api.source.loader === "Docker Compose") return;
-    const settings = changes.get(api.source.systemd ? "systemd/api.env" : "apps/api/.env");
+    const settings = changes.get(api.source.systemd && !api.source.project ? "systemd/api.env" : "apps/api/.env");
     const shared = api.source.shared && changes.get("systemd/resources.env");
     if (!settings && !shared) return;
     if (!api.parsed) throw conflict("无法核对 API 实际使用的续传目录。");
     const current = Object.fromEntries(api.parsed.values);
-    await checkApiSpool(api, { ...api.shared, ...current }, { ...(shared || api.shared), ...(settings || current) });
+    await checkApiSpool(api, withResources(api.source, current, api.shared),
+      withResources(api.source, settings || current, shared || api.shared));
   }
 
   async function workerToolPaths({ local = false } = {}) {
@@ -242,18 +250,19 @@ function createEnvManager({ files, processEnv, platform = process.platform, acti
       }
       content = rewriteEnv(parsed, changes);
     }
-    const next = parseEnvFile(content, source.systemd, file);
+    const next = parseEnvFile(content, parsed.systemd, file);
     if (next.duplicates.length) throw invalid("目标版本存在重复变量。");
     const diff = diffEnv(parsed.values, next.values, key => masked(fields.get(key), parsed) || masked(fields.get(key), next));
     const keys = diff.map(change => change.key);
     if (!keys.length) throw invalid("没有需要保存的改动。");
-    if (!source.systemd && keys.some(key => Object.hasOwn(processEnv, key))) throw conflict("进程环境已覆盖所选变量，请在注入来源修改。");
-    if (keys.some(key => fields.get(key)?.readOnly || (fields.get(key)?.systemOnly && !source.systemd))) {
+    const inherited = source.project ? current.shared : processEnv;
+    if (!parsed.systemd && keys.some(key => Object.hasOwn(inherited, key))) throw conflict("进程环境已覆盖所选变量，请在注入来源修改。");
+    if (keys.some(key => fields.get(key)?.readOnly || (fields.get(key)?.systemOnly && !parsed.systemd))) {
       throw invalid("所选变量由启动器管理，不能在此文件修改。");
     }
     // Local launchers merge inherited variables last. A required sibling
     // setting (e.g. the DB host) may be injected instead of present on disk.
-    const effective = source.systemd ? next.values : new Map([...next.values, ...Object.entries(processEnv)]);
+    const effective = parsed.systemd ? next.values : new Map([...next.values, ...Object.entries(inherited)]);
     validate(file, effective, file === "worker" ? [...fields.keys()] : keys, current.shared);
     if (file === "worker") await checkWorkerSettings?.(effective);
     const action = impact(file, keys, source.consumers);
@@ -310,7 +319,8 @@ function createEnvManager({ files, processEnv, platform = process.platform, acti
       if (!api.parsed) throw conflict("无法核对 API 实际使用的续传目录。");
       const effectiveApi = values => {
         const settings = Object.fromEntries(values);
-        return file === "resources" ? { ...settings, ...Object.fromEntries(api.parsed.values) } : { ...current.shared, ...settings };
+        return file === "resources" ? withResources(api.source, Object.fromEntries(api.parsed.values), settings)
+          : withResources(api.source, settings, current.shared);
       };
       movedSpool = await checkApiSpool(api, effectiveApi(parsed.values), effectiveApi(next.values));
     }
@@ -324,8 +334,9 @@ function createEnvManager({ files, processEnv, platform = process.platform, acti
     }
     if (!manual && action.services.includes("api") && (!saving || apply)) {
       api = file === "api" ? current : await read("api");
+      const settings = withResources(api.source, Object.fromEntries(api.parsed?.values || []), api.shared);
       token = !api.source.systemd && Object.hasOwn(processEnv, "UPLOAD_API_TOKEN")
-        ? processEnv.UPLOAD_API_TOKEN : api.parsed?.values.get("UPLOAD_API_TOKEN") ?? api.shared.UPLOAD_API_TOKEN;
+        ? processEnv.UPLOAD_API_TOKEN : settings.UPLOAD_API_TOKEN;
       jobs = await activityNow();
       if (apply && busy(jobs) && !payload.force) {
         throw conflict("API 忙碌或无法确认写入状态。请重新预览，等待完成或明确选择仍要应用。");
@@ -374,10 +385,14 @@ function createEnvManager({ files, processEnv, platform = process.platform, acti
       return { message: "已保存并应用，健康检查通过。" + audit };
     }
     function serviceValues(service, version) {
-      if (file === service) return new Map([...Object.entries(current.shared), ...version.values]);
+      const values = Object.fromEntries(version.values);
+      if (file === service) return new Map(Object.entries(withResources(source, values, current.shared)));
       if (file !== "resources") return;
       const overrides = service === "cms" ? cms : api;
-      if (service !== "web" && overrides?.parsed) return new Map([...version.values, ...overrides.parsed.values]);
+      if (service !== "web" && overrides?.parsed) {
+        const settings = Object.fromEntries(overrides.parsed.values);
+        return new Map(Object.entries(withResources(overrides.source, settings, values)));
+      }
     }
     return { preview, commit };
   }
