@@ -4817,6 +4817,25 @@ body:has(main[data-route-status]) .create-menu {
   min-height: 40px;
 }
 
+.player-audio-picker {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  padding-inline: 6px;
+  min-height: 36px;
+  color: inherit;
+  font-size: .8rem;
+  white-space: nowrap;
+}
+.player-audio-picker select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  opacity: 0;
+  cursor: pointer;
+}
+.player-audio-picker:focus-within { outline: 2px solid currentColor; border-radius: 4px; }
+
 .player-bar-start,
 .player-bar-end {
   display: flex;

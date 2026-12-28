@@ -4,12 +4,13 @@ const fsp = require("node:fs/promises");
 const http = require("node:http");
 const https = require("node:https");
 const path = require("node:path");
-const { pipeline } = require("node:stream/promises");
-const { lockSpool } = require("./video-spool.cjs");
+const { MESSAGING, appendEvent, createTaskFeed } = require("./video-task-events.cjs");
+const { lockSpool, saveJournal } = require("./video-spool.cjs");
+const { startTunnel, tunnelAddress } = require("./video-worker-tunnel.cjs");
 const { openDirectInbox } = require("./video-direct-worker.cjs");
 const { runningBuild } = require("./video-worker-build.cjs");
 const { PROTOCOL, DELIVERY, WORKER_FEATURES, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative,
-  BATCH_LIMIT, streamFiles, receiveFiles } = require("./video-worker-protocol.cjs");
+  BATCH_LIMIT, sendWorkerFiles, receiveFiles } = require("./video-worker-protocol.cjs");
 
 // The worker token never leaves the node during code pairing. Issue a
 // separate bearer per primary. Its random identifier and MAC survive a
@@ -94,10 +95,12 @@ async function collectOutputs(job, prepared, sha256File, maxBytes) {
   return { ...prepared, outputs };
 }
 
-/** Relay jobs are disposable. Direct jobs retain their originals in a
+/** Resumable relays are leased. Direct jobs retain their originals in a
  * separate inbox until the primary acknowledges the complete delivery. */
 async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, sha256File, managerRoot, now = Date.now }) {
   const root = env.MEDIA_ROOT;
+  const address = tunnelAddress(env);
+  let tunnel;
   const tls = Boolean(env.VIDEO_WORKER_TLS_CERT || env.VIDEO_WORKER_TLS_KEY);
   if (!tls && !["127.0.0.1", "::1", "localhost"].includes(env.HOST)) {
     throw new Error("A non-loopback worker requires VIDEO_WORKER_TLS_CERT and VIDEO_WORKER_TLS_KEY.");
@@ -117,26 +120,63 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
   const unlock = await lockSpool(root, "VIDEO_WORKER_ROOT");
   let capabilities, direct;
   const jobs = new Map();
+  const feed = createTaskFeed();
   let closing = false;
   let invitation, lastContact;
   const active = () => jobs.size + direct.active();
   // A Manager re-probe can change the available codecs without a restart.
   const processJob = (job, signal) => compute(job, signal, capabilities);
+  function attach(input, id, durable) {
+    return { ...input, id, durable, folder: path.join(root, id), controller: new AbortController(),
+      paths: [], state: "receiving", touched: now(), created: now(), waiters: new Set() };
+  }
+  async function persist(job, type, state = job.state) {
+    const events = type ? appendEvent(job, type, now(), job.code) : job.events;
+    if (job.durable) {
+      const { id, signature, fields, generateSdr, bytes, created, touched, code, result } = job;
+      const files = job.files.map(({ field, originalName, size, sha256 }) => ({ field, originalName, size, sha256 }));
+      const paths = job.paths.map(file => path.relative(job.folder, file.tempPath).split(path.sep).join("/"));
+      await saveJournal(path.join(job.folder, "relay.json"),
+        { id, signature, fields, generateSdr, bytes, state, created, touched, code, result, files, paths, events });
+    }
+    job.state = state;
+    job.events = events;
+    if (type) feed.wake(job.id, type);
+  }
   try {
-    // Only reap directories we marked ourselves, while exclusively owning this spool.
+    // Legacy jobs are disposable. Negotiated relay jobs keep their inputs
+    // outside the encoder's scratch directory until DELETE or lease expiry.
     for (const name of await fsp.readdir(root)) {
       if (!JOB_ID.test(name)) continue;
       const folder = path.join(root, name);
       const stat = await fsp.lstat(folder);
-      if (stat.isDirectory() && fs.existsSync(path.join(folder, ".video-worker"))) {
+      if (!stat.isDirectory() || !fs.existsSync(path.join(folder, ".video-worker"))) continue;
+      const filename = path.join(folder, "relay.json");
+      const saved = fs.existsSync(filename) ? JSON.parse(await fsp.readFile(filename, "utf8")) : null;
+      if (saved) saved.touched = Math.max(saved.touched, Math.min(now(), (await fsp.stat(path.join(folder, ".video-worker"))).mtimeMs));
+      if (!saved || now() - saved.created > timeout || now() - saved.touched > WORKER_IDLE_MS) {
         await fsp.rm(folder, { recursive: true, force: true });
+        continue;
       }
+      if (saved.id !== name || !saved.paths.every(validRelative)) throw new Error("Invalid worker relay journal.");
+      const job = { ...attach({}, name, true), ...saved, restored: true };
+      job.paths = saved.paths.map((file, i) => ({ tempPath: path.join(folder, file), size: saved.result.outputs[i].size }));
+      for (const [i, file] of job.files.entries()) {
+        const input = path.join(folder, "input-" + i);
+        if (file.sha256) file.tempPath = input;
+        else await fsp.rm(input, { force: true });
+      }
+      if (job.state === "processing") {
+        job.state = "receiving";
+        await persist(job, "recovered");
+      }
+      jobs.set(name, job);
     }
     capabilities = await probe();
     if (!capabilities.ffmpeg || !capabilities.ffprobe) throw new Error("Worker requires FFmpeg and FFprobe.");
     direct = await openDirectInbox({
       root: path.join(env.VIDEO_WORKER_ROOT, "direct"), mediaRoot: root, maxBytes, capacity, timeout, now,
-      parseManifest, compute: processJob, sha256File, readJsonBody, sendJson, canRun: () => !closing && active() < capacity,
+      parseManifest, feed, compute: processJob, sha256File, readJsonBody, sendJson, canRun: () => !closing && active() < capacity,
       collect: (job, prepared) => collectOutputs(job, prepared, sha256File, maxOutput)
     });
   } catch (error) {
@@ -148,6 +188,7 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
     job.controller.abort();
     if (job.busy) return;
     jobs.delete(job.id);
+    feed.clear(job.id);
     await fsp.rm(job.folder, { recursive: true, force: true, maxRetries: 3 });
   }
 
@@ -155,15 +196,43 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
     job.busy = true;
     job.state = "processing";
     try {
-      const prepared = await processJob(job, job.controller.signal);
+      await persist(job, "processing");
+      job.reporter = feed.reporter(job.id, stage => persist(job, stage));
+      let input = job;
+      if (job.durable) {
+        const folder = path.join(job.folder, "work");
+        await fsp.rm(folder, { recursive: true, force: true });
+        await fsp.mkdir(folder, { mode: 0o700 });
+        input = { ...job, folder, files: [] };
+        for (const [i, file] of job.files.entries()) {
+          const tempPath = path.join(folder, "input-" + i);
+          // Remuxing may move or normalize a package member. A hard link
+          // could modify the only verified relay copy across a restart.
+          await fsp.copyFile(file.tempPath, tempPath, fs.constants.COPYFILE_FICLONE);
+          if (job.restored && await sha256File(tempPath, job.controller.signal) !== file.sha256) {
+            throw fail(422, "Recovered input failed its digest check.");
+          }
+          input.files.push({ ...file, tempPath });
+        }
+      }
+      const prepared = await processJob(input, job.controller.signal);
       job.result = await collectOutputs(job, prepared, sha256File, maxOutput);
-      job.state = "ready";
+      job.touched = now();
+      await persist(job, "ready", "ready");
     } catch (error) {
       // Raw FFmpeg stderr, server paths and credentials stay on the worker.
       console.error(`[worker] ${job.id}: ${error.message.slice(0, 1500)}`);
-      job.state = "failed";
+      job.paths = [];
+      job.result = undefined;
       job.code = error.workerIssue || (error.statusCode === 422 && error.verificationErrors?.length ? "verification" : "processing");
+      try { await persist(job, "failed", "failed"); }
+      catch (journalError) {
+        job.state = "failed";
+        job.code = "journal";
+        throw journalError;
+      }
     } finally {
+      feed.clear(job.id);
       job.busy = false;
       for (const wake of job.waiters) wake();
       if (job.controller.signal.aborted) await dispose(job);
@@ -198,12 +267,28 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
     try {
       if (req.url === "/v1/health" && req.method === "GET") {
         return sendJson(res, 200, { protocol: PROTOCOL, delivery: DELIVERY, build: runningBuild, features: WORKER_FEATURES,
-          capabilities, active: active(), capacity, maxBytes });
+          capabilities, active: active(), capacity, maxBytes, messaging: MESSAGING, resources: feed.sampleHost() });
       }
       if (req.url.startsWith("/v1/direct/")) return await direct.handle(req, res);
       if (req.url === "/v1/jobs" && req.method === "POST") {
-        const input = parseManifest(await readJsonBody(req, 1024 * 1024), maxBytes);
+        const body = await readJsonBody(req, 1024 * 1024);
+        const input = parseManifest(body, maxBytes);
+        const durable = body.messageId !== undefined;
+        if (durable && (typeof body.messageId !== "string" || !JOB_ID.test(body.messageId))) throw fail(400, "Invalid relay attempt.");
+        const id = durable ? body.messageId : crypto.randomUUID();
+        const signature = crypto.createHash("sha256").update(JSON.stringify(input)).digest("hex");
         const space = await fsp.statfs(root);
+        const existing = jobs.get(id);
+        if (existing) {
+          if (!existing.durable || existing.signature !== signature) throw fail(409, "Relay manifest changed.");
+          if (existing.busy && existing.state !== "processing") throw fail(503, "Relay transfer in progress.");
+          existing.touched = now();
+          return sendJson(res, 200, { id, batch: true, wait: true, state: existing.state,
+            received: existing.files.map(file => file.sha256 || null) });
+        }
+        // Reconnects must never silently create a second encode once an
+        // admission has been confirmed, even after a lease expired on disk.
+        if (body.resumeOnly === true) throw fail(410, "Relay reservation no longer exists.");
         if (space.bavail * space.bsize < input.bytes * 2 + 64 * 1024 ** 2) throw fail(507, "Worker disk is full.");
         if (closing || active() >= capacity) {
           // Distinguish a full worker from a proxy outage. Neither receives
@@ -211,23 +296,41 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
           res.setHeader("X-Video-Worker-State", "busy");
           throw fail(503, "Worker busy.");
         }
-        const id = crypto.randomUUID();
-        const folder = path.join(root, id);
-        const job = { ...input, id, folder, controller: new AbortController(), paths: [],
-          state: "receiving", touched: now(), created: now(), waiters: new Set() };
+        const job = attach(input, id, durable);
+        const folder = job.folder;
+        job.signature = signature;
+        job.busy = true;
         jobs.set(id, job);
         try {
           await fsp.mkdir(folder, { mode: 0o700 });
           await fsp.writeFile(path.join(folder, ".video-worker"), "", { flag: "wx" });
+          await persist(job, "receiving");
+          job.busy = false;
         } catch (error) { jobs.delete(id); throw error; }
         // Negotiate extensions at admission, never by retrying a transfer.
         return sendJson(res, 201, { id, batch: true, wait: true });
       }
-      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(run|wait|inputs|outputs)(?:\/(\d+)(?:\/(\d+))?)?)?$/.exec(req.url);
+      const url = new URL(req.url, "http://localhost");
+      const match = /^\/v1\/jobs\/([a-f0-9-]+)(?:\/(run|wait|events|inputs|outputs)(?:\/(\d+)(?:\/(\d+))?)?)?$/.exec(url.pathname);
       const job = match && jobs.get(match[1]);
       if (!job) throw fail(404, "Worker job not found.");
       const action = match[2], index = Number(match[3]);
       job.touched = now();
+      if (job.durable && job.touched - (job.renewed || job.created) >= 60000) {
+        // A long encode has no stage transitions for minutes. Renew the lease
+        // on real contact without rewriting a large delivery manifest.
+        job.renewed = job.touched;
+        const date = new Date(job.touched);
+        await fsp.utimes(path.join(job.folder, ".video-worker"), date, date);
+      }
+      if (action === "events" && req.method === "GET") {
+        const delta = await feed.read(job.id, () => jobs.get(job.id), url.searchParams, res);
+        if (!res.destroyed) sendJson(res, 200, delta);
+        return;
+      }
+      if (job.durable && action === "run" && req.method === "POST" && job.state !== "receiving") {
+        return sendJson(res, 200, { state: job.state });
+      }
       if (!action && req.method === "DELETE") {
         await dispose(job);
         return sendJson(res, 200, { removed: true });
@@ -249,7 +352,7 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
           });
           if (res.destroyed) return;
         }
-        return sendJson(res, 200, { state: job.state, result: job.result, code: job.code });
+        return sendJson(res, 200, { state: job.state, result: job.state === "ready" ? job.result : undefined, code: job.code });
       }
       if (job.busy) throw fail(409, "Worker job busy.");
       if (action === "run" && !match[3] && req.method === "POST") {
@@ -267,10 +370,19 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
         job.busy = true;
         try {
           const files = inputs.map((file, i) => ({ size: file.size, target: path.join(job.folder, "input-" + (index + i)) }));
-          const digests = await receiveFiles(req, files, job.controller.signal);
-          // A partial batch never satisfies the /run admission check.
-          inputs.forEach((file, i) => { file.tempPath = files[i].target; });
-          job.touched = now();
+          let digests;
+          try {
+            digests = await receiveFiles(req, files, job.controller.signal, job.durable);
+            inputs.forEach((file, i) => { file.tempPath = files[i].target; file.sha256 = digests[i]; });
+            job.touched = now();
+            await persist(job);
+          } catch (error) {
+            // An uncommitted input batch cannot satisfy /run or be reported
+            // as received when admission is retried on this same process.
+            for (const file of inputs) { delete file.tempPath; delete file.sha256; }
+            await Promise.all(files.map(file => fsp.rm(file.target, { force: true })));
+            throw error;
+          }
           return sendJson(res, 200, { sha256: count === 1 ? digests[0] : digests });
         } finally {
           job.busy = false;
@@ -278,12 +390,11 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
         }
       }
       if (action === "outputs" && req.method === "GET" && job.state === "ready" && index + count <= job.paths.length) {
-        const size = job.result.outputs.slice(index, index + count).reduce((sum, file) => sum + file.size, 0);
-        res.writeHead(200, { "Content-Type": "application/octet-stream", "Content-Length": size });
+        const files = job.paths.slice(index, index + count);
         job.busy = true;
         try {
           const signal = job.controller.signal;
-          await pipeline(streamFiles(job.paths.slice(index, index + count), signal), res, { signal });
+          await sendWorkerFiles(files, req, res, signal);
         }
         finally {
           job.busy = false;
@@ -309,6 +420,7 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
   clean.unref();
   let closeControl;
   server.on("close", async () => {
+    tunnel?.stop();
     clearInterval(clean);
     try {
       await unlock();
@@ -322,7 +434,9 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
         status: () => ({ pid: process.pid, ready: server.listening && !closing, active: active(), capacity,
           storageRoot: env.VIDEO_WORKER_ROOT, build: runningBuild,
           host: env.HOST, port: server.address()?.port ?? Number(env.PORT), tls, capabilities, maxBytes, lastContact,
-          tasks: [...jobs.values()].map(job => ({ id: job.id, state: job.state, created: job.created })).concat(direct.tasks()) }),
+          resources: feed.sampleHost(), tunnel: tunnel?.status,
+          tasks: [...jobs.values()].map(job => ({ id: job.id, state: job.state, created: job.created,
+            activity: feed.sample(job.id), events: job.events })).concat(direct.tasks()) }),
         invite: () => {
           invitation = { code: "join_" + crypto.randomBytes(24).toString("base64url"), expiresAt: now() + 300000 };
           return invitation;
@@ -348,6 +462,7 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
     await closeControl?.();
     throw error;
   }
+  if (address) tunnel = startTunnel(address, server.address().port);
   console.log(`Video worker listening on ${env.HOST}:${server.address().port}`);
   return server;
 }

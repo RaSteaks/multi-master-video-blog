@@ -215,9 +215,11 @@ async function main() {
     const initial = await (await fetch(curationUrl, { headers: authorHeaders })).json();
     const curated = { ...initial.config, posts: { mode: "manual", ids: [1] },
       summaries: { 1: "PinnedArticleSummary" }, profile: { intro: "CuratedProfile" } };
+    let revision = initial.revision;
     async function saveExhibit(config) {
-      const saved = await fetch(curationUrl, { method: "PATCH", headers: authorHeaders, body: JSON.stringify(config) });
+      const saved = await fetch(curationUrl, { method: "PATCH", headers: { ...authorHeaders, "If-Match": revision }, body: JSON.stringify(config) });
       assert.equal(saved.status, 200, await saved.text());
+      revision = saved.headers.get("etag");
       await invalidate("site_settings");
       return (await fetch(origin)).text();
     }

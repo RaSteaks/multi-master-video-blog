@@ -216,6 +216,8 @@ function createVideoProjects({ request, uploadCover, removeUploadedCover, parseT
 
   return {
     list,
+    // File uploads, link registration and editor changes share one default-version decision per project.
+    mutate: serialize,
     register: (project, metadata, link, cover) => serialize(project?.id ?? metadata.slug, () => register(project, metadata, link, cover)),
     save: (id, input, cover) => serialize(id, () => save(id, input, cover))
   };

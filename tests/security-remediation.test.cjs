@@ -23,7 +23,7 @@ function apiFixture(names, extra = {}) {
   const context = vm.createContext({ Buffer, URL, URLSearchParams, AbortSignal, AbortController, pipeline,
     videoStorage: { enabled: false },
     fs, fsp, path, ...require("../apps/api/src/http-utils.cjs"),
-    ...require("../apps/api/src/media-security.cjs"), ...extra });
+    ...require("../apps/api/src/media-security.cjs"), ...require("../apps/api/src/hls-metadata.cjs"), ...extra });
   context.assetCache = extra.assetCache || require("../apps/api/src/asset-cache.cjs").createAssetCache({ maxBytes: 0,
     fetchAsset: (id, preset, token, headers, method, signal) => context.fetchDirectusAsset(
       new URL(`/assets/${id}${preset ? `?key=${preset}` : ""}`, context.DIRECTUS_URL), token, headers, method, false, signal) });

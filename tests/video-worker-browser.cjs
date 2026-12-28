@@ -10,6 +10,28 @@ const path = require("node:path");
 const { webkit, firefox } = require("playwright");
 const { startFixture } = require("./helpers/video-upload-fixture.cjs");
 
+async function checkAudioPicker(browser, fixture, slug) {
+  const viewer = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  try {
+    await viewer.goto(new URL("/videos/" + slug, fixture.url).href);
+    const picker = viewer.getByRole("combobox", { name: "播放音轨" });
+    await picker.locator("option").nth(1).waitFor({ state: "attached" });
+    const next = await picker.inputValue() === "0" ? "1" : "0";
+    const video = viewer.locator("video");
+    const before = await video.evaluate(el => ({ src: el.currentSrc, paused: el.paused, time: el.currentTime }));
+    await picker.selectOption(next);
+    // The title reflects Shaka's active track event, independent of the
+    // browser changing the selected option in response to the user action.
+    const label = await picker.locator(`option[value="${next}"]`).textContent();
+    await viewer.waitForFunction(expected => document.querySelector('select[aria-label="播放音轨"]')?.title === expected, label);
+    const after = await video.evaluate(el => ({ src: el.currentSrc, paused: el.paused, time: el.currentTime }));
+    assert.equal(after.src, before.src);
+    assert.equal(after.paused, before.paused);
+    assert.ok(Math.abs(after.time - before.time) < 0.35);
+    await viewer.screenshot({ path: path.join(fixture.output, browser.browserType().name() + "-audio-tracks.png") });
+  } finally { await viewer.close(); }
+}
+
 async function checkDirect(page, fixture, workerId, call, pass, name, restartWorker) {
   await page.goto(fixture.url);
   await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
@@ -77,6 +99,8 @@ async function checkDirect(page, fixture, workerId, call, pass, name, restartWor
   await page.locator(".upload-status").screenshot({ path: path.join(fixture.output, "verified-" + name + ".png") });
   assert.equal(completed.result.verification.content.video[0].frames, 240);
   assert.equal(completed.result.processingServerId, workerId);
+  assert.ok(completed.events.some(event => event.type === "worker.checking_media"));
+  assert.ok(completed.events.some(event => event.type === "worker.ready"));
   assert.equal(completed.result.storage, target);
   assert.equal(fixture.stats.patches.length, patches);
   const sent = fixture.stats.direct.slice(first);
@@ -119,6 +143,8 @@ async function main() {
   try {
     fixture.stats.rate = 0;
     assert.equal((await fetch(api + "video-workers")).status, 401);
+    assert.equal((await fetch(api + "video-workers/monitor")).status, 401);
+    assert.equal((await call("video-workers/monitor")).status, 200);
     assert.equal((await fetch(fixture.workerOrigin + "/v1/health")).status, 401);
     const invalid = await call("video-workers", "POST", { name: "Blocked", origin: "http://127.0.0.1:18055", token: fixture.workerToken });
     assert.equal(invalid.status, 403);
@@ -148,6 +174,10 @@ async function main() {
     const select = page.getByRole("combobox", { name: "视频处理服务器", exact: true });
     const workerId = await select.inputValue();
     assert.notEqual(workerId, "local");
+    await select.selectOption("auto");
+    assert.equal(await page.getByRole("combobox", { name: "素材上传路径", exact: true }).count(), 0);
+    await select.selectOption(workerId);
+    await page.getByRole("combobox", { name: "素材上传路径", exact: true }).waitFor();
     assert.equal(await page.evaluate(secret => [...Object.values(localStorage), ...Object.values(sessionStorage)].some(x => x.includes(secret)), fixture.workerToken), false);
     const settings = await (await call("video-targets")).json();
     assert.equal(settings.workers.defaultId, workerId);
@@ -218,7 +248,18 @@ async function main() {
     await page.getByRole("button", { name: "取消此上传" }).click();
     await page.getByRole("alert").filter({ hasText: "Task is being updated" }).waitFor();
     await waiting.waitFor();
-    await page.waitForResponse(r => r.url().endsWith("/video-sessions/" + sessionId) && r.request().method() === "GET");
+    const delta = await page.waitForResponse(r => r.url().includes("/video-sessions/" + sessionId + "/events?after=")
+      && r.request().method() === "GET" && r.ok());
+    assert.equal((await delta.json()).state, "queued");
+    // A rolling downgrade or older proxy may still serve snapshots while
+    // the events route is missing. Keep the existing author session alive.
+    await page.route("**/video-sessions/*/events?*", route => route.fulfill({
+      status: 404, json: { error: "No event feed on this version" }
+    }), { times: 1 });
+    const snapshot = await page.waitForResponse(r => r.url().endsWith("/video-sessions/" + sessionId)
+      && r.request().method() === "GET" && r.ok(), { timeout: 15000 });
+    assert.equal((await snapshot.json()).state, "queued");
+    pass("A missing event feed falls back to the authenticated task snapshot");
     assert.equal(await page.getByText(/上传已暂停/).count(), 0);
     await page.locator(".upload-recovery").screenshot({ path: path.join(fixture.output, "cancel-refused.png") });
     pass("An offline worker keeps the uploaded source queued and a refused cancellation resumes status polling");
@@ -326,6 +367,10 @@ async function main() {
     }) });
     assert.equal(reserve.status, 201);
     const busyJob = (await reserve.json()).id;
+    await page.route("**/video-sessions/*/retry-processing", async route => {
+      assert.equal((await route.fetch()).status(), 202);
+      await route.abort();
+    }, { times: 1 });
     await retry.click();
     await waiting.waitFor({ timeout: 20000 });
     assert.equal(fixture.collections.video_masters.length, 0);
@@ -334,6 +379,11 @@ async function main() {
     pass("The primary keeps the job queued when the destination is full and resumes automatically when released");
     assert.equal(fixture.stats.patches.length, patches);
     const completed = await (await call("video-sessions/" + sessionId)).json();
+    assert.ok(completed.events.some(event => event.type === "worker.packaging"));
+    const history = page.locator(".upload-recovery details").filter({ hasText: "任务记录" });
+    await history.locator("summary").click();
+    await history.getByText("节点 · 封装 HLS", { exact: true }).first().waitFor();
+    await history.screenshot({ path: path.join(fixture.output, "task-history.png") });
     assert.equal(completed.result.processingServerId, workerId);
     assert.equal(completed.result.storage, "nas");
     assert.equal(completed.result.verification.status, "ready");
@@ -570,7 +620,11 @@ async function main() {
     assert.equal(audioPaths.length, 2);
     assert.deepEqual(multi.result.verification.content.audio.map(track => track.alternate), audioPaths);
     for (const member of audioPaths) assert.match(await (await fetch(new URL(member, masterUrl))).text(), /^#EXTM3U/);
-    pass("The primary imports both audio renditions and serves the exact checked playlists");
+    await checkAudioPicker(browser, fixture, multi.result.project.slug);
+    const safari = await webkit.launch({ headless: true });
+    try { await checkAudioPicker(safari, fixture, multi.result.project.slug); }
+    finally { await safari.close(); }
+    pass("Both verified audio renditions are selectable without reloading the master");
 
     const hlgDual = path.join(fixture.temp, "hdr-two-tracks.mov");
     execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-v", "error", "-i", hlg, "-i", dual, "-t", "0.5",
@@ -613,6 +667,22 @@ async function main() {
     assert.equal((await (await call("video-sessions/" + partial.id)).json()).deliveryReview, "released");
     assert.deepEqual(await fs.readdir(path.join(fixture.temp, "worker/direct")), []);
     pass("Partial publication keeps the inbox until two author confirmations and reconciles a lost reply without republishing");
+    await page.goto(fixture.url);
+    await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
+    await page.getByRole("combobox", { name: "视频处理服务器", exact: true }).selectOption("auto");
+    await page.getByLabel("标题", { exact: true }).fill("Automatic relay");
+    await page.locator('input[type="file"]').first().setInputFiles(fixture.video);
+    const automatic = page.waitForResponse(r => r.request().method() === "PUT" && r.url().includes("/video-sessions/"));
+    await page.getByRole("button", { name: "上传视频", exact: true }).click();
+    const automaticSession = await (await automatic).json();
+    assert.equal(automaticSession.fields.processingServerId, "auto");
+    assert.equal(automaticSession.fields.uploadPath, undefined);
+    await page.getByText("上传完成，服务器已检测到元数据。", { exact: true }).waitFor({ timeout: 60000 });
+    const assigned = await (await call("video-sessions/" + automaticSession.id)).json();
+    assert.equal(assigned.assigned, workerId);
+    assert.equal(assigned.result.processingServerId, workerId);
+    assert.equal(assigned.events.filter(event => event.type === "admitted").length, 1);
+    pass("Automatic routing dispatches a real relay to the paired worker and records its single admission");
     await page.goto(fixture.url);
     await page.getByLabel("上传令牌", { exact: true }).fill(fixture.token);
     await page.getByRole("button", { name: "English", exact: true }).click();

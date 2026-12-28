@@ -3,6 +3,7 @@ const fsp = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { createOssObjects } = require("./object-storage.cjs");
+const { hlsResourceType } = require("./hls-metadata.cjs");
 
 const fail = (statusCode, message) => Object.assign(new Error(message), { statusCode });
 const inside = (root, file) => {
@@ -250,9 +251,7 @@ function videoOssConfig(env) {
 }
 
 function videoContentType(filename) {
-  return ({ ".m3u8": "application/vnd.apple.mpegurl", ".m4s": "video/iso.segment",
-    ".mp4": "video/mp4", ".ts": "video/mp2t", ".aac": "audio/aac", ".vtt": "text/vtt",
-    ".json": "application/json", ".xml": "application/xml", ".mov": "video/quicktime" })[path.extname(filename).toLowerCase()]
+  return hlsResourceType(filename) || ({ ".json": "application/json", ".xml": "application/xml", ".mov": "video/quicktime" })[path.extname(filename).toLowerCase()]
     || "application/octet-stream";
 }
 

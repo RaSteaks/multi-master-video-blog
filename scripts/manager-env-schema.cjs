@@ -1,6 +1,7 @@
 const path = require("node:path");
 const { resolveResourceProfile } = require("../config/resource-profile.cjs");
 const { videoWorkerOrigins, directUploadOrigins } = require("../config/video-workers.cjs");
+const { tunnelAddress } = require("../apps/api/src/video-worker-tunnel.cjs");
 const { validToken } = require("../apps/api/src/video-worker-protocol.cjs");
 const { isIP } = require("node:net");
 const { contentStorageConfig } = require("../config/storage.cjs");
@@ -121,7 +122,9 @@ group(["worker"], "监听地址与 HTTPS / Network", [
   ["VIDEO_WORKER_HOST", "string", "127.0.0.1", "监听地址 / Bind address"],
   ["VIDEO_WORKER_PORT", "integer", 8061, "节点端口 / Worker port", port],
   ["VIDEO_WORKER_TLS_CERT", "path", "", "HTTPS 证书路径 / TLS certificate"],
-  ["VIDEO_WORKER_TLS_KEY", "path", "", "HTTPS 私钥路径 / TLS key path"]
+  ["VIDEO_WORKER_TLS_KEY", "path", "", "HTTPS 私钥路径 / TLS key path"],
+  ["VIDEO_WORKER_SSH_TARGET", "string", "", "主动连接 SSH 主机别名或 user@host，留空关闭 / SSH target"],
+  ["VIDEO_WORKER_SSH_PORT", "integer", 18061, "主站回环转发端口 / Forwarded port", { min: 1024, max: 65535 }]
 ]);
 group(["worker"], "处理限制 / Worker limits", [
   ["VIDEO_WORKER_CONCURRENCY", "integer", 1, "并行任务数 / Concurrent jobs", { max: 32 }],
@@ -379,6 +382,7 @@ function validate(file, values, keys, shared = {}) {
   }
   if (file === "manager") return;
   if (file === "worker") {
+    try { tunnelAddress(env); } catch (error) { throw invalid(error.message); }
     if (!validToken(env.VIDEO_WORKER_TOKEN)) throw invalid("请填写 32–256 位独立节点令牌，仅限字母、数字、下划线和短横线。");
     for (const key of ["VIDEO_WORKER_ROOT", "FFMPEG_PATH", "FFPROBE_PATH", "VIDEO_WORKER_TLS_CERT", "VIDEO_WORKER_TLS_KEY"]) {
       if (!env[key] && key.startsWith("VIDEO_WORKER_TLS_")) continue;

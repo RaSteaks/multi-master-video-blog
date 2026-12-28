@@ -90,6 +90,7 @@ function createWorkerManager({ root, platform, files, processEnv, readUnit, wait
       return { ...service, running, healthy: Boolean(live?.ready), pids: live ? [live.pid] : [],
         port, healthUrl: live ? origin + "/v1/health" : "等待启动", unitState: unit?.ActiveState,
         error: !live && running ? "未收到节点就绪信号，请检查日志。" : null, startup,
+        resources: live?.resources, tunnel: live?.tunnel,
         lastContact: live?.lastContact, active: live?.active ?? 0, capacity: live?.capacity, tasks: live?.tasks || [],
         build: live?.build, capabilities: live?.capabilities || lastProbe, origin: live ? origin : null };
     } catch (error) {
@@ -213,7 +214,10 @@ function createWorkerManager({ root, platform, files, processEnv, readUnit, wait
     // outbound TLS connection and registry, including any credential exchange.
     let method, route, body;
     const action = input?.action;
-    if (action === "list") {
+    if (action === "monitor") {
+      method = "GET";
+      route = "monitor";
+    } else if (action === "list") {
       method = "GET";
       route = "connections";
     } else if (action === "local") {
@@ -245,7 +249,7 @@ function createWorkerManager({ root, platform, files, processEnv, readUnit, wait
     let response, result;
     try {
       response = await request(url, {
-        method, redirect: "error", signal: AbortSignal.timeout(18000),
+        method, redirect: "error", signal: AbortSignal.timeout(action === "monitor" ? 1800 : 18000),
         headers: { Authorization: "Bearer " + upload, "Content-Type": "application/json" },
         body: body && JSON.stringify(body)
       });
@@ -264,6 +268,10 @@ function createWorkerManager({ root, platform, files, processEnv, readUnit, wait
         throw conflict(result.error.slice(0, 250));
       }
       throw conflict("节点操作未确认，请检查 Upload API。HTTP " + response.status);
+    }
+    if (action === "monitor") {
+      if (!Array.isArray(result?.tasks)) throw conflict("请升级主站 API 以查看任务。");
+      return { resources: result.resources, tasks: result.tasks };
     }
     if (action === "list") {
       if (!Array.isArray(result?.origins) || !Array.isArray(result.servers)) throw conflict("请先升级本站 Upload API。");

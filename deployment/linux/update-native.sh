@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 # Explicit administrator operation: build a committed revision, then atomically switch.
-[[ $# == 2 ]] || { echo "Usage: $0 SOURCE_REPOSITORY GIT_REF" >&2; exit 2; }
+[[ $# == 2 || ( $# == 3 && ${3:-} == --upgrade-schema ) ]] || { echo "Usage: $0 SOURCE_REPOSITORY GIT_REF [--upgrade-schema]" >&2; exit 2; }
+upgrade_schema=${3:-}
 [[ $EUID == 0 ]] || { echo "Run as root (services are built/run as video-blog)." >&2; exit 2; }
 source_repo=$(realpath "$1")
 revision=$(git -C "$source_repo" rev-parse --verify "$2^{commit}")
@@ -65,6 +66,23 @@ as_service ln -sT /var/lib/video-blog/content/about.md "$release/apps/web/conten
 ln -sT "$release" /opt/video-blog/current.next
 mv -Tf /opt/video-blog/current.next /opt/video-blog/current
 switched=true
+if [[ -n $upgrade_schema || -f "$release/scripts/video-version-schema.cjs" ]]; then
+  # Only CMS can run against the new release until its schema matches. A
+  # previously stopped CMS is brought up temporarily and restored afterwards.
+  systemctl start video-blog-cms
+  healthy=false
+  for (( attempt=0; attempt<60; attempt++ )); do
+    if as_service env CMS_ENV_FILE=/etc/video-blog/cms.env DIRECTUS_URL=http://127.0.0.1:8055 /usr/bin/node "$release/scripts/directus-health.cjs" >/dev/null; then healthy=true; break; fi
+    sleep 3
+  done
+  [[ $healthy == true ]] || { echo 'CMS failed readiness before schema verification.' >&2; exit 1; }
+  schema=(env CMS_ENV_FILE=/etc/video-blog/cms.env DIRECTUS_URL=http://127.0.0.1:8055 /usr/bin/node "$release/scripts/setup-directus-schema.cjs")
+  if [[ -n $upgrade_schema ]]; then as_service "${schema[@]}" --upgrade-only; fi
+  if [[ -f "$release/scripts/video-version-schema.cjs" ]]; then
+    as_service "${schema[@]}" --check-video-versions || { echo 'Check CMS access and the release schema. To apply the migration, rerun with --upgrade-schema.' >&2; exit 1; }
+  fi
+  if [[ " ${running[*]:-} " != *" video-blog-cms "* ]]; then systemctl stop video-blog-cms; fi
+fi
 if (( ${#running[@]} )); then systemctl start "${running[@]}"; fi
 for service in "${running[@]}"; do
   case $service in

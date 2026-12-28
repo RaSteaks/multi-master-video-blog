@@ -4,7 +4,16 @@ import { AuthorSessionError, authorHeaders, observeAuthorResponse } from "./auth
 export type UploadFile = {
   field: string; name: string; size: number; type: string; fingerprint: string; offset: number;
 };
+type TaskEvent = { sequence: number; type: string; at: number; code?: string };
+type TaskActivity = {
+  stage: string; percent?: number; seconds?: number; remainingSeconds?: number; fps?: number; speed?: number;
+  bytesPerSecond?: number; resources?: { cpu?: number; memory?: number; gpu?: number; gpuMemory?: number };
+};
 export type VideoUploadSession<T = unknown> = {
+  events?: TaskEvent[];
+  activity?: TaskActivity;
+  assigned?: string;
+  relayReleasePending?: boolean;
   id: string;
   state: "receiving" | "queued" | "processing" | "completed" | "failed" | "interrupted" | "canceled";
   phase: string;
@@ -64,6 +73,30 @@ export async function uploadRequest<T>(id: string, token: string, signal: AbortS
     Math.min(60_000, Math.max(0, Number(response.headers.get("retry-after")) || 0) * 1000));
   if (!payload) throw new VideoUploadError("Invalid upload response", 502);
   return payload as T;
+}
+
+// Long polls intentionally omit files and publication results. Fetch the
+// authoritative snapshot at completion, on a gap, and from older APIs.
+export async function nextVideoStatus<T>(current: VideoUploadSession<T>, token: string, signal: AbortSignal) {
+  const after = current.events?.at(-1)?.sequence;
+  if (after && !document.hidden) {
+    let delta: Pick<VideoUploadSession, "phase" | "state" | "assigned" | "activity"> &
+      { reset: boolean; latestSequence: number; events: TaskEvent[] };
+    try {
+      delta = await uploadRequest(current.id, token, signal, "GET", "/events?after=" + after + "&wait=2500");
+    } catch (error) {
+      // An API rollback during an open task can remove only the event endpoint.
+      if (!(error instanceof VideoUploadError) || ![404, 405].includes(error.status)) throw error;
+      const snapshot = await uploadRequest<VideoUploadSession<T>>(current.id, token, signal);
+      return { ...snapshot, events: undefined };
+    }
+    if (["queued", "processing"].includes(delta.state) && !delta.reset && current.events && Array.isArray(delta.events) &&
+        delta.events.length + after === delta.latestSequence && delta.events.every((event, i) => event.sequence === after + i + 1)) {
+      return { ...current, phase: delta.phase, state: delta.state, assigned: delta.assigned, activity: delta.activity,
+        events: current.events.concat(delta.events).slice(-64) };
+    }
+  } else await uploadDelay(document.hidden ? 15_000 : 3000, signal);
+  return uploadRequest<VideoUploadSession<T>>(current.id, token, signal);
 }
 
 async function sha256(blob: Blob) {

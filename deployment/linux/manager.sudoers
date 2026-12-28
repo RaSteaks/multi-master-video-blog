@@ -11,3 +11,5 @@ admin ALL=(root) NOPASSWD: NOSETENV: NOLOG_INPUT: NOLOG_OUTPUT: /usr/local/libex
 # Optional managed worker. Only these operations and its fixed environment slot.
 admin ALL=(root) NOPASSWD: /usr/bin/systemctl start video-blog-worker.service, /usr/bin/systemctl stop video-blog-worker.service, /usr/bin/systemctl enable video-blog-worker.service, /usr/bin/systemctl disable video-blog-worker.service
 admin ALL=(root) NOPASSWD: NOSETENV: NOLOG_INPUT: NOLOG_OUTPUT: /usr/local/libexec/video-blog-env-writer worker
+# Compare private upload data as its owner, returning only a migration verdict.
+admin ALL=(video-blog) NOPASSWD: NOSETENV: NOLOG_INPUT: NOLOG_OUTPUT: /usr/local/libexec/video-blog-verify-upload-spool api

@@ -24,7 +24,8 @@ async function main() {
     for (let id = 1; id <= 7; id++) {
       const item = { id, published: id !== 7, sort_order: id, cover_image: cover, created_at: "2026-01-0" + id };
       data.video_projects.push({ ...item, title: "短片" + id, slug: "clip-" + id, masters: [] });
-      data.posts.push({ ...item, id: id + 1, title: "文章" + id, slug: "entry-" + id, content: "文章的原始段落。" });
+      data.posts.push({ ...item, id: id + 1, title: "文章" + id, slug: "entry-" + id,
+        content: "<style>.exported { color: navy; }</style>\n\n文章的原始段落。" });
       data.external_projects.push({ ...item, title: "实验" + id, group_name: "摄影", description: "实验说明" + id,
         url: fixture.url + "/experimental-" + id, open_mode: "iframe", preview_enabled: false });
     }
@@ -36,7 +37,7 @@ async function main() {
     for (const method of ["GET", "PATCH"]) assert.equal((await fetch(api, { method })).status, 401);
     assert.equal((await fetch(api + "?section=photos")).status, 401);
     const readEditor = async () => (await (await fetch(api, { headers })).json());
-    const save = config => fetch(api, { method: "PATCH", headers, body: JSON.stringify(config) });
+    const save = async config => fetch(api, { method: "PATCH", headers: { ...headers, "If-Match": (await readEditor()).revision }, body: JSON.stringify(config) });
     const defaults = (await readEditor()).config;
     for (let id = 10; id < 51; id++) data.posts.push({ id, title: "长列表" + id, published: true, slug: "long-" + id });
     const catalogue = async page => (await fetch(api + "?section=posts&q=长列表&page=" + page, { headers })).json();
@@ -124,6 +125,17 @@ async function main() {
         assert.equal(await page.getByLabel("首页摘要").inputValue(), "手动选择的首页摘录");
         await button("保存首页").click();
         await page.getByText(/已保存，首页/).waitFor();
+
+        // An old desk must explicitly review its restored draft.
+        await button("个人简介").click();
+        await page.getByLabel("联系说明").fill("并发保存的草稿");
+        const other = (await readEditor()).config;
+        assert.equal((await save({ ...other, profile: { ...other.profile, work: "另一窗口的方向" } })).status, 200);
+        await button("保存首页").click();
+        await button("重新读取并核对草稿").click();
+        await page.getByText(/已恢复此标签页/).waitFor();
+        assert.equal(await page.getByLabel("联系说明").inputValue(), "并发保存的草稿");
+        assert.equal(await page.getByLabel("创作经历与研究方向").inputValue(), "另一窗口的方向");
 
         // Expire the session after a successful save. The replacement session
         // must read current settings and restore only what is still unsaved.

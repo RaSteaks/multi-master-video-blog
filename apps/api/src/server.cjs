@@ -10,7 +10,7 @@ const { Readable } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const { AsyncLocalStorage } = require("node:async_hooks");
 const { resolveResourceProfile } = require("../../../config/resource-profile.cjs");
-const { loadStorageEnvironment, contentStorageConfig, fileStorageLocations } = require("../../../config/storage.cjs");
+const { loadStorageEnvironment, contentStorageConfig, fileStorageLocations, videoUploadRoot } = require("../../../config/storage.cjs");
 const { mediaInputArgs, mediaThreadArgs, downloadToFile, moveUploadFile } = require("./resource-io.cjs");
 const { configureFilmResources } = require("./film-scan-utils.cjs");
 const zlib = require("node:zlib");
@@ -60,6 +60,7 @@ const {
 const { createDirectusClient } = require("./directus-client.cjs");
 const { createTaskLimiter, createKeyedQueue, waitForShared } = require("./task-limiter.cjs");
 const { createVideoUploadStore } = require("./video-upload-store.cjs");
+const { trackFfmpeg } = require("./video-task-events.cjs");
 const { createVideoWorkers } = require("./video-workers.cjs");
 const { startVideoWorker, workerEnvironment } = require("./video-worker.cjs");
 const { createVideoStorage } = require("./video-storage.cjs");
@@ -90,7 +91,7 @@ const { hashDolbyRpu, compareHdrMetadata } = require("./video-integrity.cjs");
 const { checkMediaContent, checkCopiedDisplay } = require("./video-content-check.cjs");
 const { validateHlsPaths, supportedFeatures, WORKER_FEATURES, workerFailure } = require("./video-worker-protocol.cjs");
 const { readVideoSampleEntries, videoBitDepth, probeElementaryColor, colorEvidence } = require("./video-color-evidence.cjs");
-const { audioCodecFromProbe, hlsAttributesFromProbe, videoCodecFromProbe } = require("./hls-metadata.cjs");
+const { audioCodecFromProbe, hlsAttributesFromProbe, hlsResourceType, videoCodecFromProbe } = require("./hls-metadata.cjs");
 const { inspectImfPackage, imfPackageRelativePath, hashImfPackage, applyImfColor, buildImfEncode, validateImfOutput } = require("./imf.cjs");
 const { sanitizeSourceFormat, sourceFormatFromProbe, sourceFormatForPlayback } = require("../../../shared/video-source-format.cjs");
 const { hasArticleBody } = require("../../../shared/article-reading-directive.cjs");
@@ -162,7 +163,7 @@ const ARTICLE_API_TOKEN =
 // separate authority. Placeholder values disable publication rather than inherit.
 const ARTICLE_USES_UPLOAD_TOKEN = !configuredArticleApiToken && Boolean(UPLOAD_API_TOKEN);
 const MEDIA_ROOT = path.resolve(ROOT, env.MEDIA_ROOT || "../../media");
-const VIDEO_UPLOAD_ROOT = path.resolve(env.VIDEO_UPLOAD_ROOT || path.join(MEDIA_ROOT, "..", ".private-media", "video-uploads"));
+const VIDEO_UPLOAD_ROOT = videoUploadRoot(ROOT, env, process.cwd());
 const videoWorkers = createVideoWorkers({ env, root: VIDEO_UPLOAD_ROOT,
   canProbeAudio: () => commandAvailable(FFPROBE_PATH), probeAudio: countRelayAudioTracks });
 const contentArchive = createContentArchive({ config: sharedStorageConfig,
@@ -595,7 +596,14 @@ function cmsAccessError(error) {
   return error;
 }
 
-function runProcess(command, args, options = {}) {
+async function runProcess(command, args, options = {}) {
+  // Only file-producing invocations opt in. Probes and binary stdout pipes
+  // must never receive a progress stream mixed into their payload.
+  const reporter = options.stage && mediaContext.getStore()?.reporter;
+  if (reporter) {
+    await reporter.stage(options.stage);
+    args = ["-nostats", "-progress", "pipe:1", ...args];
+  }
   options = { ...options, signal: options.signal || mediaContext.getStore()?.signal };
   args = mediaThreadArgs(args, resourceLimits.ffmpegThreads, command === FFPROBE_PATH);
   const worker = Boolean(mediaContext.getStore()?.workerRoot);
@@ -639,7 +647,8 @@ function runProcess(command, args, options = {}) {
     options.signal?.addEventListener("abort", abort, { once: true });
     if (options.signal?.aborted) abort();
 
-    child.stdout.on("data", (chunk) => {
+    if (reporter) trackFfmpeg(child.stdout, reporter, options.stage, Number(options.duration));
+    else child.stdout.on("data", (chunk) => {
       if (failure) return;
       stdoutBytes += chunk.length;
       if (stdoutBytes > resourceLimits.processOutputBytes) {
@@ -2271,7 +2280,7 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
     }
 
     args.push("-c:a", "aac", "-b:a", "192k", "-strict", "unofficial", ...mux);
-    await runProcess(FFMPEG_PATH, args, { cwd: outputDir });
+    await runProcess(FFMPEG_PATH, args, { cwd: outputDir, stage: "packaging", duration: probe.duration });
     return output;
   }
 
@@ -2330,7 +2339,7 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
   ];
 
   if (TRANSCODE_TYPES.has(metadata.masterType)) {
-    await runProcess(FFMPEG_PATH, args, { cwd: outputDir });
+    await runProcess(FFMPEG_PATH, args, { cwd: outputDir, stage: "transcoding", duration: probe.duration });
     return { ...output, conversion: { engine: transcodeEngine, intent: "sdr_to_bt709", filter: transcodeFilter } };
   }
 
@@ -2355,7 +2364,7 @@ async function availableVideoSdrFilters() {
   return videoSdrFiltersPromise;
 }
 
-async function quarantineStaleSdrMasters(token, metadata, records) {
+async function quarantineStaleSdrMasters(token, metadata, records, beforeWrite) {
   // A replaced source must never fall back to an SDR derived from its previous contents.
   const conversionIntent = metadata.masterType === "dolby_vision" ? AUTO_SDR_CONVERSION : "hdr_to_sdr";
   const previous = await findMastersByIdentity(token, records.project.id, {
@@ -2364,6 +2373,7 @@ async function quarantineStaleSdrMasters(token, metadata, records) {
   });
   for (const master of previous) {
     if (master.source_sha256 !== records.master.source_sha256) {
+      await beforeWrite?.();
       await directusRequest(`/items/video_masters/${master.id}`, token, {
         method: "PATCH", body: {
           verification_status: "quarantine", is_default: false,
@@ -2406,6 +2416,7 @@ async function prepareSdrRendition(metadata, sourcePath, probe, sourceContract, 
     await withLocalHlsInput(sourcePath, inputPath => {
       const localHls = path.extname(inputPath).toLowerCase() === ".m3u8";
       return runProcess(FFMPEG_PATH, buildSdrEncodeArgs(localHls ? path.basename(inputPath) : inputPath, sdrPath, conversion), {
+        stage: "converting_sdr", duration: probe.duration,
         timeoutMs: VIDEO_SDR_PROCESS_TIMEOUT_MS,
         ...(localHls ? { cwd: path.dirname(inputPath) } : {})
       });
@@ -2443,7 +2454,7 @@ async function prepareSdrRendition(metadata, sourcePath, probe, sourceContract, 
 
 async function createDolbySdrMaster(metadata, sourcePath, probe, sourceContract, records, onPublished = () => {}, remote) {
   const token = await directusLogin();
-  await quarantineStaleSdrMasters(token, metadata, records);
+  await videoProjects.mutate(records.project.id, () => quarantineStaleSdrMasters(token, metadata, records));
   if (remote?.error) throw httpError(422, remote.error);
   const { sdrPath, sdrProbe, sdrContract, finalized } = remote ||
     await prepareSdrRendition(metadata, sourcePath, probe, sourceContract, records.master.id);
@@ -2458,18 +2469,11 @@ async function createDolbySdrMaster(metadata, sourcePath, probe, sourceContract,
         sourceContract, convertedContract: sdrContract, outputContract: finalized.outputContract });
     }
     // Register only verified SDR output. Reuse the project without uploading its cover again.
-    if (!sdrMetadata.isDefault) {
-      const defaults = await directusRequest(`/items/video_masters?${new URLSearchParams({
-        "filter[project_id][_eq]": String(records.project.id),
-        "filter[is_default][_eq]": "true",
-        limit: "1"
-      })}`, token);
-      sdrMetadata.isDefault = !defaults.data?.length;
-    }
     registrationStarted = true;
     const sdrRecords = await createOrUpdateDirectusRecords(
       sdrMetadata, sdrPath, finalized.playlistPath, sdrProbe, {}, {}, {
         project: records.project,
+        defaultIfNone: !sdrMetadata.isDefault,
         // Keep the archival source identity when SDR is generated from an IMF's HDR10 intermediate.
         sourceFormat: records.master.source_format,
         sourceHash: records.master.source_sha256,
@@ -2565,6 +2569,7 @@ function localHlsPath(playlistPath, uri, rootDir) {
   catch { throw httpError(422, `Invalid HLS media URI: ${uri}`); }
   const filePath = path.resolve(path.dirname(playlistPath), decoded);
   assertInside(rootDir, filePath);
+  if (!hlsResourceType(filePath)) throw httpError(422, `Unsupported HLS resource extension: ${uri}`);
   return filePath;
 }
 
@@ -2798,6 +2803,7 @@ async function stampHlsPlaylist(playlistPath) {
 }
 
 async function finalizeHlsOutput(output, metadata, sourceContract, sidecar = {}, sourceProbe = {}) {
+  await mediaContext.getStore()?.reporter?.stage("checking_media");
   const outputProbe = await probeVideo(output.mediaPlaylistPath, metadata.masterType);
   if (metadata.mode === "copy" && sourceProbe.codec_name) checkCopiedDisplay(sourceProbe, outputProbe);
   const outputContract = buildColorContract(outputProbe, metadata, sidecar, {
@@ -7976,15 +7982,15 @@ async function findProjectBySlug(token, slug) {
   return data.data[0] || null;
 }
 
-async function saveVideoProject(token, metadata, files, project) {
-  // Appending a version must never modify the project or replace its cover.
-  if (project) return project;
+async function saveVideoProject(token, metadata, files, beforeWrite) {
+  // A link or another upload can create this slug during media processing.
   const existingProject = await findProjectBySlug(token, metadata.slug);
+  if (existingProject) return existingProject;
+  await beforeWrite?.();
   const coverImageId = await directusUploadFile(token, files.cover, `${metadata.title} cover`, { storageKind: "video" });
   const projectPayload = newVideoProject(metadata, coverImageId);
-  const route = existingProject ? `/items/video_projects/${existingProject.id}` : "/items/video_projects";
-  return (await directusRequest(route, token, {
-    method: existingProject ? "PATCH" : "POST", body: projectPayload
+  return (await directusRequest("/items/video_projects", token, {
+    method: "POST", body: projectPayload
   })).data;
 }
 
@@ -8020,11 +8026,18 @@ async function createOrUpdateDirectusRecords(
   verificationResult = {}
 ) {
   // A paired or derived version inherits the same destination as the primary.
-  const publication = videoStorage.target(metadata.storageTargetId) === "oss"
+  const publication = verificationResult.publication ?? (videoStorage.target(metadata.storageTargetId) === "oss"
     ? await videoStorage.publish({ sourcePath, playlistPath, archiveDir: verificationResult.archiveDir })
-    : null;
+    : null);
   const token = await directusLogin();
-  const project = await saveVideoProject(token, metadata, files, verificationResult.project);
+  const project = verificationResult.project || await videoProjects.mutate(metadata.slug,
+    () => saveVideoProject(token, metadata, files, verificationResult.beforeWrite));
+  const master = await videoProjects.mutate(project.id, () =>
+    saveFileMaster(token, project, metadata, sourcePath, playlistPath, probe, sidecar, verificationResult));
+  return { project, master, publication };
+}
+
+async function saveFileMaster(token, project, metadata, sourcePath, playlistPath, probe, sidecar, verificationResult) {
   const dovi = extractDolbyVisionMetadata(probe);
   const dolbyCompatibilityId = stringOrNull(dovi.compatibilityId);
   const dolbyProfileVersion = normalizeDolbyProfileVersion(
@@ -8113,25 +8126,32 @@ async function createOrUpdateDirectusRecords(
     for (const existingMaster of existingMasters) {
       await quarantineStaleSdrMasters(token, metadata, {
         project, master: { ...existingMaster, source_sha256: sourceHash }
-      });
+      }, verificationResult.beforeWrite);
     }
   }
-  const master = existingMasters[0]
-    ? (
-        await directusRequest(`/items/video_masters/${existingMasters[0].id}`, token, {
-          method: "PATCH",
-          body: masterPayload
-        })
-      ).data
-    : (
-        await directusRequest("/items/video_masters", token, {
-          method: "POST",
-          body: masterPayload
-        })
-      ).data;
-
-  if (masterPayload.is_default) {
-    await clearDefaultMasters(token, project.id, master.id);
+  const replaced = existingMasters[0];
+  const params = new URLSearchParams({ fields: "id", "filter[project_id][_eq]": String(project.id),
+    "filter[is_default][_eq]": "true", limit: "-1" });
+  const defaults = masterPayload.is_default || verificationResult.defaultIfNone
+    ? (await directusRequest("/items/video_masters?" + params, token)).data : [];
+  if (verificationResult.defaultIfNone) masterPayload.is_default = defaults.length === 0;
+  const clear = defaults.filter(row => row.id !== replaced?.id).map(row => ({ id: row.id, is_default: false }));
+  await verificationResult.beforeWrite?.();
+  let master;
+  if (masterPayload.is_default && clear.length) {
+    // Directus applies a nested relation mutation in one transaction. A
+    // rejected new version must not clear the previously playable default.
+    const masters = replaced ? { update: [...clear, { id: replaced.id, ...masterPayload }] }
+      : { create: [masterPayload], update: clear };
+    await directusRequest(`/items/video_projects/${project.id}?fields=id`, token, { method: "PATCH", body: { masters } });
+    const lookup = new URLSearchParams({ "filter[project_id][_eq]": String(project.id),
+      "filter[hls_url][_eq]": masterPayload.hls_url, limit: "1" });
+    if (replaced) lookup.set("filter[id][_eq]", String(replaced.id));
+    [master] = (await directusRequest("/items/video_masters?" + lookup, token)).data;
+    if (!master?.id || !master.is_default) throw httpError(502, "无法确认默认版本，请重新读取作品。");
+  } else {
+    const route = replaced ? `/items/video_masters/${replaced.id}` : "/items/video_masters";
+    master = (await directusRequest(route, token, { method: replaced ? "PATCH" : "POST", body: masterPayload })).data;
   }
 
   for (const staleMaster of existingMasters.slice(1)) {
@@ -8140,7 +8160,7 @@ async function createOrUpdateDirectusRecords(
     });
   }
 
-  return { project, master, publication };
+  return master;
 }
 
 async function findMastersByIdentity(token, projectId, metadata) {
@@ -8161,25 +8181,6 @@ async function findMastersByIdentity(token, projectId, metadata) {
   return data.data || [];
 }
 
-async function clearDefaultMasters(token, projectId, keepMasterId) {
-  const params = new URLSearchParams({
-    "filter[project_id][_eq]": String(projectId),
-    "filter[is_default][_eq]": "true",
-    limit: "-1"
-  });
-  const data = await directusRequest(`/items/video_masters?${params.toString()}`, token);
-
-  for (const master of data.data) {
-    if (String(master.id) === String(keepMasterId)) continue;
-    await directusRequest(`/items/video_masters/${master.id}`, token, {
-      method: "PATCH",
-      body: {
-        is_default: false
-      }
-    });
-  }
-}
-
 async function replacementMaster(token, projectId, metadata) {
   const params = new URLSearchParams({
     fields: "id,project_id,processing_mode,type,is_default,sort_order,label,notes",
@@ -8197,7 +8198,7 @@ async function resolveVideoUploadProject(fields) {
   let project;
   if (fields.projectId) {
     const id = String(fields.projectId);
-    if (!/^[1-9]\d*$/.test(id)) throw httpError(400, "Invalid projectId.");
+    if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) throw httpError(400, "Invalid projectId.");
     project = (await directusRequest(`/items/video_projects/${id}`, token)).data;
     if (!project) throw httpError(404, "Video project no longer exists.");
   } else {
@@ -8335,7 +8336,7 @@ async function prepareImfPlayback(imf, metadata, sourceProbe, outputDir) {
   const playbackPath = path.join(outputDir, "hdr10.mp4");
   const conversion = buildImfEncode(imf, playbackPath);
   try {
-    await runProcess(FFMPEG_PATH, conversion.args);
+    await runProcess(FFMPEG_PATH, conversion.args, { stage: "converting_imf", duration: imf.video.seconds });
     const probe = await probeVideo(playbackPath);
     const contract = buildColorContract(probe, metadata);
     const sourceContract = buildColorContract(sourceProbe, metadata);
@@ -8401,6 +8402,7 @@ function applyImfDelivery(metadata) {
 }
 
 async function prepareVideoPrimary(parsed, metadata, { onFormat = () => {}, tools, requireSdr } = {}) {
+  await mediaContext.getStore()?.reporter?.stage("probing");
   const paired = await identifyPairedSources(parsed, metadata);
   if (metadata.sourceKind !== "master_package") validateProcessingPolicy(metadata);
   const packageInfo =
@@ -8505,6 +8507,7 @@ function workerRendition(probe, sourceContract, finalized) {
 }
 
 async function verifyDirectRendition(source, probe, finalized, options = {}) {
+  await mediaContext.getStore()?.reporter?.stage("checking_media");
   const report = { status: "passed", video: [], audio: [] };
   const signal = mediaContext.getStore().signal;
   async function compare(from, to, before, after, conversion, imf, alternate, variant) {
@@ -8579,6 +8582,9 @@ async function computeVideoJob(job, tools) {
   // The remote peer never names a destination directory or submits FFmpeg arguments.
   const parsed = { fields: job.fields, files, file: files.videos[0] };
   const metadata = normalizeUpload({ ...job.fields, title: "Worker", slug: job.id });
+  // Use the same private subtree for the encoder's files and the local HLS
+  // path guard. Durable relay originals live above this disposable directory.
+  if (job.durable) metadata.slug = job.id + "/work";
   metadata.storageTargetId = "local";
   const main = await prepareVideoPrimary(parsed, metadata, { tools, requireSdr: job.direct && job.generateSdr });
   if (job.direct) {
@@ -8724,6 +8730,7 @@ async function receiveWorkerVideo(id, parsed, metadata, { generateSdr, checkpoin
   const folder = await fsp.mkdtemp(path.join(parsed.tempDir, "returned-"));
   const { primary, secondary } = await videoWorkers.process(id, {
     files: parsed.direct?.originals ?? files, direct: parsed.direct, metadata, folder, checkpoint, generateSdr,
+    messages: parsed.messages, reporter: parsed.reporter,
     signal: mediaContext.getStore()?.signal,
     clip: parsed.fields.dolbyXmlClipName || parsed.fields.dolby_xml_clip_name
   });
@@ -8785,6 +8792,29 @@ async function receiveWorkerVideo(id, parsed, metadata, { generateSdr, checkpoin
     sourceContract: primary.sourceContract, dolbySidecar: primary.dolbySidecar, finalized, companionInput, remoteSdr };
 }
 
+async function prepareVideoPublication(parsed, metadata, project, processor, context) {
+  const prepared = processor === "local"
+    ? await prepareVideoPrimary(parsed, metadata, { onFormat: context.onFormat })
+    : await receiveWorkerVideo(processor, parsed, metadata, { ...context, generateSdr: !project });
+  const { packageInfo, imf, imfPlayback, hlsInspection, sourcePath, rawProbe, probe,
+    sourceContract, dolbySidecar, finalized, companionInput, remoteSdr } = prepared;
+  // A resumed local pair recreates its working links under the current spool.
+  // The original input ordinal survives a directory move and reversed HDR/SDR order.
+  const videoIndex = companionInput?.file ? parsed.files.videos?.indexOf(companionInput.file) : undefined;
+  return {
+    metadata, projectId: project?.id ?? null, sourcePath, probe, sourceContract, dolbySidecar, finalized, remoteSdr,
+    companionInput: companionInput && { ...companionInput, file: undefined, videoIndex },
+    sourceHash: imf ? await hashImfPackage(packageInfo.files) : undefined,
+    sourceProbe: imf ? { ...probe, rawProbe } : undefined,
+    sdrSource: imfPlayback?.playbackPath || hlsInspection?.playlistPath,
+    sdrProbe: imfPlayback?.probe, sdrContract: imfPlayback?.contract,
+    archiveDir: packageInfo?.packageDir,
+    masterPackage: packageInfo ? { fileCount: packageInfo.files.length,
+      sourceFile: path.relative(packageInfo.packageDir, packageInfo.sourcePath).split(path.sep).join("/"),
+      sidecarCount: packageInfo.sidecars.length } : null
+  };
+}
+
 async function handleUploadNow(req, res, { parsedInput, background = false, checkpoint = async () => {} } = {}) {
   let parsed = null;
   let releaseProcessingSlot;
@@ -8812,38 +8842,42 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
     if (!resourceLimits.enabled && !background) releaseProcessingSlot = await videoProcessingSlots.acquire();
     // A caller that left while queued must not start a costly conversion.
     if (!background && res.destroyed) return;
-    const { metadata, project: existingProject } = await resolveVideoUploadProject(parsed.fields);
-    if (metadata.replaceMasterId && (parsed.files.sdrVideo || parsed.files.videos?.length > 1)) {
+    const { metadata: requested, project: existingProject } = await resolveVideoUploadProject(parsed.fields);
+    if (requested.replaceMasterId && (parsed.files.sdrVideo || parsed.files.videos?.length > 1)) {
       throw httpError(400, "一次只能替换一个播放版本。");
     }
-    metadata.storageTargetId = videoStorage.target(parsed.fields.storageTargetId);
-    if (metadata.storageTargetId === "nas") await videoStorage.checkNas();
+    requested.storageTargetId = videoStorage.target(parsed.fields.storageTargetId);
+    if (requested.storageTargetId === "nas") await videoStorage.checkNas();
     const processor = parsed.fields.processingServerId || "local";
-    const { packageInfo, imf, imfPlayback, hlsInspection, sourcePath, rawProbe, probe,
-      sourceContract, dolbySidecar, finalized, companionInput, remoteSdr } = processor === "local"
-      ? await prepareVideoPrimary(parsed, metadata, { onFormat })
-      : await receiveWorkerVideo(processor, parsed, metadata, { generateSdr: !existingProject, checkpoint, pendingImports, onFormat });
-    const sourceHash = imf ? await hashImfPackage(packageInfo.files) : undefined;
-    // Once publication starts a lost response may already have a CMS owner.
-    // Rollback is safe only up to and including a failed journal write.
-    await checkpoint("publishing");
-    pendingImports.length = 0;
+    const staged = parsed.prepared || await prepareVideoPublication(parsed, requested, existingProject, processor,
+      { checkpoint, pendingImports, onFormat });
+    if (staged.projectId !== (existingProject?.id ?? null)) {
+      throw httpError(409, "作品已发生变化，请核对目标后重新提交。");
+    }
+    const { metadata, sourcePath, probe, sourceContract, finalized, remoteSdr } = staged;
+    if (background && metadata.storageTargetId === "oss") {
+      // Persist the verified files and their immutable OSS keys before the
+      // first PUT. A retry or restart can finish a partial transfer in place.
+      await checkpoint("storing", staged);
+      pendingImports.length = 0;
+    }
+    const publication = metadata.storageTargetId === "oss"
+      ? await videoStorage.publish({ sourcePath, playlistPath: finalized.playlistPath, archiveDir: staged.archiveDir })
+      : null;
+    let publishing = false;
+    async function beforeWrite() {
+      if (publishing) return;
+      // Reads and OSS transfers can be replayed. The first CMS mutation
+      // (including a cover, new parent or quarantine) may commit without a reply.
+      await checkpoint("publishing");
+      publishing = true;
+      pendingImports.length = 0;
+    }
     const records = await createOrUpdateDirectusRecords(
-      metadata,
-      sourcePath,
-      finalized.playlistPath,
-      probe,
-      parsed.files,
-      dolbySidecar,
-      {
-        project: existingProject || undefined,
-        archiveDir: packageInfo?.packageDir,
-        sourceHash,
-        sourceContract,
-        outputContract: finalized.outputContract,
-        sourceProbe: imf ? { ...probe, rawProbe } : probe,
-        outputProbe: finalized.outputProbe,
-        verification: finalized.verification
+      metadata, sourcePath, finalized.playlistPath, probe, parsed.files, staged.dolbySidecar, {
+        project: existingProject || undefined, beforeWrite, publication, sourceHash: staged.sourceHash, sourceContract,
+        outputContract: finalized.outputContract, sourceProbe: staged.sourceProbe || probe,
+        outputProbe: finalized.outputProbe, verification: finalized.verification
       }
     );
     onPublished(records.publication);
@@ -8858,13 +8892,7 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
       companionSdr: null,
       sdrDerivative: null,
       sourceKind: metadata.sourceKind,
-      masterPackage: packageInfo
-        ? {
-            fileCount: packageInfo.files.length,
-            sourceFile: path.relative(packageInfo.packageDir, packageInfo.sourcePath).replace(/\\/g, "/"),
-            sidecarCount: packageInfo.sidecars.length
-          }
-        : null,
+      masterPackage: staged.masterPackage,
       sourceUrl: mediaUrlFromPath(sourcePath),
       hlsUrl: mediaUrlFromPath(finalized.playlistPath),
       probe,
@@ -8877,6 +8905,8 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
     // during secondary registration must not lose its cleanup receipt.
     await checkpoint("derivatives", response, publications.length ? publications.slice() : undefined);
 
+    const companionInput = staged.companionInput && { ...staged.companionInput,
+      file: parsed.files.videos?.[staged.companionInput.videoIndex] || parsed.files.sdrVideo };
     let companionSdr = null;
     if (companionInput) {
       try {
@@ -8890,8 +8920,8 @@ async function handleUploadNow(req, res, { parsedInput, background = false, chec
     if (!existingProject && !companionInput && HDR_MASTER_TYPES.has(metadata.masterType)) {
       try {
         sdrDerivative = await createDolbySdrMaster(
-          metadata, imfPlayback?.playbackPath || hlsInspection?.playlistPath || sourcePath,
-          imfPlayback?.probe || probe, imfPlayback?.contract || sourceContract, records, onPublished, remoteSdr
+          metadata, staged.sdrSource || sourcePath, staged.sdrProbe || probe, staged.sdrContract || sourceContract,
+          records, onPublished, remoteSdr
         );
         if (sdrDerivative.master.is_default) records.master.is_default = false;
       } catch (error) {
@@ -9130,9 +9160,12 @@ async function handleRequest(req, res) {
         const data = url.searchParams.has("section")
           ? await homePortfolio.candidates(url.searchParams)
           : await homePortfolio.editor();
+        if (data.revision) res.setHeader("ETag", data.revision);
         sendJson(res, 200, data);
       } else if (req.method === "PATCH") {
-        sendJson(res, 200, await homePortfolio.saveCuration(await readJsonBody(req, 24 * 1024)));
+        const data = await homePortfolio.saveCuration(await readJsonBody(req, 24 * 1024), req.headers["if-match"]);
+        res.setHeader("ETag", data.revision);
+        sendJson(res, 200, data);
       } else throw httpError(405, "不支持此请求方法。");
     } catch (error) { throw cmsAccessError(error); }
     return;
@@ -9229,6 +9262,13 @@ async function handleRequest(req, res) {
     return;
   }
 
+  if (req.method === "GET" && url.pathname === "/uploads/video-workers/monitor") {
+    requireUploadAuth(req, false);
+    res.setHeader("Cache-Control", "private, no-store");
+    sendJson(res, 200, videoUploads.monitor());
+    return;
+  }
+
   if (url.pathname === "/uploads/video-workers" || url.pathname.startsWith("/uploads/video-workers/")) {
     const action = url.pathname.slice("/uploads/video-workers/".length);
     requireUploadAuth(req, action !== "connections" && action !== "connect");
@@ -9248,7 +9288,7 @@ async function handleRequest(req, res) {
   if (url.pathname.startsWith("/uploads/video-sessions/")) {
     requireUploadAuth(req);
     res.setHeader("Cache-Control", "no-store");
-    const match = url.pathname.match(/^\/uploads\/video-sessions\/([^/]+)(?:\/(direct|complete|cancel|retry-processing|review-delivery|files\/(\d+)))?$/);
+    const match = url.pathname.match(/^\/uploads\/video-sessions\/([^/]+)(?:\/(events|direct|complete|cancel|retry-processing|review-delivery|files\/(\d+)))?$/);
     if (!match) throw httpError(404, "Upload route not found.");
     const [, id, action, fileIndex] = match;
     if (req.method === "PUT" && !action) {
@@ -9259,15 +9299,36 @@ async function handleRequest(req, res) {
       body.fields.storageTargetId = videoStorage.target(body.fields.storageTargetId);
       if (body.fields.storageTargetId === "nas") await videoStorage.checkNas();
       const processorId = body.fields.processingServerId ?? videoUploads.previousProcessor(id);
-      const worker = videoWorkers.resolve(processorId);
+      const automatic = processorId === "auto";
+      const worker = automatic ? null : videoWorkers.resolve(processorId);
       // Pin the actual worker, not its mutable display name or the current default.
-      if (worker) body.fields.processingServerId = worker.id;
+      if (automatic) body.fields.processingServerId = "auto";
+      else if (worker) body.fields.processingServerId = worker.id;
       sendJson(res, 201, await videoUploads.create(id, body, async manifest => {
-        if (!worker) return;
-        await videoWorkers.preflight(worker, manifest.fields, manifest.files).catch(error => {
+        // A bookmarked editor may refer to a deleted project or retired master.
+        // Recheck again at publication since a large transfer can take hours.
+        if (manifest.fields.projectId || manifest.fields.replaceMasterId) {
+          await resolveVideoUploadProject(manifest.fields).catch(error => {
+            // A retired target is a definite refusal of this new manifest.
+            // Reserve 409 for concurrent session operations the browser can retry.
+            if (error.statusCode === 409 && !error.directusHttpStatus) throw httpError(422, error.message);
+            throw cmsAccessError(error);
+          });
+          if (manifest.fields.replaceMasterId && (manifest.files.some(file => file.field === "sdrVideo") ||
+              manifest.files.filter(file => file.field === "video").length > 1)) {
+            throw httpError(400, "一次只能替换一个播放版本。");
+          }
+        }
+        if (!worker && !automatic) return;
+        const check = automatic ? videoWorkers.candidates(manifest.fields, manifest.files)
+          : videoWorkers.preflight(worker, manifest.fields, manifest.files);
+        await check.catch(error => {
           throw httpError(error.statusCode === 413 ? 413 : 422, error.message);
         });
       }));
+    } else if (req.method === "GET" && action === "events") {
+      const delta = await videoUploads.events(id, url.searchParams, res);
+      if (!res.destroyed) sendJson(res, 200, delta);
     } else if (req.method === "GET" && !action) sendJson(res, 200, await videoUploads.progress(id));
     else if (req.method === "GET" && fileIndex !== undefined) sendJson(res, 200, videoUploads.receipts(id, Number(fileIndex)));
     else if (req.method === "PATCH" && fileIndex !== undefined) sendJson(res, 200, await videoUploads.append(id, Number(fileIndex), req));
@@ -9278,7 +9339,8 @@ async function handleRequest(req, res) {
       sendJson(res, 202, await videoUploads.complete(id, body?.roots));
     }
     else if (req.method === "POST" && action === "retry-processing") {
-      sendJson(res, 202, await videoUploads.retryProcessing(id));
+      const command = await readJsonBody(req, 1024);
+      sendJson(res, 202, await videoUploads.retryProcessing(id, command?.messageId));
     }
     else if (req.method === "POST" && action === "review-delivery") {
       const result = await videoUploads.reviewDelivery(id, await readJsonBody(req, 1024));
@@ -9329,13 +9391,14 @@ async function handleRequest(req, res) {
 const videoUploads = createVideoUploadStore({
   root: VIDEO_UPLOAD_ROOT,
   directUploads: videoWorkers.directUploads,
+  candidates: videoWorkers.candidates, discardRelay: videoWorkers.discardRelay,
   completeStorage: videoStorage.enabled ? videoStorage.complete : undefined,
   mediaRoot: MEDIA_ROOT, maxFileBytes: MAX_UPLOAD_BYTES, maxCoverBytes: MAX_ARTICLE_IMAGE_BYTES,
   maxTotalBytes: positiveInteger(env.VIDEO_UPLOAD_MAX_BYTES, 8 * 1024 ** 3),
   quotaBytes: positiveInteger(env.VIDEO_UPLOAD_QUOTA_BYTES, 20 * 1024 ** 3),
   maxSessions: positiveInteger(env.VIDEO_UPLOAD_MAX_SESSIONS, 32),
   remoteConcurrency: positiveInteger(env.VIDEO_REMOTE_CONCURRENCY, 2),
-  checkWorker: id => videoWorkers.check(videoWorkers.resolve(id)),
+  checkWorker: videoWorkers.checkWaiting,
   ttlMs: positiveInteger(env.VIDEO_UPLOAD_TTL_HOURS, 168) * 3600_000,
   canProcess: () => !maintenanceMode,
   async processUpload(parsed, checkpoint) {
@@ -9347,8 +9410,9 @@ const videoUploads = createVideoUploadStore({
       if (maintenanceMode) throw httpError(503, "Server is in maintenance mode.");
       activeWriteRequests++;
       try {
-        await checkpoint("processing");
-        return await handleUploadNow(null, null, { parsedInput: parsed, background: true, checkpoint });
+        if (!parsed.prepared) await checkpoint("processing");
+        return await mediaContext.run({ reporter: parsed.reporter }, () =>
+          handleUploadNow(null, null, { parsedInput: parsed, background: true, checkpoint }));
       } finally { activeWriteRequests--; }
     } finally { release?.(); }
   }
@@ -9377,7 +9441,7 @@ if (probeMode) {
   delete process.env.VIDEO_WORKER_TOKEN;
   startVideoWorker({ env, readJsonBody, sendJson, sha256File, probe: workerCapabilities,
     managerRoot: process.argv.includes("--managed") ? REPO_ROOT : undefined,
-    compute: (job, signal, tools) => mediaContext.run({ signal, workerRoot: job.folder }, () => computeVideoJob(job, tools))
+    compute: (job, signal, tools) => mediaContext.run({ signal, workerRoot: job.folder, reporter: job.reporter }, () => computeVideoJob(job, tools))
   }).catch(error => {
     console.error("[worker] Startup failed:", error.message);
     process.exitCode = 1;
@@ -9643,11 +9707,7 @@ function contentType(filePath) {
   const ext = path.extname(filePath).toLowerCase();
 
   return (
-    {
-      ".m3u8": "application/vnd.apple.mpegurl",
-      ".ts": "video/mp2t",
-      ".m4s": "video/iso.segment",
-      ".mp4": "video/mp4",
+    hlsResourceType(filePath) || {
       ".mov": "video/quicktime",
       ".sog": "application/octet-stream",
       ".ply": "application/octet-stream",

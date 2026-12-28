@@ -1,4 +1,5 @@
 const path = require("node:path");
+const { hlsResourceType } = require("./hls-metadata.cjs");
 
 function localMediaPath(value) {
   if (typeof value !== "string" || !value.startsWith("/media/")) return null;
@@ -28,7 +29,7 @@ async function canReadMedia(relative, access, request, publicFiles = new Set()) 
       // A legacy root playlist must not implicitly publish sibling source archives.
       const archive = ["source", "source-package"].includes(directory?.toLowerCase());
       if (!archive && hls?.startsWith(projectPath) && pathname.startsWith(path.posix.dirname(hls) + "/") &&
-          [".m3u8", ".m4s", ".ts", ".mp4", ".aac", ".vtt", ".key"].includes(path.posix.extname(relative).toLowerCase())) return true;
+          hlsResourceType(relative)) return true;
     }
     if (rows.length < 100) break;
   }

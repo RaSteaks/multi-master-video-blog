@@ -11,6 +11,7 @@ function loadServer(root, ffmpeg, ffprobe) {
     ...require("../../src/video-integrity.cjs"), ...require("../../src/hls-metadata.cjs"),
     ...require("../../src/video-content-check.cjs"),
     ...require("../../src/video-worker-protocol.cjs"),
+    ...require("../../src/video-task-events.cjs"),
     ...require("../../src/video-color-evidence.cjs"),
     ...require("../../src/multipart-utils.cjs"),
     newVideoProject: require("../../src/video-projects.cjs").newVideoProject,
@@ -26,6 +27,7 @@ function loadServer(root, ffmpeg, ffprobe) {
     // Shared storage/admission has its own focused suite; retain real media processing here.
     legacyUploadSlots: { acquire: async () => () => {} },
     videoUploads: { reserveLegacy: async () => () => {} },
+    videoProjects: require("../../src/video-projects.cjs").createVideoProjects({}),
     videoWorkers: require("../../src/video-workers.cjs").createVideoWorkers({ env: {}, root }),
     videoStorage: require("../../src/video-storage.cjs").createVideoStorage({ mediaRoot: root }),
     VIDEO_PROCESS_TIMEOUT_MS: 3600000, VIDEO_SDR_PROCESS_TIMEOUT_MS: 3600000,

@@ -10,6 +10,7 @@ import {
   useState,
   useSyncExternalStore,
   type CSSProperties,
+  type ReactNode,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
 } from "react";
@@ -323,6 +324,7 @@ type PlayerControlsProps = {
   onSeek(time: number): void;
   visible: boolean;
   masters: VideoMaster[];
+  audioControl: ReactNode;
   showMasterMenu: boolean;
   activeMaster: VideoMaster;
   hdrUnsupported(master: VideoMaster): boolean;
@@ -342,7 +344,7 @@ type PlayerControlsProps = {
  * fullscreen on the right. On a phone page the master menu is anchored to the picture.
  */
 export function PlayerControls({
-  videoRef, clock, heldTime, onSeek, visible, masters, showMasterMenu, activeMaster, hdrUnsupported, onSelect, addMaster,
+  videoRef, clock, heldTime, onSeek, visible, masters, audioControl, showMasterMenu, activeMaster, hdrUnsupported, onSelect, addMaster,
   menuOpen, onMenuOpenChange, infoOpen, onToggleInfo, fullscreen, onToggleFullscreen,
 }: PlayerControlsProps) {
   const menuId = useId();
@@ -639,6 +641,7 @@ export function PlayerControls({
             </span>
           </div>
           <div className="player-bar-end">
+            {audioControl}
             {showMasterMenu ? <button
               ref={triggerRef}
               type="button"

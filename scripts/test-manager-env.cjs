@@ -182,6 +182,8 @@ test("worker settings validate TLS and paths, hide credentials and preserve the 
     FFPROBE_PATH: path.join(root, "ffprobe"), VIDEO_WORKER_ROOT: path.join(root, "working files") };
   const payload = { file: "worker", changes, etag: initial.etag, apply: true };
   for (const bad of [
+    { VIDEO_WORKER_SSH_TARGET: "-Fconfig" }, { VIDEO_WORKER_SSH_PORT: "80" },
+    { VIDEO_WORKER_SSH_TARGET: "worker@example.org", VIDEO_WORKER_HOST: "localhost" },
     { VIDEO_WORKER_TOKEN: "bad" }, { VIDEO_WORKER_PORT: "8060" }, { VIDEO_WORKER_CONCURRENCY: "0" },
     { VIDEO_WORKER_ROOT: "../folder" }, { VIDEO_WORKER_HOST: "192.0.2.51" }, { VIDEO_WORKER_TLS_CERT: path.join(root, "tls.pem") }
   ]) await assert.rejects(manager.prepare({ ...payload, changes: { ...changes, ...bad } }), { statusCode: 400 });
@@ -221,8 +223,70 @@ test("switching worker volumes protects active and stopped direct inboxes but pe
   await assert.rejects(prepare(move), /直收任务/);
   await assert.rejects(prepare(move, true), /直收任务/);
   await fs.rmdir(inbox);
+  const job = path.join(old, "jobs", require("node:crypto").randomUUID());
+  await fs.mkdir(job, { recursive: true });
+  await fs.writeFile(path.join(job, "relay.json"), "{}");
+  await assert.rejects(prepare(move), /中转任务/);
+  await fs.unlink(path.join(job, "relay.json"));
   await (await prepare(move, true)).commit();
   assert.equal((await manager.view("worker")).fields.find(field => field.key === "VIDEO_WORKER_ROOT").value, move.VIDEO_WORKER_ROOT);
+});
+
+test("a primary spool move preserves an interrupted upload, the worker registry and pending outboxes", async t => {
+  const { manager, root, filename } = await fixture(t, { platform: "win32", restart: async () => {},
+    activity: async () => null, apiStopped: async () => true });
+  const source = path.join(root, "old", "uploads"), target = path.join(root, "new", "uploads");
+  const id = require("node:crypto").randomUUID();
+  const workerId = require("node:crypto").randomUUID();
+  const sessionDir = path.join(source, id);
+  await fs.mkdir(sessionDir, { recursive: true });
+  await fs.writeFile(filename, "VIDEO_UPLOAD_ROOT=" + source + "\n");
+  const registry = { defaultId: workerId, servers: [{ id: workerId, name: "Worker", origin: "http://127.0.0.1:8061", token: "a".repeat(40) }] };
+  await fs.writeFile(path.join(source, "processing-servers.json"), JSON.stringify(registry));
+  await fs.writeFile(path.join(sessionDir, "session.json"), JSON.stringify({ id, state: "receiving", phase: "uploading",
+    expiresAt: Date.now() + 3600000, total: 8, fields: { processingServerId: workerId }, files: [{ name: "take.mp4", size: 8, offset: 4, chunks: [] }] }));
+  await fs.writeFile(path.join(sessionDir, "0.bin"), "take");
+  const outbox = path.join(source, "../video-oss");
+  await fs.mkdir(outbox);
+  await fs.writeFile(path.join(outbox, id + ".json"), "[]");
+  const change = async (apply = true) => manager.prepare({ file: "api", changes: { VIDEO_UPLOAD_ROOT: target },
+    etag: (await manager.view("api")).etag, apply }, true);
+  for (const apply of [false, true]) await assert.rejects(change(apply), { statusCode: 409 });
+  const backupRoot = path.join(root, "backup");
+  await fs.mkdir(path.join(backupRoot, "apps/api"), { recursive: true });
+  await fs.writeFile(path.join(backupRoot, "apps/api/.env"), "VIDEO_UPLOAD_ROOT=" + target + "\n");
+  const backup = await createConfigTransfer(backupRoot).exportConfig("spool fixture password");
+  const restore = () => createConfigTransfer(root).importConfig("spool fixture password", backup, manager.checkImportedSpool);
+  await assert.rejects(restore(), { statusCode: 409 });
+  assert.equal(parseEnv(await fs.readFile(filename, "utf8")).VIDEO_UPLOAD_ROOT, source);
+  await fs.cp(source, target, { recursive: true });
+  await assert.rejects(change(), { statusCode: 409 });
+  await fs.cp(outbox, path.join(target, "../video-oss"), { recursive: true });
+  await fs.writeFile(path.join(target, id, "0.bin"), "oops");
+  await assert.rejects(change(), { statusCode: 409 });
+  await fs.writeFile(path.join(target, id, "0.bin"), "take");
+  const unlock = await require("../apps/api/src/video-spool.cjs").lockSpool(source, "fixture");
+  const installedCheck = () => JSON.parse(execFileSync(process.execPath, [path.join(__dirname, "verify-upload-spool.cjs"), "api"],
+    { input: JSON.stringify({ previous: source, next: target }), encoding: "utf8" }));
+  try {
+    await assert.rejects(change(), /停止/);
+    assert.deepEqual(installedCheck(), { ok: false, reason: "busy" });
+  } finally { await unlock(); }
+  assert.deepEqual(installedCheck(), { ok: true, moved: true });
+  const native = createEnvFiles({ root, helper: (slot, input, command) => {
+    assert.deepEqual(command, ["/usr/bin/sudo", "-n", "-u", "video-blog", "--", "/usr/local/libexec/video-blog-verify-upload-spool"]);
+    return privileged(slot, input, [process.execPath, path.join(__dirname, "verify-upload-spool.cjs")]);
+  } });
+  assert.equal(await native.verifyNativeSpool(source, target), true);
+  await assert.rejects(native.verifyNativeSpool(source, path.join(root, "empty")), { statusCode: 409 });
+  await (await change()).commit();
+  const selected = parseEnv(await fs.readFile(filename, "utf8")).VIDEO_UPLOAD_ROOT;
+  const workers = require("../apps/api/src/video-workers.cjs").createVideoWorkers({ env: { VIDEO_WORKER_ORIGINS: registry.servers[0].origin }, root: selected });
+  await workers.init();
+  assert.equal(workers.list().defaultId, workerId);
+  const uploads = require("../apps/api/src/video-upload-store.cjs").createVideoUploadStore({ root: selected, mediaRoot: path.join(root, "media"), canProcess: () => false });
+  await uploads.init();
+  try { assert.equal(uploads.status(id).files[0].offset, 4); } finally { await uploads.close(); }
 });
 
 test("only fixed regular files can be edited, including when the target changes after preview", async t => {
@@ -615,33 +679,51 @@ test("native deployment runs release, mutable-tree and maintenance work as the s
     async function stub(name, body) {
       await fs.writeFile(path.join(root, name), "#!/bin/sh\nset -e\n" + body + "\n", { mode: 0o700 });
     }
-    for (const cmd of ["flock", "systemctl", "curl", "mv"]) await stub(cmd, "exit 0");
+    for (const cmd of ["flock", "curl", "mv"]) await stub(cmd, "exit 0");
+    await stub("systemctl", 'echo "unit $*" >> "$TEST_ROOT/order"');
     await stub("git", 'if [ "$3" = rev-parse ]; then echo abcdef123456; fi');
     await stub("readlink", 'echo "$TEST_ROOT/previous"');
-    await stub("ln", 'test "$3" = "$TEST_ROOT/opt/current.next"');
+    await stub("ln", 'case "$3" in "$TEST_ROOT/opt/current.next"|"$TEST_ROOT/opt/current.rollback") exit 0 ;; *) exit 1 ;; esac');
     await stub("runuser", [
       'test "$1 $2 $3" = "-u video-blog --"', "shift 3",
       'test ! -e /dev/fd/9',
       'echo "$*" >> "$TEST_ROOT/calls"',
+      'echo "$*" >> "$TEST_ROOT/order"',
       'case "$1" in',
       '  fixture-node) echo low-4gb ;;',
       '  mkdir) shift; /bin/mkdir "$@" ;;',
-      '  tar) cat >/dev/null ;;',
-      '  env|ln) exit 0 ;;',
+      '  tar) cat >/dev/null; mkdir -p "$4/scripts"; touch "$4/scripts/video-version-schema.cjs" ;;',
+      '  env) case "$*" in *--check-video-versions) test -z "$FAIL_SCHEMA" ;; esac ;;',
+      '  ln) exit 0 ;;',
       '  *) exit 1 ;;', 'esac'
     ].join("\n"));
-    execFileSync("bash", ["update.sh", root, "main"], {
+    execFileSync("bash", ["update.sh", root, "main", "--upgrade-schema"], {
       cwd: root, env: { TEST_ROOT: root, PATH: root + ":/usr/bin:/bin" }, timeout: 10000
     });
     const calls = (await fs.readFile(path.join(root, "calls"), "utf8")).trim().split("\n");
     assert.deepEqual(calls.map(line => line.split(" ")[0]),
-      ["fixture-node", "env", "mkdir", "tar", "env", "env", "mkdir", "ln", "ln", "env", "env"]);
+      ["fixture-node", "env", "mkdir", "tar", "env", "env", "mkdir", "ln", "ln", "env", "env", "env", "env", "env"]);
     assert.match(calls[1], /maintenance\.cjs drain$/);
     assert.match(calls[1], /API_INTERNAL_URL=http:\/\/127\.0\.0\.1:8060 /);
     assert.match(calls[9], /DIRECTUS_URL=http:\/\/127\.0\.0\.1:8055 /);
     assert.match(calls[9], /directus-health\.cjs$/);
-    assert.match(calls[10], /API_INTERNAL_URL=http:\/\/127\.0\.0\.1:8060 /);
-    assert.match(calls[10], /maintenance\.cjs off$/);
+    assert.match(calls[10], /setup-directus-schema\.cjs --upgrade-only$/);
+    assert.match(calls[11], /setup-directus-schema\.cjs --check-video-versions$/);
+    assert.match(calls[13], /API_INTERNAL_URL=http:\/\/127\.0\.0\.1:8060 .*maintenance\.cjs off$/);
+    const order = await fs.readFile(path.join(root, "order"), "utf8");
+    assert.ok(order.indexOf("--check-video-versions") < order.indexOf("unit start video-blog-cms video-blog-api"));
+    // The ordinary two-argument deployment only checks. A failed check
+    // restores the old release before any public service is restarted.
+    await fs.rm(path.join(root, "opt/releases"), { recursive: true });
+    await fs.mkdir(path.join(root, "opt/releases"));
+    await fs.writeFile(path.join(root, "order"), "");
+    assert.throws(() => execFileSync("bash", ["update.sh", root, "main"], {
+      cwd: root, env: { TEST_ROOT: root, PATH: root + ":/usr/bin:/bin", FAIL_SCHEMA: "1" }, stdio: "pipe", timeout: 10000
+    }), /--upgrade-schema/);
+    const rollback = await fs.readFile(path.join(root, "order"), "utf8");
+    assert.doesNotMatch(rollback, /--upgrade-only/);
+    assert.ok(rollback.indexOf("unit stop video-blog-web video-blog-api video-blog-cms") > rollback.indexOf("--check-video-versions"));
+    assert.ok(rollback.indexOf("unit start video-blog-cms video-blog-api") > rollback.indexOf("unit stop video-blog-web video-blog-api video-blog-cms"));
   });
 
 test("standalone writer rejects invalid arguments, links, syntax, size and stale content and keeps private history",

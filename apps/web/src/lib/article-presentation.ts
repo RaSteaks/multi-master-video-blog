@@ -240,7 +240,7 @@ export function languageReading(tree: Root, items: OutlineItem[], languages: str
   return result;
 }
 
-export function articleDescription(tree: Root, primary?: string) {
+export function articleDescription(tree: Root, primary?: string, limit = 160) {
   const preferred: string[] = [];
   const fallback: string[] = [];
   function append(text: string, lang: string) {
@@ -273,5 +273,5 @@ export function articleDescription(tree: Root, primary?: string) {
     elements(node).forEach(child => collect(child, lang));
   }
   elements(tree).forEach(node => collect(node, ""));
-  return (preferred.length ? preferred : fallback).join(" ").replace(/\s+/gu, " ").slice(0, 160);
+  return (preferred.length ? preferred : fallback).join(" ").replace(/\s+/gu, " ").slice(0, limit);
 }

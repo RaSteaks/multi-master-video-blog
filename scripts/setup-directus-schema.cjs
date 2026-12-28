@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { checkSchemaUrl, redactSchemaOutput } = require("./schema-diagnostics.cjs");
+const { verifyVideoVersionSchema } = require("./video-version-schema.cjs");
 const {
   loadDirectusEnv,
   openDirectusDatabase,
@@ -1686,12 +1687,17 @@ async function ensureVideoVersions(token) {
 
 async function main() {
   const args = process.argv.slice(2);
-  const narrow = ["--home-portfolio-only", "--video-source-format-only", "--video-versions-only", "--external-projects-only", "--content-order-only", "--project-layouts-only", "--image-reuse-only", "--upgrade-only"];
+  const narrow = ["--home-portfolio-only", "--video-source-format-only", "--video-versions-only", "--check-video-versions", "--external-projects-only", "--content-order-only", "--project-layouts-only", "--image-reuse-only", "--upgrade-only"];
   if (args.length > 1 || args.some((arg) => !narrow.includes(arg))) {
     throw new Error(`Usage: node scripts/setup-directus-schema.cjs [${narrow.join(" | ")}]`);
   }
   checkSchemaUrl(baseUrl);
   const token = await login();
+
+  if (args.includes("--check-video-versions")) {
+    await verifyVideoVersionSchema(route => request(route, { token }));
+    return;
+  }
 
   if (args.includes("--home-portfolio-only")) {
     await ensureField(token, "site_settings", fields.site_settings.find(field => field.field === "home_portfolio"));

@@ -8,7 +8,7 @@ import remarkMath from "remark-math";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 import { describe, expect, it } from "vitest";
-import { MarkdownContent, renderArticleMarkdown } from "../components/MarkdownContent";
+import { articleExcerpt, MarkdownContent, renderArticleMarkdown } from "../components/MarkdownContent";
 import { setArticleAsIs } from "./article-presentation";
 import { REMOVED_HTML_TAGS } from "./markdown-html";
 
@@ -125,6 +125,11 @@ describe("structure fidelity across messy manuscripts", () => {
 });
 
 describe("raw HTML", () => {
+  it("uses only reader-visible prose in home excerpts, including imported HTML and manual headings", () => {
+    const source = '<style>.exported { color: navy; }</style>\n\n# Title\n\n正文包含**粗体**。\n\n<iframe>hidden fallback</iframe>\n\n下一段。';
+    expect(articleExcerpt(source)).toBe("正文包含粗体。 下一段。");
+    expect(renderArticleMarkdown({ children: source }).description).toBe(articleExcerpt(source));
+  });
   it("renders structural HTML instead of escaping it", () => {
     const markup = render(read("github-readme.md"));
     expect(markup).toContain("<details>");

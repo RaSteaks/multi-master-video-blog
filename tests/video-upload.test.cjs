@@ -414,7 +414,7 @@ test("resumable uploads pin the processor and retry failed transfers without rec
 test("remote startup recovery only requeues work before the publication boundary", async t => {
   const f = await fixture(t);
   const ids = {};
-  for (const phase of ["sending", "remote_processing", "retrieving", "publishing"]) {
+  for (const phase of ["sending", "remote_processing", "retrieving", "storing", "publishing"]) {
     const id = ids[phase] = crypto.randomUUID();
     await f.store.create(id, manifest());
     await receive(f.store, id);
@@ -423,9 +423,34 @@ test("remote startup recovery only requeues work before the publication boundary
     await fs.writeFile(file, JSON.stringify({ ...journal, state: "processing", phase }));
   }
   await f.restart();
-  for (const phase of ["sending", "remote_processing", "retrieving"]) assert.equal(f.store.status(ids[phase]).state, "queued");
+  for (const phase of ["sending", "remote_processing", "retrieving", "storing"]) assert.equal(f.store.status(ids[phase]).state, "queued");
   assert.equal(f.store.status(ids.publishing).state, "interrupted");
   await assert.rejects(f.store.retryProcessing(ids.publishing), { statusCode: 409 });
+});
+
+test("canceling a failed storage transfer reclaims only its unpublished local output", async t => {
+  const id = crypto.randomUUID();
+  let prepared;
+  const f = await fixture(t, { canProcess: () => true, async processUpload(_parsed, checkpoint) {
+    await checkpoint("storing", prepared);
+    throw new Error("storage offline");
+  } });
+  const project = path.join(f.config.mediaRoot, "film");
+  const sourcePath = path.join(project, "source", "new-original.mp4");
+  const playlistPath = path.join(project, "sdr", "new", "master.m3u8");
+  const existing = path.join(project, "sdr", "existing", "master.m3u8");
+  for (const file of [sourcePath, playlistPath, existing]) {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, "fixture");
+  }
+  prepared = { metadata: { slug: "film" }, sourcePath, finalized: { playlistPath } };
+  await f.store.create(id, manifest()); await receive(f.store, id);
+  await f.store.complete(id); await f.store.drain();
+  assert.equal(f.store.status(id).canRetryProcessing, true);
+  await f.store.cancel(id); await f.restart();
+  for (const file of [sourcePath, playlistPath]) await assert.rejects(fs.access(file), { code: "ENOENT" });
+  assert.equal(await fs.readFile(existing, "utf8"), "fixture");
+  assert.equal(f.store.status(id).state, "canceled");
 });
 
 test("offline admission keeps the queue and its sources across expiry and restart without blocking another node", async t => {
@@ -764,4 +789,331 @@ test("the primary retires only empty, expired direct reservations confirmed by t
   assert.equal(f.store.status(partial).state, "receiving");
   assert.equal((await f.store.progress(partial)).files[0].offset, 4);
   assert.equal((await f.store.progress(offline)).offsetsUnavailable, true);
+});
+
+test("automatic dispatch shares idle workers and pins a confirmed relay through reconnect and restart", async t => {
+  let enabled = false, offline = false;
+  const a = crypto.randomUUID(), b = crypto.randomUUID();
+  const runs = [];
+  const f = await fixture(t, {
+    canProcess: () => enabled,
+    candidates: async () => [{ id: a }, { id: b }],
+    // The only slot is busy with this same task. Reattachment must still run.
+    checkWorker: async () => {
+      if (offline) throw Object.assign(new Error("offline"), { workerTemporary: true });
+      return { busy: true };
+    },
+    async processUpload(parsed, checkpoint) {
+      await checkpoint("sending");
+      const { attempt, admitted } = parsed.messages;
+      runs.push({ title: parsed.fields.title, worker: parsed.fields.processingServerId, attempt, admitted });
+      await parsed.messages.admit(attempt);
+      if (parsed.fields.title === "one" && !admitted) {
+        await parsed.messages.accept({ cursor: 1, events: [{ type: "processing", at: Date.now() }] });
+        throw Object.assign(new Error("disconnected"), { workerResume: true });
+      }
+      if (admitted) assert.equal(parsed.messages.cursor, 1);
+      await checkpoint("publishing");
+      return { status: "ok" };
+    }
+  });
+  const ids = [];
+  for (const title of ["one", "two"]) {
+    const id = crypto.randomUUID(), input = manifest();
+    Object.assign(input.fields, { title, processingServerId: "auto" });
+    await f.store.create(id, input);
+    await receive(f.store, id);
+    await f.store.complete(id);
+    ids.push(id);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  enabled = true;
+  await f.store.drain();
+  assert.equal(f.store.status(ids[0]).assigned, a);
+  assert.equal(f.store.status(ids[0]).phase, "waiting_worker");
+  assert.equal(f.store.status(ids[1]).assigned, b);
+  assert.equal(f.store.status(ids[1]).state, "completed");
+  assert.equal(f.store.previousProcessor(ids[0]), "auto");
+  assert.equal(f.store.workerInUse(a), true);
+  offline = true;
+  const before = f.store.status(ids[0]).events;
+  await f.store.drain();
+  assert.equal(runs.length, 2);
+  assert.deepEqual(f.store.status(ids[0]).events, before);
+  offline = false;
+  await f.restart();
+  await f.store.drain();
+  const first = runs.filter(r => r.title === "one");
+  assert.equal(first.length, 2);
+  assert.deepEqual(first[1], { ...first[0], admitted: true });
+  assert.equal(f.store.status(ids[0]).state, "completed");
+  assert.equal(f.store.status(ids[0]).events.filter(e => e.type === "admitted").length, 1);
+});
+
+test("a canceled automatic upload remains canceled while selecting a compatible processor", async t => {
+  const searching = Promise.withResolvers(), release = Promise.withResolvers();
+  let enabled = false;
+  const f = await fixture(t, {
+    canProcess: () => enabled, candidates: () => { searching.resolve(); return release.promise; },
+    directUploads: {}, processUpload: async () => assert.fail("canceled task executed")
+  });
+  const id = crypto.randomUUID(), input = manifest();
+  input.fields.processingServerId = "auto";
+  await assert.rejects(f.store.create(id, { ...input, fields: { ...input.fields, uploadPath: "direct" } }), { statusCode: 400 });
+  await f.store.create(id, input);
+  await receive(f.store, id);
+  await f.store.complete(id);
+  await new Promise(resolve => setImmediate(resolve));
+  enabled = true;
+  const pending = f.store.drain();
+  await searching.promise;
+  assert.equal((await f.store.cancel(id)).state, "canceled");
+  release.resolve([{ id: crypto.randomUUID() }]);
+  await pending;
+  assert.equal((await f.store.cancel(id)).state, "canceled");
+  assert.equal(f.store.status(id).assigned, undefined);
+});
+
+test("local progress is coalesced while ordered phase events survive restart and support offset recovery", async t => {
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  let enabled = false;
+  const f = await fixture(t, {
+    canProcess: () => enabled, async processUpload(parsed, checkpoint) {
+      await checkpoint("processing");
+      await parsed.reporter.stage("transcoding");
+      for (let percent = 1; percent < 75; percent++) parsed.reporter.update({ stage: "transcoding", percent });
+      started.resolve();
+      await finish.promise;
+      await checkpoint("publishing");
+      return { status: "ok" };
+    }
+  });
+  const id = crypto.randomUUID();
+  await f.store.create(id, manifest());
+  await receive(f.store, id);
+  await f.store.complete(id);
+  await new Promise(resolve => setImmediate(resolve));
+  enabled = true;
+  const pending = f.store.drain();
+  await started.promise;
+  const active = f.store.status(id);
+  const cursor = active.events.at(-1).sequence;
+  const connection = new PassThrough();
+  const next = f.store.events(id, new URLSearchParams({ after: String(cursor), wait: "5000" }), connection);
+  finish.resolve();
+  assert.equal(active.activity.percent, 74);
+  assert.equal(active.events.filter(e => e.type === "transcoding").length, 1);
+  assert.equal((await next).events[0].type, "publishing");
+  await pending;
+  await f.restart();
+  const latest = await f.store.events(id, new URLSearchParams({ after: String(cursor) }), connection);
+  assert.equal(latest.activity, undefined);
+  assert.deepEqual(latest.events.map(e => e.type), ["publishing", "completed"]);
+  assert.equal(latest.reset, false);
+  const snapshot = await f.store.events(id, new URLSearchParams({ after: "99999" }), connection);
+  assert.equal(snapshot.reset, true);
+  assert.equal(snapshot.state, "completed");
+  assert.equal(connection.listenerCount("close"), 0);
+  await assert.rejects(f.store.events(id, new URLSearchParams("wait=12000"), connection), { statusCode: 400 });
+  const saved = await fs.readFile(path.join(f.config.root, id, "session.json"), "utf8");
+  assert.ok(!saved.includes('"percent"'));
+});
+
+test("a lost retry response cannot enqueue a second attempt, even after another failure", async t => {
+  let enabled = false;
+  const attempts = [];
+  const f = await fixture(t, { canProcess: () => enabled, async processUpload(parsed, checkpoint) {
+    attempts.push(parsed.messages.attempt);
+    await checkpoint("sending");
+    throw new Error("incompatible worker");
+  } });
+  const id = crypto.randomUUID(), input = manifest();
+  input.fields.processingServerId = crypto.randomUUID();
+  await f.store.create(id, input);
+  await receive(f.store, id);
+  await f.store.complete(id);
+  await new Promise(resolve => setImmediate(resolve));
+  enabled = true;
+  await f.store.drain();
+  const message = crypto.randomUUID();
+  await assert.rejects(f.store.retryProcessing(id, "invalid"), { statusCode: 400 });
+  await f.store.retryProcessing(id, message);
+  await f.store.drain();
+  assert.equal(attempts.length, 2);
+  assert.notEqual(attempts[0], attempts[1]);
+  await f.restart();
+  assert.equal((await f.store.retryProcessing(id, message)).state, "failed");
+  await f.store.drain();
+  assert.equal(attempts.length, 2);
+});
+
+test("an uncertain admission retries its own reservation instead of waiting on its busy flag", async t => {
+  let enabled = false;
+  const attempts = [];
+  const f = await fixture(t, { canProcess: () => enabled, checkWorker: async () => ({ busy: true }),
+    async processUpload(parsed, checkpoint) {
+      attempts.push(parsed.messages.attempt);
+      await checkpoint("sending");
+      if (attempts.length === 1) throw Object.assign(new Error("lost receipt"), { workerUnavailable: true, admissionUncertain: true });
+      await parsed.messages.admit(parsed.messages.attempt);
+      return { status: "ok" };
+    }
+  });
+  const id = crypto.randomUUID(), input = manifest();
+  input.fields.processingServerId = crypto.randomUUID();
+  await f.store.create(id, input);
+  await receive(f.store, id);
+  await f.store.complete(id);
+  await new Promise(resolve => setImmediate(resolve));
+  enabled = true;
+  await f.store.drain();
+  assert.equal(f.store.status(id).phase, "waiting_worker");
+  await f.store.drain();
+  assert.equal(f.store.status(id).state, "completed");
+  assert.equal(attempts[0], attempts[1]);
+});
+
+test("an older upload that finishes late cannot block the relay holding the worker's only slot", async t => {
+  const worker = crypto.randomUUID(), owner = crypto.randomUUID(), other = crypto.randomUUID();
+  let enabled = false, reserved = false;
+  const attempts = [];
+  const f = await fixture(t, {
+    canProcess: () => enabled,
+    async processUpload(parsed, checkpoint) {
+      await checkpoint("sending");
+      attempts.push(parsed.fields.title);
+      if (parsed.fields.title === "owner" && !reserved) {
+        reserved = true;
+        await parsed.messages.admit(parsed.messages.attempt);
+        throw Object.assign(new Error("interrupted return"), { workerResume: true });
+      }
+      if (reserved && !parsed.messages.admitted) throw Object.assign(new Error("full"), { workerBusy: true });
+      reserved = false;
+      return { status: "ok" };
+    }
+  });
+  for (const [id, title] of [[other, "other"], [owner, "owner"]]) {
+    const input = manifest();
+    Object.assign(input.fields, { title, processingServerId: worker });
+    await f.store.create(id, input);
+    await receive(f.store, id);
+  }
+  for (const id of [owner, other]) {
+    enabled = false;
+    await f.store.complete(id);
+    await new Promise(resolve => setImmediate(resolve));
+    enabled = true;
+    await f.store.drain();
+  }
+  assert.deepEqual(attempts, ["owner", "owner", "other"]);
+  assert.equal(f.store.status(owner).state, "completed");
+  assert.equal(f.store.status(other).state, "completed");
+});
+
+test("a long poll returns the actual live stage together with the event that woke it", async t => {
+  let enabled = false;
+  const staged = Promise.withResolvers(), resume = Promise.withResolvers();
+  const f = await fixture(t, { canProcess: () => enabled, async processUpload(parsed, checkpoint) {
+    await checkpoint("processing");
+    await parsed.reporter.stage("transcoding");
+    parsed.reporter.update({ stage: "transcoding", percent: 100 });
+    staged.resolve();
+    await resume.promise;
+    await parsed.reporter.stage("checking_media");
+    return { status: "ok" };
+  } });
+  const id = crypto.randomUUID();
+  await f.store.create(id, manifest());
+  await receive(f.store, id);
+  await f.store.complete(id);
+  await new Promise(resolve => setImmediate(resolve));
+  enabled = true;
+  const work = f.store.drain();
+  await staged.promise;
+  const after = f.store.status(id).events.at(-1).sequence;
+  const read = f.store.events(id, new URLSearchParams({ after: String(after), wait: "2000" }), new PassThrough());
+  resume.resolve();
+  const snapshot = await read;
+  await work;
+  assert.equal(snapshot.events.at(-1).type, "checking_media");
+  assert.equal(snapshot.activity.stage, "checking_media");
+  assert.equal(snapshot.activity.percent, undefined);
+});
+
+test("lost relay cleanup records the cancellation before DELETE and retries only cleanup after reboot", async t => {
+  let enabled = false, runs = 0;
+  const worker = crypto.randomUUID(), id = crypto.randomUUID(), input = manifest();
+  const releases = [];
+  const f = await fixture(t, {
+    canProcess: () => enabled,
+    async processUpload(parsed, checkpoint) {
+      runs++;
+      await checkpoint("sending");
+      await parsed.messages.admit(parsed.messages.attempt);
+      throw Object.assign(new Error("interrupted return"), { workerResume: true });
+    },
+    async discardRelay(processor, attempt) {
+      const journal = JSON.parse(await fs.readFile(path.join(f.config.root, id, "session.json"), "utf8"));
+      releases.push({ processor, attempt, state: journal.state });
+      if (releases.length === 1) throw new Error("simulated connection loss");
+    }
+  });
+  input.fields.processingServerId = worker;
+  await f.store.create(id, input);
+  await receive(f.store, id);
+  await f.store.complete(id);
+  await new Promise(resolve => setImmediate(resolve));
+  enabled = true;
+  await f.store.drain();
+  const canceled = await f.store.cancel(id);
+  assert.equal(canceled.state, "canceled");
+  assert.equal(canceled.relayReleasePending, true);
+  assert.equal(f.store.workerInUse(worker), true);
+  await f.restart();
+  for (let i = 0; i < 80 && f.store.status(id).relayReleasePending; i++) {
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.equal(f.store.workerInUse(worker), false);
+  assert.equal(f.store.status(id).state, "canceled");
+  assert.equal(runs, 1);
+  assert.equal(releases.length, 2);
+  assert.equal(releases[0].processor, worker);
+  assert.equal(releases[0].state, "canceled");
+  assert.deepEqual(releases[1], releases[0]);
+});
+
+test("the primary keeps a recoverable relay until its publication or storage checkpoint is durable", async t => {
+  let enabled = false;
+  const worker = crypto.randomUUID(), released = [];
+  const f = await fixture(t, {
+    canProcess: () => enabled,
+    async processUpload(parsed, checkpoint) {
+      await checkpoint("sending");
+      await parsed.messages.admit(parsed.messages.attempt);
+      await checkpoint("retrieving");
+      if (parsed.fields.storageTargetId === "oss") await checkpoint("storing", { verified: true });
+      await checkpoint("publishing");
+      return { status: "ok" };
+    },
+    async discardRelay(processor, attempt) {
+      for (const id of ids) {
+        const journal = JSON.parse(await fs.readFile(path.join(f.config.root, id, "session.json"), "utf8"));
+        if (journal.attempt === attempt) released.push([processor, journal.phase, journal.prepared?.verified]);
+      }
+    }
+  });
+  const ids = [];
+  for (const storageTargetId of ["oss", "local"]) {
+    const id = crypto.randomUUID(), input = manifest();
+    Object.assign(input.fields, { processingServerId: worker, storageTargetId });
+    await f.store.create(id, input);
+    await receive(f.store, id);
+    await f.store.complete(id);
+    ids.push(id);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  enabled = true;
+  await f.store.drain();
+  assert.deepEqual(released, [[worker, "storing", true], [worker, "completed", undefined]]);
+  assert.ok(ids.every(id => f.store.status(id).state === "completed" && !f.store.status(id).relayReleasePending));
 });

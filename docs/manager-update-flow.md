@@ -100,7 +100,9 @@ afterSteps })` resolves to the chosen choice `value`, or `null` on cancel.
   3. API/Web (local, choice `pull`, and API/Web/deps touched): `Run Update API +
      Web (Services panel)`.
   4. systemd services outside this checkout: `Deploy release units with
-     <deployCommand>` (use the existing `repo.deployCommand`).
+     <deployCommand>` (use the existing `repo.deployCommand`). Schema changes add
+     `--upgrade-schema`. The release verifies its video fields and inverse relation
+     before API/Web start, including a read-only deployment without the flag.
   5. `impact.manager`: `Restart Manager`.
   6. `impact.deployment`: `Review the changed deployment files`.
 

@@ -1,3 +1,4 @@
+const { createHash } = require("node:crypto");
 const { createKeyedQueue } = require("./task-limiter.cjs");
 
 const { createHomeCuration } = require("./home-curation.cjs");
@@ -69,18 +70,24 @@ function createHomePortfolio(request) {
   }
   async function editor() {
     const config = (await configNow()).curation;
-    return { config, pinned: await exhibition.pinned(config) };
+    return { config, revision: curationRevision(config), pinned: await exhibition.pinned(config) };
   }
-  async function saveCuration(input) {
+  function curationRevision(config) {
+    return '"' + createHash("sha256").update(JSON.stringify(config)).digest("hex") + '"';
+  }
+  async function saveCuration(input, expected) {
     const config = readHomeCuration(input, true);
-    await exhibition.pinned(config, true);
-    // Curation, legacy settings and per-album picks share a singleton field.
-    // Read under the same lock to keep every other writer's latest choice.
+    if (!expected) throw Object.assign(new Error("请重新读取首页策展后再保存。"), { statusCode: 428 });
+    // Compare only curation inside the singleton lock. Independent album edits survive.
     await serializeSettings(singleton, async () => {
       const previous = await configNow();
+      if (curationRevision(previous.curation) !== expected) {
+        throw Object.assign(new Error("首页策展已在其他窗口更新。请重新读取并核对草稿。"), { statusCode: 412 });
+      }
+      await exhibition.pinned(config, true);
       await request(singleton, { method: "PATCH", body: { home_portfolio: { ...previous, curation: config } } });
     });
-    return { config };
+    return { config, revision: curationRevision(config) };
   }
   async function read(manage, previewAlbum, gallery = false) {
     const config = await configNow();

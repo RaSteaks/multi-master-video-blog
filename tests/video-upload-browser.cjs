@@ -81,6 +81,15 @@ async function checkVideoVersions(page, fixture, pass) {
   const master = fixture.collections.video_masters.at(-1);
   assert.equal(master.storage_target, "nas");
   assert.match(master.hls_url, /^\/media\/_nas\/mixed-versions\//);
+  const staleJob = new URL("/api/uploads/video-sessions/" + require("node:crypto").randomUUID(), fixture.url).href;
+  const auth = { "X-Upload-Token": fixture.token };
+  const refused = await page.request.put(staleJob, { headers: auth, data: {
+    fields: { projectId: String(master.project_id), replaceMasterId: "999999", sourceKind: "embedded", masterType: "sdr" },
+    files: [{ field: "video", name: "take.mp4", size: 2 ** 30, fingerprint: "f".repeat(64) }]
+  } });
+  assert.equal(refused.status(), 422);
+  assert.equal((await page.request.get(staleJob, { headers: auth })).status(), 404);
+  pass("A retired replacement target is refused before a large upload can reserve a session");
   const source = path.join(fixture.nas, master.file_url.slice("/media/_nas/".length));
   assert.deepEqual(await fs.readFile(source), await fs.readFile(fixture.video));
   const playlist = await page.request.get(new URL(master.hls_url, fixture.url).href);
@@ -350,6 +359,12 @@ async function checkVideoVersions(page, fixture, pass) {
     assert.equal(fixture.collections.video_projects.length, 1);
     assert.equal(fixture.collections.video_masters.length, 1);
     assert.equal(fixture.collections.video_masters[0].verification_status, "ready");
+    const history = page.locator(".upload-recovery details").filter({ hasText: "任务记录" });
+    await history.locator("summary").click();
+    await history.getByText("封装 HLS", { exact: true }).first().waitFor();
+    assert.equal(await history.getByText(/节点 ·/).count(), 0);
+    await history.screenshot({ path: path.join(fixture.output, "local-task-history.png") });
+    await history.locator("summary").click();
     const sourceUrl = fixture.collections.video_masters[0].file_url;
     const original = fixture.cloud ? Buffer.from(await (await fetch(`http://127.0.0.1:18060${sourceUrl}`, {
       headers: { Authorization: `Bearer ${fixture.token}` }

@@ -129,7 +129,7 @@ async function fixture(t) {
     "serializeHlsAttributeList", "stampHlsPlaylist", "writeVerificationReport", "inspectHlsMediaFiles", "verifyDirectRendition",
     "localHlsPath", "stripUriQuery", "parseHlsAttributeList", "inspectHlsPackage", "compareHlsVariantContracts", "prepareHlsPackageOutput", "copiedHlsVariants",
     "copiedHlsMasterTags", "rebaseHlsUri", "primaryMediaPlaylistPath", "parseVariantUris", "parseStreamInfoVariants",
-    "summarizeProbe", "saveVideoProject", "createOrUpdateDirectusRecords", "findMastersByIdentity", "clearDefaultMasters",
+    "summarizeProbe", "saveVideoProject", "saveFileMaster", "prepareVideoPublication", "createOrUpdateDirectusRecords", "findMastersByIdentity",
     "sha256File", "mediaUrlFromPath", "prettyCodec", "prettyColorSpace", "prettyTransferFunction",
     "defaultCodec", "defaultColorSpace", "defaultTransferFunction", "defaultLabel", "handleUpload", "handleUploadNow",
     "resolveVideoUploadProject", "replacementMaster", "handleVideoUploadProjects", "identifyPairedSources", "assignPairedSources", "companionMetadata", "inspectCompanionSdr", "prepareCompanion", "saveCompanionSdr",
@@ -167,6 +167,7 @@ async function fixture(t) {
     COLOR_REQUIRED_FIELDS: ["colorPrimaries", "colorTransfer", "matrixCoefficients", "colorRange", "pixelFormat", "bitDepth", "chromaLocation"],
     directusLogin: async () => "fixture-token",
     directusUploadFile: async () => null,
+    videoProjects: require("../src/video-projects.cjs").createVideoProjects({}),
     videoWorkers: require("../src/video-workers.cjs").createVideoWorkers({ env: {}, root }),
     videoStorage: require("../src/video-storage.cjs").createVideoStorage({ mediaRoot: root }),
     findProjectBySlug: async () => { throw new Error("Derivative must reuse the existing project"); },
@@ -179,6 +180,11 @@ async function fixture(t) {
           if (field) result = result.filter(master => String(master[field]) === value);
         }
         return { data: result.map(master => ({ ...master })) };
+      }
+      if (parsed.pathname === "/items/video_projects/7" && options.body.masters) {
+        for (const change of options.body.masters.update) Object.assign(masters.find(row => row.id === change.id), change);
+        for (const row of options.body.masters.create || []) masters.push({ ...row, id: nextId++ });
+        return { data: { id: 7 } };
       }
       if (options.method === "POST") {
         const master = { id: nextId++, ...options.body };
@@ -434,8 +440,8 @@ test("an uncertain CMS write preserves verified SDR files for recovery", async t
   let committed;
   api.directusRequest = async (url, token, options) => {
     const result = await request(url, token, options);
-    if (options?.method === "POST") {
-      committed = result.data;
+    if (options?.method === "POST" || options?.body?.masters?.create?.length) {
+      committed = masters.find(row => row.is_derivative);
       throw new Error("CMS response lost after commit");
     }
     return result;
@@ -556,6 +562,38 @@ test("existing-project registration preserves omitted defaults on overwrite and 
     const expectedDefaultCount = scenario.overwrite ? Number(scenario.expected) : 1;
     assert.equal(masters.filter(master => master.is_default).length, expectedDefaultCount);
   }
+});
+
+test("an editor and a file publication commit one default for the same project", async t => {
+  const { api, root, masters } = await fixture(t);
+  const project = { id: 7, title: "Fixture", slug: "fixture" };
+  Object.assign(masters[0], { label: "A", hls_url: "/media/a/master.m3u8", verification_status: "ready" });
+  masters.push({ ...masters[0], id: 20, label: "B", is_default: false });
+  const paused = Promise.withResolvers(), resume = Promise.withResolvers();
+  const original = api.directusRequest;
+  api.directusRequest = async (route, token, options) => {
+    const url = new URL(route, "http://fixture");
+    if (url.pathname === "/items/video_projects/7" && !options) return { data: project };
+    if (url.searchParams.has("filter[project_id][_in]")) return { data: structuredClone(masters) };
+    if (options?.body?.masters && !options.body.masters.create && !options.body.masters.update.some(row => row.hls_url)) {
+      paused.resolve();
+      await resume.promise;
+    }
+    return original(route, token, options);
+  };
+  api.videoProjects = require("../src/video-projects.cjs").createVideoProjects({
+    request: (route, options) => api.directusRequest(route, "fixture", options)
+  });
+  const editor = api.videoProjects.save(7, { defaultMasterId: 20 });
+  await paused.promise;
+  const metadata = api.normalizeUpload({ title: "Fixture", slug: "fixture", label: "C", masterType: "sdr", isDefault: "true" });
+  const publish = api.createOrUpdateDirectusRecords(metadata, path.join(root, "original.mp4"), path.join(root, "master.m3u8"),
+    {}, {}, {}, { project, sourceHash: "new", outputContract: {}, sourceContract: {} });
+  await new Promise(resolve => setImmediate(resolve));
+  try { assert.equal(masters.length, 2); } finally { resume.resolve(); }
+  const [, result] = await Promise.all([editor, publish]);
+  assert.deepEqual(masters.filter(row => row.is_default).map(row => row.id), [result.master.id]);
+  assert.equal(result.master.label, "C");
 });
 
 test("HDR overwrite quarantines stale automatic SDR even without conversion or with a supplied SDR", async t => {

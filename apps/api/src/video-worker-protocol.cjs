@@ -86,7 +86,7 @@ function* batches(files, enabled, start = 0, limit = files.length) {
   }
 }
 
-async function* streamFiles(files, signal, digests) {
+async function* streamFiles(files, signal, digests, measure) {
   for (const file of files) {
     signal.throwIfAborted();
     // Outputs were hashed for the result manifest. Inputs are hashed while
@@ -100,13 +100,36 @@ async function* streamFiles(files, signal, digests) {
       // A peer can reply once Content-Length bytes are on the wire,
       // before fetch asks the iterator for its final done marker.
       if (hash && !remaining) digests.push(hash.digest("hex"));
+      measure?.(chunk.length);
       yield chunk;
     }
     if (remaining) throw fail(422, "传输不完整。");
   }
 }
 
-async function receiveFiles(readable, files, signal, durable = false) {
+async function sendWorkerFiles(files, req, res, signal) {
+  const size = files.reduce((sum, file) => sum + file.size, 0);
+  // A missing segment after restart is a bad cache, not a transient
+  // socket reset. Fail before committing a successful HTTP response.
+  for (const file of files) {
+    const stat = await fsp.lstat(file.tempPath).catch(error => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    if (!stat?.isFile() || stat.size !== file.size) throw fail(410, "Delivery file missing or truncated.");
+  }
+  const headers = { "Content-Type": "application/octet-stream", "Content-Length": size, "Accept-Ranges": "bytes" };
+  if (req.headers.range) {
+    const start = Number(/^bytes=(\d+)-$/.exec(req.headers.range)?.[1]);
+    if (files.length !== 1 || !Number.isSafeInteger(start) || start >= size) throw fail(416, "Invalid byte range.");
+    res.writeHead(206, { ...headers, "Content-Length": size - start, "Content-Range": "bytes " + start + "-" + (size - 1) + "/" + size });
+    await pipeline(fs.createReadStream(files[0].tempPath, { start }), res, { signal });
+    return;
+  }
+  res.writeHead(200, headers);
+  await pipeline(streamFiles(files, signal), res, { signal });
+}
+
+async function receiveFiles(readable, files, signal, durable = false, measure) {
   const digests = [];
   await pipeline(readable, async source => {
     const chunks = source[Symbol.asyncIterator]();
@@ -128,6 +151,7 @@ async function receiveFiles(readable, files, signal, durable = false) {
           remaining -= bytes.length;
           hash.update(bytes);
           await handle.writeFile(bytes, { signal });
+          measure?.(bytes.length);
         }
         if (durable) await handle.sync();
       } finally { await handle.close(); }
@@ -190,5 +214,5 @@ async function sourceDigests(filename, size, signal) {
 }
 
 module.exports = { PROTOCOL, DELIVERY, WORKER_FEATURES, supportedFeatures, workerFailure, DIRECT_CHUNK, CONTENT_LIMITS,
-  WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative, validateHlsPaths, BATCH_LIMIT, batches, streamFiles, receiveFiles,
+  WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative, validateHlsPaths, BATCH_LIMIT, batches, streamFiles, sendWorkerFiles, receiveFiles,
   chunkRoot, sourceDigests };

@@ -628,7 +628,8 @@ test("failed imports roll back only this attempt's package, sources and renditio
   api.directusLogin = async () => "fixture";
   api.findProjectBySlug = async () => null;
   let published;
-  api.createOrUpdateDirectusRecords = async (_, source, playlist) => {
+  api.createOrUpdateDirectusRecords = async (_, source, playlist, _probe, _files, _sidecar, evidence) => {
+    await evidence.beforeWrite();
     published = { source, playlist };
     throw new Error("CMS reply lost");
   };
@@ -936,6 +937,7 @@ test("direct grants resume after reboot and a truncated delivery resumes by byte
   const tail = Buffer.from("a short final chunk");
   const bytes = Buffer.concat([prefix, tail]);
   let worker, time = Date.now(), runs = 0, interrupt = true, resumed;
+  const partialResponse = Promise.withResolvers();
   const options = {
     env, now: () => time, readJsonBody: api.readJsonBody, sha256File: api.sha256File,
     probe: async () => ({ ffmpeg: true, ffprobe: true }),
@@ -968,8 +970,14 @@ test("direct grants resume after reboot and a truncated delivery resumes by byte
       res.writeHead(response.statusCode, response.headers);
       if (req.url.includes("/files/") && interrupt) {
         interrupt = false;
-        response.once("data", data => res.write(data.subarray(0, 1234), () => res.destroy()));
-        response.resume();
+        let sent = 0;
+        response.on("data", data => {
+          if (sent === 1234) return;
+          const part = data.subarray(0, 1234 - sent);
+          res.write(part);
+          sent += part.length;
+          if (sent === 1234) partialResponse.resolve(res);
+        });
         return;
       }
       if (req.headers.range) resumed = req.headers.range;
@@ -1031,7 +1039,21 @@ test("direct grants resume after reboot and a truncated delivery resumes by byte
     folder: path.join(root, "return"), generateSdr: false, metadata: { mode: "copy" },
     checkpoint: async (phase, result, cleanup, receipt) => { if (receipt) direct.receipt = receipt; }
   });
-  await assert.rejects(processJob(primary), { workerTemporary: true });
+  const interrupted = assert.rejects(processJob(primary), { workerTemporary: true });
+  const connection = await Promise.race([partialResponse.promise, interrupted]);
+  assert.ok(connection, "expected a partial response from the proxy");
+  // A socket write callback only acknowledges the sender's buffer. Cut the
+  // connection after the real receiver has actually stored the chosen prefix.
+  try {
+    for (let i = 0; i < 200; i++) {
+      const stat = await fs.stat(path.join(direct.directory, "0")).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (stat?.size === 1234) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  } finally { connection.destroy(); }
+  await interrupted;
   const partial = (await fs.stat(path.join(direct.directory, "0"))).size;
   assert.equal(partial, 1234);
   await stop();
@@ -1044,6 +1066,11 @@ test("direct grants resume after reboot and a truncated delivery resumes by byte
   assert.equal(runs, 1);
   assert.deepEqual(await fs.readFile(dest), bytes);
   const priorReceipt = direct.receipt;
+  const priorAttempt = direct.attempt;
+  const runDirect = (attempt, generateSdr) => fetch(origin + "/v1/direct/" + direct.id + "/run", {
+    method: "POST", headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: JSON.stringify({ attempt, generateSdr })
+  });
   async function retry() {
     await fs.rm(dest, { force: true });
     await fs.rm(path.join(root, "return"), { recursive: true, force: true });
@@ -1053,6 +1080,9 @@ test("direct grants resume after reboot and a truncated delivery resumes by byte
   await retry();
   assert.equal(direct.receipt, priorReceipt);
   assert.equal(runs, 1, "a healthy cache survives a manual retry");
+  assert.equal((await runDirect(priorAttempt, false)).status, 409);
+  assert.equal((await runDirect(direct.attempt, true)).status, 409);
+  assert.equal((await runDirect(direct.attempt, false)).status, 200);
   const cached = path.join(env.MEDIA_ROOT, direct.id, "hls/master.m3u8");
   await fs.writeFile(cached, "#EXTM3U\n#attempt 0\n");
   await retry();
@@ -1069,6 +1099,7 @@ test("direct grants resume after reboot and a truncated delivery resumes by byte
   saved.delivery.primary.verification.content.audio = [{ track: 0, channels: 1, samples: 8000, minCorrelation: 1 }];
   await fs.writeFile(journal, JSON.stringify(saved));
   worker = await startVideoWorker(options);
+  assert.equal((await runDirect(priorAttempt, false)).status, 409);
   await retry();
   assert.equal(runs, 4, "byte-identical pre-upgrade outputs need current timing evidence");
   await assert.rejects(restarted.directUploads.release({ ...session, direct: { ...direct, receipt: "wrong" } }));
@@ -1076,4 +1107,210 @@ test("direct grants resume after reboot and a truncated delivery resumes by byte
   await restarted.directUploads.release(session);
   await restarted.directUploads.release(session);
   assert.deepEqual(await fs.readdir(path.join(root, "direct")), []);
+});
+
+test("durable relay commands reattach across worker restarts and never repeat a completed encode", async t => {
+  const root = await directory(t);
+  const api = loadServer(root);
+  const env = workerEnvironment({ VIDEO_WORKER_TOKEN: crypto.randomUUID(), VIDEO_WORKER_ROOT: root, VIDEO_WORKER_PORT: "0" });
+  const token = env.VIDEO_WORKER_TOKEN;
+  const attempt = crypto.randomUUID();
+  const headers = { Authorization: "Bearer " + token };
+  const file = path.join(root, "clip.mp4");
+  await fs.writeFile(file, "test");
+  const metadata = { mode: "copy", sourceKind: "embedded", masterType: "sdr" };
+  const body = JSON.stringify({ protocol: PROTOCOL, messageId: attempt, ...metadata, clip: "", generateSdr: false,
+    files: [{ name: "clip.mp4", field: "video", size: 4 }] });
+  const release = Promise.withResolvers(), running = Promise.withResolvers();
+  let server, runs = 0, uploads = 0;
+  async function start() {
+    server = await startVideoWorker({
+      env, readJsonBody: api.readJsonBody, sha256File: api.sha256File,
+      sendJson: (res, code, value) => res.writeHead(code).end(JSON.stringify(value)),
+      probe: async () => ({ ffmpeg: true, ffprobe: true }),
+      async compute(job) {
+        runs++;
+        await job.reporter.stage("transcoding");
+        job.reporter.update({ stage: "transcoding", percent: 52 });
+        running.resolve();
+        await release.promise;
+        const directory = path.join(job.folder, "output");
+        await fs.mkdir(directory);
+        await fs.rename(job.files[0].tempPath, path.join(directory, "clip.ts"));
+        return { primary: { directory } };
+      }
+    });
+    env.PORT = String(server.address().port);
+    server.on("request", req => { if (req.method === "PUT") uploads++; });
+  }
+  async function stop() {
+    if (!server) return;
+    await new Promise(resolve => server.close(resolve));
+    server = undefined;
+    for (let i = 0; i < 100 && await fs.stat(env.MEDIA_ROOT + ".lock").catch(() => null); i++) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+  t.after(async () => { release.resolve(); await stop(); });
+  await start();
+  const origin = "http://127.0.0.1:" + env.PORT;
+  const url = origin + "/v1/jobs/" + attempt;
+  const create = payload => fetch(origin + "/v1/jobs", { method: "POST", headers, body: payload });
+  assert.equal((await create(body)).status, 201);
+  assert.equal((await create(body.replace("clip.mp4", "other.mp4"))).status, 409);
+  assert.equal((await fetch(url + "/inputs/0", { method: "PUT", headers, body: "test" })).status, 200);
+  await stop();
+  await start();
+  const saved = await (await create(body)).json();
+  assert.deepEqual(saved.received, [crypto.createHash("sha256").update("test").digest("hex")]);
+  const run = () => fetch(url + "/run", { method: "POST", headers });
+  assert.equal((await run()).status, 202);
+  await running.promise;
+  assert.equal((await run()).status, 200);
+  assert.equal((await fetch(url + "/events?after=0")).status, 401);
+  const delta = await (await fetch(url + "/events?after=1", { headers })).json();
+  assert.deepEqual(delta.events.map(e => e.type), ["processing", "transcoding"]);
+  assert.equal(delta.activity.percent, 52);
+  // Preserve the real in-progress checkpoint separately to simulate sudden
+  // process loss without editing a journal or killing the test runner.
+  const crashRoot = await directory(t);
+  await fs.cp(path.join(env.MEDIA_ROOT, attempt), path.join(crashRoot, "jobs", attempt), { recursive: true });
+  release.resolve();
+  assert.equal((await (await fetch(url + "/wait", { headers })).json()).state, "ready");
+  await stop();
+  await start();
+  const manager = createVideoWorkers({ root, env: { VIDEO_WORKER_ORIGINS: origin } });
+  const { id } = await manager.manage("POST", "", { name: "Restart", origin, token });
+  const seen = [];
+  const messages = { attempt, admitted: true, managedRelease: true, cursor: delta.latestSequence,
+    admit: async id => assert.equal(id, attempt), accept: async delta => seen.push(...delta.events) };
+  await manager.process(id, { messages, metadata, folder: root, generateSdr: false, checkpoint: async () => {},
+    files: [{ field: "video", originalName: "clip.mp4", size: 4, tempPath: file }] });
+  assert.deepEqual(seen.map(e => e.type), ["ready"]);
+  assert.equal(await fs.readFile(path.join(root, "primary/clip.ts"), "utf8"), "test");
+  assert.equal(uploads, 1);
+  assert.equal(runs, 1);
+  assert.equal((await (await fetch(url, { headers })).json()).state, "ready");
+  await manager.discardRelay(id, attempt);
+  await manager.discardRelay(id, attempt);
+  assert.deepEqual(await fs.readdir(env.MEDIA_ROOT), []);
+  // Replaying a known admission after lease loss must not create a new encode.
+  await assert.rejects(manager.process(id, { messages, metadata, folder: root, generateSdr: false, checkpoint: async () => {},
+    files: [{ field: "video", originalName: "clip.mp4", size: 4, tempPath: file }] }), { workerStatus: 410 });
+  assert.equal(uploads, 1);
+  assert.equal(runs, 1);
+  await stop();
+  env.VIDEO_WORKER_ROOT = crashRoot;
+  env.MEDIA_ROOT = path.join(crashRoot, "jobs");
+  await start();
+  const interrupted = await (await create(body)).json();
+  assert.equal(interrupted.state, "receiving");
+  assert.deepEqual(interrupted.received, saved.received);
+  const recovery = await (await fetch(url + "/events?after=" + delta.latestSequence, { headers })).json();
+  assert.deepEqual(recovery.events.map(e => e.type), ["recovered"]);
+  assert.equal((await run()).status, 202);
+  assert.equal((await (await fetch(url + "/wait", { headers })).json()).state, "ready");
+  assert.equal(uploads, 1);
+  assert.equal(runs, 2);
+  await fs.truncate(path.join(env.MEDIA_ROOT, attempt, "work", "output", "clip.ts"), 1);
+  assert.equal((await fetch(url + "/outputs/0", { headers })).status, 410);
+});
+
+test("worker event cursors reset after compaction and reject gaps, private fields and invalid counters", async () => {
+  const { appendEvent, createTaskFeed, remoteDelta } = require("../src/video-task-events.cjs");
+  const record = { state: "ready" };
+  for (let i = 0; i < 70; i++) record.events = appendEvent(record, "packaging", i);
+  const feed = createTaskFeed();
+  const snapshot = await feed.read("key", () => record, new URLSearchParams("after=1"));
+  assert.equal(snapshot.reset, true);
+  assert.equal(snapshot.latestSequence, 70);
+  const delta = remoteDelta({ ...snapshot, activity: { stage: "packaging", percent: 101, fps: 24, token: "private",
+    resources: { cpu: 88, secret: "private" } } }, 1);
+  assert.equal(delta.events.length, 64);
+  assert.deepEqual(delta.activity, { stage: "packaging", fps: 24, resources: { cpu: 88 } });
+  assert.throws(() => remoteDelta({ ...snapshot, reset: false }, 1), /顺序/);
+  snapshot.events[0].type = "publishing";
+  assert.throws(() => remoteDelta(snapshot, 1), /类型/);
+});
+
+test("real FFmpeg reports measured output time, per-stage percentage and speed without polluting stdout", async t => {
+  const root = await directory(t);
+  const api = loadServer(root, ffmpeg, ffprobe);
+  const samples = [], stages = [];
+  const reporter = { stage: async name => stages.push(name), update: sample => samples.push(sample) };
+  const result = await api.mediaContext.run({ reporter }, () =>
+    api.runProcess(ffmpeg, ["-hide_banner", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=12:duration=1", "-f", "null", "-"],
+      { stage: "transcoding", duration: 1 }));
+  assert.deepEqual(stages, ["transcoding"]);
+  assert.equal(result.stdout, "");
+  const last = samples.at(-1);
+  assert.equal(last.stage, "transcoding");
+  assert.ok(last.seconds > 0 && last.percent > 0 && last.percent <= 100);
+  assert.ok(last.speed > 0 && last.remainingSeconds >= 0);
+});
+
+test("automatic candidates exclude full or incompatible nodes, preferring a free compatible GPU", async t => {
+  const fast = await peer(t), loaded = await peer(t);
+  const manager = createVideoWorkers({ root: fast.root,
+    env: { VIDEO_WORKER_ORIGINS: fast.input.origin + "," + loaded.input.origin } });
+  const a = await manager.manage("POST", "", fast.input);
+  const b = await manager.manage("POST", "", { ...loaded.input, name: "Loaded" });
+  const candidates = async () => (await manager.candidates({ sourceKind: "embedded" }, [{ field: "video", size: 1 }])).map(node => node.id);
+  loaded.state.health.resources = { gpu: 97 };
+  fast.state.health.resources = { gpu: 12 };
+  assert.deepEqual(await candidates(), [a.id, b.id]);
+  // Missing GPU counters do not prove a machine is idle. An HDR conversion
+  // should still prefer a capable worker over a lighter, copy-only relay.
+  delete fast.state.health.resources;
+  assert.deepEqual(await candidates(), [b.id, a.id]);
+  fast.state.health.resources = { gpu: 12 };
+  Object.assign(loaded.state.health.capabilities, { vulkan: true, libplacebo: true, libx264: true, aac: true });
+  loaded.state.health.features.hdrToSdr = true;
+  const hdr = await manager.candidates({ sourceKind: "embedded", masterType: "hdr10" }, [{ field: "video", size: 1 }]);
+  assert.deepEqual(hdr.map(node => node.id), [b.id, a.id]);
+  const paired = await manager.candidates({ sourceKind: "embedded", masterType: "hdr10" },
+    [{ field: "video", size: 1 }, { field: "sdrVideo", size: 1 }]);
+  assert.deepEqual(paired.map(node => node.id), [a.id, b.id]);
+  fast.state.health.active = 1;
+  assert.deepEqual(await candidates(), [b.id]);
+  loaded.state.health.protocol = "video-blog/9";
+  assert.deepEqual(await candidates(), []);
+});
+
+test("an expired admitted relay fails before polling an offline worker", async t => {
+  const { manager, add, state } = await peer(t, 1000);
+  const { id } = await add();
+  const before = state.calls;
+  await assert.rejects(manager.checkWaiting(id, Date.now() - 2000), { statusCode: 504 });
+  assert.equal(state.calls, before);
+});
+
+test("the optional SSH transport only exposes loopback and stops scheduled reconnects on shutdown", t => {
+  const { EventEmitter } = require("node:events");
+  const { tunnelAddress, startTunnel } = require("../src/video-worker-tunnel.cjs");
+  assert.equal(tunnelAddress({}), undefined);
+  assert.throws(() => tunnelAddress({ VIDEO_WORKER_SSH_TARGET: "-oProxyCommand=x" }), /SSH/);
+  assert.throws(() => tunnelAddress({ VIDEO_WORKER_SSH_TARGET: "host", VIDEO_WORKER_HOST: "0.0.0.0" }), /SSH/);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const processes = [];
+  const tunnel = startTunnel(tunnelAddress({ VIDEO_WORKER_SSH_TARGET: "worker@primary" }), 8061, (file, args) => {
+    assert.equal(file, "ssh");
+    assert.ok(args.includes("127.0.0.1:18061:127.0.0.1:8061"));
+    assert.ok(args.includes("BatchMode=yes") && args.includes("StrictHostKeyChecking=yes"));
+    const child = new EventEmitter();
+    child.kill = () => child.emit("close");
+    processes.push(child);
+    return child;
+  });
+  t.after(tunnel.stop);
+  processes[0].emit("spawn");
+  assert.equal(tunnel.status.state, "running");
+  processes[0].emit("close");
+  assert.equal(tunnel.status.state, "retrying");
+  t.mock.timers.tick(1000);
+  assert.equal(processes.length, 2);
+  processes[1].emit("close");
+  tunnel.stop();
+  t.mock.timers.tick(60000);
+  assert.equal(processes.length, 2);
 });

@@ -67,9 +67,9 @@ test("an album newly added in the settings editor shows whole", async () => {
 
 test("an independently saved gallery survives album edits and leaves the avatar feed unchanged", async () => {
   const { state, portfolio } = fixture({ ...base, albumIds: [1], albumSelections: { 1: [11] } });
-  const previous = (await portfolio.editor()).config;
+  const { config: previous, revision } = await portfolio.editor();
   const config = { ...previous, photos: { mode: "manual", ids: [11] }, profile: { intro: "关于摄影" } };
-  await Promise.all([portfolio.saveCuration(config), portfolio.saveSelection(1, { photoIds: [] })]);
+  await Promise.all([portfolio.saveCuration(config, revision), portfolio.saveSelection(1, { photoIds: [] })]);
   assert.deepEqual(state.home_portfolio.albumSelections, { 1: [] });
   assert.deepEqual(state.home_portfolio.curation, config);
   assert.deepEqual((await portfolio.read(false, null)).frames, []);
@@ -84,12 +84,23 @@ test("an independently saved gallery survives album edits and leaves the avatar 
 
 test("empty manual curation never fills from other public albums", async () => {
   const { portfolio } = fixture({ ...base, albumIds: [1] });
-  const previous = (await portfolio.editor()).config;
-  await portfolio.saveCuration({ ...previous, photos: { mode: "manual", ids: [] } });
+  const { config, revision } = await portfolio.editor();
+  await portfolio.saveCuration({ ...config, photos: { mode: "manual", ids: [] } }, revision);
   const gallery = await portfolio.read(false, null, true);
   assert.deepEqual(gallery.frames, []);
   assert.equal(gallery.allowAlbumCovers, false);
   assert.deepEqual((await portfolio.read(false, null)).frames.map(frame => frame.id), [11]);
+});
+
+test("a stale profile edit cannot put a withdrawn automatic exhibit back on the homepage", async () => {
+  const { portfolio } = fixture(base);
+  const a = await portfolio.editor(), b = await portfolio.editor();
+  const first = await portfolio.saveCuration({ ...a.config, videos: { mode: "manual", ids: [] } }, a.revision);
+  const stale = { ...b.config, profile: { intro: "A new bio" } };
+  await assert.rejects(portfolio.saveCuration(stale, b.revision), { statusCode: 412 });
+  await assert.rejects(portfolio.saveCuration(stale), { statusCode: 428 });
+  await portfolio.saveCuration({ ...first.config, profile: stale.profile }, first.revision);
+  assert.deepEqual((await portfolio.editor()).config.videos, { mode: "manual", ids: [] });
 });
 
 test("gallery pages until twelve eligible works, while avatar playback keeps its full pool", async () => {

@@ -28,7 +28,7 @@ function apiFixture(names, extra = {}) {
     requestAddress: () => "fixture", TRUST_PROXY: false,
     videoStorage: { enabled: false },
     contentArchive: { status: async () => ({ enabled: false, pending: 0 }) },
-    assetAccess: () => ({}), canReadMedia: async () => true, PUBLIC_MEDIA_FILES: new Set(), ...media, ...require("../apps/api/src/http-utils.cjs"), ...extra });
+    assetAccess: () => ({}), canReadMedia: async () => true, PUBLIC_MEDIA_FILES: new Set(), ...media, ...require("../apps/api/src/http-utils.cjs"), ...require("../apps/api/src/hls-metadata.cjs"), ...extra });
   context.authorizeAsset = async (id, access) => (extra.canReadAsset || canReadAsset)(id, access,
     route => context.directusRequest(route, "service-token"), context.PUBLIC_ASSET_IDS);
   context.imageLibrary = createImageLibrary({

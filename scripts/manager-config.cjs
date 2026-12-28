@@ -82,7 +82,7 @@ function createConfigTransfer(root, systemDir = process.platform === "linux" ? "
     return { format, data: Buffer.concat([salt, iv, cipher.getAuthTag(), data]).toString("base64") };
   }
 
-  async function importConfig(passphrase, archive) {
+  async function importConfig(passphrase, archive, beforeApply) {
     password(passphrase);
     if (archive?.format !== format || typeof archive.data !== "string" || archive.data.length > 2 * maxBytes) throw invalid("Unsupported configuration backup.");
     const bytes = Buffer.from(archive.data, "base64");
@@ -103,7 +103,7 @@ function createConfigTransfer(root, systemDir = process.platform === "linux" ? "
         if (content.toString("base64") !== value) throw invalid("Invalid file encoding.");
         const temp = file + "." + crypto.randomUUID();
         const original = stat ? await fs.readFile(file) : null;
-        staged.push({ file, temp, original, stat });
+        staged.push({ name, file, temp, original, content, stat });
         await fs.writeFile(temp, content, { flag: "wx", mode: 0o600 });
         if (stat && process.platform !== "win32") {
           await fs.chown(temp, stat.uid, stat.gid);
@@ -111,6 +111,7 @@ function createConfigTransfer(root, systemDir = process.platform === "linux" ? "
         }
       }
       // Validate and stage every destination before replacing any live file.
+      if (beforeApply) await beforeApply(staged);
       for (const item of staged) {
         await fs.rename(item.temp, item.file);
         applied.push(item);

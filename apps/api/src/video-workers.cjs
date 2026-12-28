@@ -4,12 +4,13 @@ const path = require("node:path");
 const { Readable } = require("node:stream");
 const { setTimeout: pause } = require("node:timers/promises");
 const { videoWorkerOrigin, videoWorkerOrigins, directUploadOrigins } = require("../../../config/video-workers.cjs");
-const { workerJobIssue } = require("../../../shared/video-worker-compatibility.cjs");
+const { workerJobIssue, workerJobRequirements } = require("../../../shared/video-worker-compatibility.cjs");
 const { runningBuild, publicBuild } = require("./video-worker-build.cjs");
+const { MESSAGING, remoteDelta, resources, transferMeter } = require("./video-task-events.cjs");
 const { retrieveDirect } = require("./video-delivery.cjs");
 const { createKeyedQueue } = require("./task-limiter.cjs");
 const { PROTOCOL, DELIVERY, supportedFeatures, workerFailure, DIRECT_CHUNK, WORKER_IDLE_MS, JOB_ID, fail, validToken, validRelative,
-  batches, streamFiles, receiveFiles } = require("./video-worker-protocol.cjs");
+  batches, streamFiles, receiveFiles, sourceDigests } = require("./video-worker-protocol.cjs");
 
 const temporaryNetworkErrors = new Set(["ECONNREFUSED", "ECONNRESET", "ENETUNREACH", "EHOSTUNREACH",
   "ENOTFOUND", "EAI_AGAIN", "EPIPE", "ETIMEDOUT", "UND_ERR_SOCKET", "UND_ERR_CONNECT_TIMEOUT",
@@ -49,12 +50,13 @@ async function workerRequest(worker, route, options = {}) {
     const reason = {
       401: route === "/v1/pair" ? "配对码无效、已使用或已过期，请在节点重新生成。" : "节点令牌不正确。",
       403: "节点拒绝访问。", 404: "节点接口或任务不存在。",
-      410: "节点交付文件已丢失或不完整，请重试处理以检查并重建交付包。",
+      410: route === "/v1/jobs" ? "节点已无原中转任务，原片仍在主站。请手动重试远程处理。"
+        : "节点交付文件已丢失或不完整，请重试处理以检查并重建交付包。",
       409: "节点任务状态已变化，请刷新进度后重试。", 422: "节点核对原片时发现分块不完整或内容不一致。",
       413: "超过节点的文件大小限制。", 503: "处理服务器正在忙，请稍后再试。", 507: "节点临时磁盘空间不足。"
     }[response.status];
     throw Object.assign(fail(502, reason || `处理服务器返回 HTTP ${response.status}。`),
-      { workerTemporary: [408, 429, 500, 502, 503, 504].includes(response.status) });
+      { workerStatus: response.status, workerTemporary: [408, 429, 500, 502, 503, 504].includes(response.status) });
   }
   if (options.binary) return response;
   const chunks = [];
@@ -100,6 +102,7 @@ async function inspectWorker(worker, diagnose, canProbeAudio) {
     libplacebo: typeof status.capabilities.libplacebo === "boolean" ? status.capabilities.libplacebo : null,
     zscale: typeof status.capabilities.zscale === "boolean" ? status.capabilities.zscale : null,
     busy: status.active >= status.capacity, maxBytes: status.maxBytes,
+    messaging: status.messaging === MESSAGING, resources: resources(status.resources),
     active: status.active, capacity: status.capacity };
 }
 
@@ -115,8 +118,15 @@ function createVideoWorkers({ env, root, canProbeAudio, probeAudio }) {
   const serialize = createKeyedQueue();
   const checkWorker = (worker, diagnose = false) => inspectWorker(worker, diagnose, canProbeAudio);
 
-  async function preflight(worker, fields, files, generateSdr) {
-    const status = await checkWorker(worker);
+  function remainingTime(admittedAt) {
+    const elapsed = admittedAt === undefined ? 0 : Math.max(0, Date.now() - admittedAt);
+    if (elapsed >= timeout) throw fail(504, "本次中转处理已超时，原片已保留。");
+    return timeout - elapsed;
+  }
+
+  async function preflight(worker, fields, files, generateSdr, probes) {
+    if (probes && !probes.has(worker.id)) probes.set(worker.id, checkWorker(worker));
+    const status = await (probes?.get(worker.id) || checkWorker(worker));
     if (fields.uploadPath === "direct" && !ingress.has(worker.origin)) throw workerFailure("direct");
     const issue = workerJobIssue(status, fields, files, generateSdr);
     if (issue) throw workerFailure(issue);
@@ -131,6 +141,7 @@ function createVideoWorkers({ env, root, canProbeAudio, probeAudio }) {
     if (status.delivery !== DELIVERY || status.features.directUpload === false || status.features.contentVerification === false) {
       throw workerFailure("resumeDirect");
     }
+    return status;
   }
 
   async function init() {
@@ -163,7 +174,7 @@ function createVideoWorkers({ env, root, canProbeAudio, probeAudio }) {
       defaultId: registry.defaultId,
       servers: registry.servers.map(worker => ({ id: worker.id, name: worker.name, enabled: allowed.has(worker.origin),
         ...(ingress.has(worker.origin) ? { direct: true } : {}) })),
-      configured: allowed.size > 0
+      configured: allowed.size > 0, automatic: true
     };
   }
 
@@ -308,13 +319,59 @@ function createVideoWorkers({ env, root, canProbeAudio, probeAudio }) {
     }
   };
 
-  return { init, list, manage, resolve, check: checkWorker, preflight, directUploads,
+  // Only explicitly automatic relay uploads can move, and only before admission.
+  // A failed probe must not block dispatch to the other compatible machines.
+  async function candidates(fields, files, probes) {
+    const enabled = registry.servers.filter(item => allowed.has(item.origin));
+    if (!enabled.length) throw fail(422, "没有可用的处理节点，请选择主服务器或先配置节点。");
+    const checks = await Promise.allSettled(enabled.map(worker => preflight(worker, fields, files, undefined, probes)));
+    const { needsSdr, paired } = workerJobRequirements(fields, files);
+    const packagesAudio = fields.sourceKind !== "hls_package" || needsSdr || paired;
+    const available = [];
+    let offline = false;
+    for (const [i, result] of checks.entries()) {
+      if (result.status === "rejected") {
+        if (result.reason.workerTemporary) offline = true;
+        continue;
+      }
+      const status = result.value;
+      if (status.busy) continue;
+      const load = status.active / status.capacity;
+      // A relay can publish just the original or probe a legacy single track.
+      // Prefer a peer which can deliver the requested versions and all tracks.
+      const fallback = (needsSdr && !status.features.hdrToSdr) ||
+        (packagesAudio && (!status.features.multiAudio || status.aac === false));
+      const sampled = [status.resources.cpu, status.resources.gpu].filter(Number.isFinite);
+      // Sort unknown utilization after every measured percentage.
+      const utilization = sampled.length ? Math.max(...sampled) : 101;
+      available.push({ id: enabled[i].id, fallback, load, utilization, latency: status.latencyMs });
+    }
+    if (!available.length && !offline && checks.every(r => r.status === "rejected")) {
+      throw checks[0].reason;
+    }
+    return available.sort((a, b) => Number(a.fallback) - Number(b.fallback) ||
+      a.load - b.load || a.utilization - b.utilization || a.latency - b.latency);
+  }
+
+  return { init, list, manage, resolve, candidates, check: checkWorker, preflight, directUploads,
+    async checkWaiting(id, admittedAt) {
+      remainingTime(admittedAt);
+      return checkWorker(resolve(id));
+    },
+    async discardRelay(id, relayId) {
+      try {
+        const result = await workerRequest(resolve(id), "/v1/jobs/" + relayId, { method: "DELETE", timeout: 5000 });
+        if (result?.removed !== true) throw fail(502, "节点未确认释放中转任务。");
+      } catch (error) {
+        if (error.workerStatus !== 404) throw error;
+      }
+    },
     async process(id, options) {
       if (options.direct) {
         const worker = resolve(id);
         await options.checkpoint("remote_processing");
-        await checkExistingDelivery(worker);
-        return retrieveDirect({ ...options, inputs: options.files.map(workerInput), timeout, outputLimit,
+        const status = await checkExistingDelivery(worker);
+        return retrieveDirect({ ...options, events: status.messaging && options.messages ? pollEvents : undefined, inputs: options.files.map(workerInput), timeout, outputLimit,
           request: (route, config) => workerRequest(worker, route, config) });
       }
       await options.checkpoint("sending");
@@ -333,7 +390,9 @@ function createVideoWorkers({ env, root, canProbeAudio, probeAudio }) {
           if (await probeAudio(file.tempPath) > 1) throw workerFailure("multiAudio");
         }
       }
-      return processRemoteVideo(worker, { ...options, timeout, outputLimit });
+      if (options.messages?.admitted && !status.messaging) throw workerFailure("protocol");
+      return processRemoteVideo(worker, { ...options, messages: status.messaging ? options.messages : undefined,
+        timeout: remainingTime(options.messages?.admittedAt), outputLimit });
     }
   };
 }
@@ -349,8 +408,17 @@ function workerInput(file, index) {
   return { field: file.field, name: `input-${index}.${extension}`, size: file.size };
 }
 
-async function runWorkerJob(request, job, signal, wait) {
-  try { await request(job + "/run", { method: "POST" }); }
+async function pollEvents(request, job, messages, signal, previous) {
+  const delta = await request(job + "/events?after=" + messages.cursor + "&wait=2000", { signal });
+  await messages.accept(remoteDelta(delta, messages.cursor));
+  if (delta.state === "processing") return { state: "processing" };
+  if (previous && previous.state === delta.state) return previous;
+  // Completion payloads can be large. Fetch one authoritative final snapshot.
+  return request(job + "/wait", { signal, limit: 24 * 1024 ** 2 });
+}
+
+async function runWorkerJob(request, job, signal, wait, messages, started) {
+  try { if (!started) await request(job + "/run", { method: "POST" }); }
   catch (error) {
     // The node may already be encoding. Query the existing job instead of
     // repeating the command or discarding work on a lost acknowledgement.
@@ -361,10 +429,19 @@ async function runWorkerJob(request, job, signal, wait) {
   while (true) {
     if (delay) await pause(delay, undefined, { signal });
     try {
-      const progress = await request(wait ? job + "/wait" : job, { limit: 24 * 1024 ** 2 });
+      const startedAt = performance.now();
+      const cursor = messages?.cursor;
+      const progress = messages ? await pollEvents(request, job, messages, signal)
+        : await request(wait ? job + "/wait" : job, { limit: 24 * 1024 ** 2 });
+      if (messages && progress?.state === "receiving") {
+        // A restart kept durable input files but stopped the encoder.
+        throw Object.assign(fail(503, "节点正在恢复中转任务。"), { workerResume: true });
+      }
       if (progress?.state !== "processing") return progress;
       lastContact = Date.now();
-      delay = interval;
+      // A proxy may drop the query string or a peer may ignore /wait.
+      // Throttle unchanged replies without delaying genuine stage changes.
+      delay = cursor === messages?.cursor ? Math.max(interval, 1000 - (performance.now() - startedAt)) : interval;
     } catch (error) {
       if (!error.workerTemporary || Date.now() - lastContact >= WORKER_IDLE_MS) throw error;
       delay = Math.min(delay ? delay * 2 : 1200, 15000);
@@ -372,34 +449,63 @@ async function runWorkerJob(request, job, signal, wait) {
   }
 }
 
-async function processRemoteVideo(worker, { files, metadata, clip, generateSdr, folder, checkpoint, signal, timeout, outputLimit }) {
+async function processRemoteVideo(worker, { files, metadata, clip, generateSdr, folder, checkpoint, signal, timeout, outputLimit, messages, reporter }) {
   const deadline = AbortSignal.timeout(timeout);
   const jobSignal = signal ? AbortSignal.any([deadline, signal]) : deadline;
   const request = (route, options) => workerRequest(worker, route, { signal: jobSignal, ...options });
   const created = await request("/v1/jobs", { method: "POST", json: {
     protocol: PROTOCOL, sourceKind: metadata.sourceKind, masterType: metadata.masterType,
     mode: metadata.mode, clip: clip || "", generateSdr,
-    files: files.map(workerInput)
+    files: files.map(workerInput), ...(messages && { messageId: messages.attempt, resumeOnly: messages.admitted })
   } }).catch(error => {
-    // A lost admission response can leave an empty reservation. No source
-    // can have been sent, so requeue only this stage of a resumable upload.
-    if (error.workerTemporary) error.workerUnavailable = true;
+    // The node may already be reserving the only slot for this attempt.
+    // Replay the same admission instead of waiting for our own lease to expire.
+    if (error.workerTemporary) {
+      error.workerUnavailable = true;
+      error.admissionUncertain = Boolean(messages);
+    }
     throw error;
   });
   if (!JOB_ID.test(created?.id)) throw fail(502, "节点没有返回有效的任务编号。");
+  if (messages && created.id !== messages.attempt) throw fail(502, "中转任务编号不匹配。");
   const job = "/v1/jobs/" + created.id;
   const batch = created.batch === true;
+  let release = true;
   try {
-    for (const part of batches(files, batch)) {
+    // Earlier event-capable workers ignore resumeOnly. A new reservation
+    // from such a peer has no receipts. Release it before sending any bytes.
+    if (messages?.admitted && !created.received) throw fail(410, "原中转任务已过期，请手动重试处理。");
+    if (messages) {
+      await messages.admit(created.id);
+      // Resumable uploads take ownership only after recording the admission.
+      // They release once the primary has its own durable checkpoint.
+      if (messages.managedRelease) release = false;
+    }
+    let first = 0;
+    if (messages && created.received) {
+      if (!Array.isArray(created.received) || created.received.length !== files.length) throw fail(502, "中转文件回执不完整。");
+      // Admission is replayable. Verify the confirmed prefix before skipping
+      // its uploads, even if a host was restarted during an earlier batch.
+      for (const digest of created.received) {
+        if (digest === null) break;
+        const file = files[first++];
+        if ((await sourceDigests(file.tempPath, file.size, jobSignal)).sha256 !== digest) {
+          throw fail(502, "中转任务的原片摘要不一致。");
+        }
+      }
+    }
+    const sending = transferMeter(reporter, "sending", files.slice(first).reduce((n, f) => n + f.size, 0));
+    for (const part of batches(files, batch, first)) {
       const digests = [];
-      const body = streamFiles(part.files, jobSignal, digests);
+      const body = streamFiles(part.files, jobSignal, digests, sending);
       const receipt = await request(job + "/inputs/" + part.suffix, { method: "PUT", file: body, size: part.size, timeout });
       const received = part.files.length === 1 ? [receipt?.sha256] : receipt?.sha256;
       if (!Array.isArray(received) || received.length !== part.files.length || digests.length !== received.length ||
           digests.some((digest, i) => digest !== received[i])) throw fail(502, "处理节点收到的源文件与主站不一致。");
     }
     await checkpoint("remote_processing");
-    const progress = await runWorkerJob(request, job, jobSignal, created.wait === true);
+    const progress = await runWorkerJob(request, job, jobSignal, created.wait === true,
+      messages, messages && ["processing", "ready", "failed"].includes(created.state));
     if (progress?.state !== "ready" || !Array.isArray(progress.result?.outputs)) {
       if (progress?.code === "encoder") throw workerFailure("encoder");
       const reason = progress?.code === "verification" ? "素材未通过媒体校验，请核对母版类型和色彩信息。" : "节点处理未完成，请检查该服务器上的 FFmpeg 和素材。";
@@ -424,6 +530,7 @@ async function processRemoteVideo(worker, { files, metadata, clip, generateSdr, 
     const disk = await fsp.statfs(folder);
     if (disk.bavail * disk.bsize < total + 64 * 1024 ** 2) throw fail(507, "主站磁盘空间不足，无法接收处理结果。");
     const directories = new Set();
+    const receiving = transferMeter(reporter, "retrieving", total);
     for (const part of batches(result.outputs, batch)) {
       const destinations = part.files.map(output => ({
         target: path.join(folder, output.group, output.name), size: output.size, sha256: output.sha256
@@ -435,12 +542,19 @@ async function processRemoteVideo(worker, { files, metadata, clip, generateSdr, 
         directories.add(directory);
       }
       const response = await request(job + "/outputs/" + part.suffix, { binary: true, timeout });
-      await receiveFiles(Readable.fromWeb(response.body), destinations, jobSignal);
+      await receiveFiles(Readable.fromWeb(response.body), destinations, jobSignal, false, receiving);
     }
     return result;
+  } catch (error) {
+    if (messages && !jobSignal.aborted && (error.workerTemporary || error.workerResume ||
+        ["UND_ERR_SOCKET", "ECONNRESET", "ERR_STREAM_PREMATURE_CLOSE", "UND_ERR_BODY_TIMEOUT"].includes(error.cause?.code ?? error.code))) {
+      release = false;
+      error.workerResume = true;
+    }
+    throw error;
   } finally {
-    // The worker also expires orphaned jobs if the primary loses power or connectivity.
-    await workerRequest(worker, job, { method: "DELETE", timeout: 5000 })
+    // Legacy transfers and failed admission writes have no journal owner.
+    if (release) await workerRequest(worker, job, { method: "DELETE", timeout: 5000 })
       .catch(() => console.warn(`[video-worker] Remote cleanup deferred: ${created.id}`));
   }
 }

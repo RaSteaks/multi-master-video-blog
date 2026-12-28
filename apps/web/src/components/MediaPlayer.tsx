@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import type shaka from "shaka-player";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { trackAnalyticsEvent } from "@/components/AnalyticsTracker";
 import type { VideoMaster } from "@/lib/directus";
@@ -60,6 +61,8 @@ type ShakaPlayer = {
   configure(config: unknown): void;
   load(source: string, startTime?: number | null): Promise<void>;
   getLoadMode(): number;
+  getAudioTracks(): shaka.extern.AudioTrack[];
+  selectAudioTrack(track: shaka.extern.AudioTrack): void;
   destroy(): Promise<void>;
   addEventListener(type: string, listener: (event: Event & { detail?: unknown }) => void): void;
 };
@@ -173,6 +176,7 @@ function HlsPlayer({ masters, poster, videoProjectId, addMaster, versions, playa
   const [error, setError] = useState<string | null>(null);
   const [playbackNotice, setPlaybackNotice] = useState<string | null>(null);
   const [capabilities, setCapabilities] = useState<DeviceCapabilities | null>(null);
+  const [audioTracks, setAudioTracks] = useState<shaka.extern.AudioTrack[]>([]);
   const [loadPath, setLoadPath] = useState<string | null>(null);
   const [standardRange, setStandardRange] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
@@ -440,6 +444,7 @@ function HlsPlayer({ masters, poster, videoProjectId, addMaster, versions, playa
       if (mountedRef.current) {
         setPlaybackState("loading");
         setLoadPath(null);
+        setAudioTracks([]);
         setError(null);
       }
 
@@ -483,6 +488,12 @@ function HlsPlayer({ masters, poster, videoProjectId, addMaster, versions, playa
             if (detail && typeof detail === "object" && "severity" in detail && detail.severity === 1) return;
             void playbackErrorHandlerRef.current(detail);
           });
+          // Shaka reports the actual selection for both MSE and native HLS.
+          const syncAudio = () => {
+            if (playerRef.current === player && !loadingMasterRef.current) setAudioTracks(player.getAudioTracks());
+          };
+          player.addEventListener("audiotrackschanged", syncAudio);
+          player.addEventListener("audiotrackchanged", syncAudio);
           playerRef.current = player;
           playerVideoRef.current = video;
         }
@@ -514,6 +525,7 @@ function HlsPlayer({ masters, poster, videoProjectId, addMaster, versions, playa
           return;
         }
         loadingMasterRef.current = false;
+        setAudioTracks(playerRef.current.getAudioTracks());
         // Read the path Shaka actually loaded; preferNativeHls is only a request.
         const mode = playerRef.current.getLoadMode();
         if (mode === shaka.Player.LoadMode.SRC_EQUALS) setLoadPath("原生 HLS");
@@ -754,6 +766,9 @@ function HlsPlayer({ masters, poster, videoProjectId, addMaster, versions, playa
     "picture-in-picture": "由画中画窗口管理", remote: "由投放设备管理" }[viewing.surface];
 
   const resolutionLabel = masterResolution(activeMaster);
+  const audioIndex = audioTracks.findIndex(track => track.active);
+  const audioLabels = audioTracks.map((track, index) => [track.label || `音轨 ${index + 1}`,
+    track.language !== "und" && track.language].filter(Boolean).join(" · "));
   const dolbyProfileVersion = formatDolbyProfileVersion(
     activeMaster.dolby_profile,
     activeMaster.dolby_compatibility_id,
@@ -893,6 +908,14 @@ function HlsPlayer({ masters, poster, videoProjectId, addMaster, versions, playa
               heldTime={userSwitch?.time ?? null}
               onSeek={seekTo}
               visible={controlsVisible}
+              audioControl={audioTracks.length > 1 && <label className="player-audio-picker">音轨
+                <select aria-label="播放音轨" title={audioLabels[audioIndex]} value={audioIndex} onChange={event => {
+                  const track = audioTracks[Number(event.target.value)];
+                  if (track && !loadingMasterRef.current) playerRef.current?.selectAudioTrack(track);
+                }}>
+                  {audioLabels.map((label, index) => <option value={index} key={index}>{label}</option>)}
+                </select>
+              </label>}
               masters={versions}
               showMasterMenu={!mixed || viewing.fullscreen || viewing.immersive}
               activeMaster={activeMaster}

@@ -11,7 +11,7 @@ const LISTED = 20;
 const LOCK_WRITE_DENIED = /\.lock': Permission denied/i;
 // These inputs define the automatic, non-destructive CMS upgrade contract.
 const SCHEMA_FILES = ["scripts/setup-directus-schema.cjs", "scripts/directus-db-utils.cjs",
-  "scripts/directus-asset-presets.cjs", "config/directus-asset-presets.json", "shared/project-layouts.cjs"];
+  "scripts/directus-asset-presets.cjs", "config/directus-asset-presets.json", "shared/project-layouts.cjs", "scripts/video-version-schema.cjs"];
 
 function dependencyGraph(packages, workspace) {
   const graph = new Map();

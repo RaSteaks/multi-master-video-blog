@@ -132,8 +132,14 @@ the operator's session and server role.
   root token invalidates all previously issued credentials.
 
 Resumable manifests and legacy multipart uploads accept `processingServerId`
-alongside `storageTargetId`. Only registered IDs and `local` are accepted. The
-stored manifest pins the server for resumed uploads. Bilibili links bypass this
+alongside `storageTargetId`. Use a registered ID or `local` to pin the processor.
+When the server advertises `workers.automatic`, resumable relay manifests may
+also specify `auto`. The scheduler considers compatible enabled peers with free
+capacity. It prefers support for the requested SDR derivative and audio tracks
+before comparing slot occupancy, measured load and latency. Missing metrics
+rank behind actual measurements at the same occupancy. The selected
+ID appears in `assigned`. An acknowledged job stays on that node. Direct uploads
+must name a specific worker. Bilibili links bypass this
 pipeline. The primary keeps the original bytes and the publishing credentials.
 The worker receives a fixed processing recipe and numbered input files. Loose
 videos with nonportable names get a safe transport name. The original name
@@ -169,6 +175,44 @@ the actual streams, conversion filters and encoders before generating HLS.
 Existing direct sessions retain their original node and delivery contract.
 The primary still validates returned reports, hashes and playlists.
 
+### Task events and command recovery
+
+When authenticated health reports `messaging: "video-blog/events/1"`, the
+primary can request `GET /v1/jobs/:id/events` or `GET /v1/direct/:id/events`
+with `after` (last applied sequence) and `wait` (0–10000 milliseconds). The
+response contains state, the ordered event tail, `latestSequence`, `reset`
+and optional live `activity`. A cursor outside the retained window receives a
+snapshot with `reset: true`. Up to 64 events live in the same atomic journal
+as the checkpoint. The primary advances its worker cursor together with the
+imported events. Worker events cannot authorize publication or deletion.
+Legacy peers retain their existing wait or polling behavior. A browser which
+receives 404 or 405 from the events route falls back to the session snapshot.
+
+For a resumable relay, the primary generates a private attempt UUID before
+dispatch and sends it as `messageId` on `POST /v1/jobs`. Repeating the same
+command returns the original reservation and confirmed file digests. A
+different manifest with the same ID is rejected. A repeated run returns
+the existing state. After a restart the worker can serve a ready result
+or rebuild an interrupted encode from verified inputs within the idle and
+total deadlines. Existing reservations take priority over new work on the
+same processor. After confirmed admission, `resumeOnly: true` requires the
+existing reservation. Expired reservations and missing or truncated outputs
+return HTTP 410 on the worker. The upload keeps its source for an explicit
+retry with a new attempt ID. Relay output transfers restart from the beginning. Only
+direct delivery uses Range to resume partial files. The API keeps its
+existing publication checkpoints and does not replay an ambiguous CMS write.
+
+For managed relays the primary records cleanup with its storage checkpoint,
+terminal state or cancellation before sending DELETE. A lost acknowledgement
+sets `relayReleasePending` and the primary retries cleanup within the worker's
+15-minute idle lease. An already absent reservation confirms removal. This
+cleanup never reruns the encode or repeats publication. Direct inboxes still
+require explicit acknowledgement or cancellation after receiving media.
+
+`GET /uploads/video-workers/monitor` requires the service upload credential.
+It exposes live task summaries and host measurements to Manager without
+sending the private upload manifest, worker credential or filenames.
+
 ### Primary relay
 
 The initial upload checks that the selected worker is reachable. Once the
@@ -194,7 +238,7 @@ contracts. A failed import removes only the files created by that attempt.
 Once publication begins, files are retained even if the CMS response is lost.
 When `canRetryProcessing` is true,
 `POST /uploads/video-sessions/:id/retry-processing` requeues the same uploaded
-source on its original node without a new browser upload. It cannot replay
+source on its original node without a new browser upload. For a failed `storing` phase, the same endpoint resumes the verified files on the primary with their existing OSS keys. It checks objects already transferred and skips encoding. It cannot replay
 a completed or ambiguous publication. Each processor has its own queue, with
 up to `VIDEO_REMOTE_CONCURRENCY` distinct remote processors (default 2) per API.
 Local jobs keep their existing resource limits. The primary and worker default
@@ -275,6 +319,10 @@ deliveries. A manual retry rechecks the saved outputs before reusing them.
 Missing, truncated or damaged files and pre-upgrade reports without
 audio clock checks trigger regeneration from the sealed originals. A returned output prefix is reusable only at the same ordinal and
 expected SHA-256. Automatic reconnects keep the original attempt ID.
+The direct worker accepts a repeated run only for the same execution options.
+It rejects a conflicting run while an attempt is active, and remembers the
+last 64 superseded attempt IDs across restarts. A stale command returns HTTP
+409 without replacing a newer delivery or starting another encode.
 A lost acknowledgement after publication retries cleanup only.
 A stale empty reservation can expire when no grant is active. A nonempty
 unacknowledged inbox survives the regular TTL. Explicit cancellation removes
@@ -308,7 +356,7 @@ A package keeps its original relative paths, including directories like
 `720p/`. Before receiving resumable uploads, the API rejects nonportable names,
 case and Unicode aliases, traversal and collisions between files and directories.
 When importing an existing HLS package, local playlist and key references must
-remain valid within the package tree.
+remain valid within the package tree. The API uses the same delivery formats for verification and visitor reads, including `.cmfv`, `.cmfa`, `.m4s`, `.m4a`, `.fmp4` and WebVTT. A referenced unsupported extension is rejected during verification.
 
 Single-file sources with more than one audio track use separate AAC/fMP4 HLS
 audio renditions on local, relayed and direct processing paths. The generated
@@ -334,8 +382,10 @@ Paths below are relative to the public `/api` prefix:
 
 | Method and path | Contract |
 | --- | --- |
-| `PUT /uploads/video-sessions/:id` | Create with a client-generated UUID v4 and JSON `{fields, files}`. Reusing the ID with identical metadata returns the existing session; different metadata returns 409. |
-| `GET /uploads/video-sessions/:id` | Read state, phase, file offsets, retention time and final/partial result. |
+| `PUT /uploads/video-sessions/:id` | Create with a client-generated UUID v4 and JSON `{fields, files}`. An existing project or replacement master is checked before admission and again before registration. Reusing the ID with identical metadata returns the existing session; different metadata returns 409. |
+| `GET /uploads/video-sessions/:id` | Read state, phase, file offsets, retention time, recent events, current activity and final/partial result. |
+| `GET /uploads/video-sessions/:id/events?after=0&wait=2500` | Read incremental task events. On reset, a sequence gap or completion, fetch the full session. |
+| `POST /uploads/video-sessions/:id/retry-processing` | Retry eligible processing or storage. Optional `{messageId}` is a UUID v4. Repeated IDs in the last 64 retry commands return the current session without another run. |
 | `POST /uploads/video-sessions/:id/direct` | Request or renew the in-memory direct upload grant for a receiving session. |
 | `GET /uploads/video-sessions/:id/files/:index` | Read the confirmed offset and ordered SHA-256 chunk receipts for re-selection verification. |
 | `PATCH /uploads/video-sessions/:id/files/:index` | Send `application/octet-stream`, decimal `Upload-Offset`, and hex SHA-256 `Upload-Checksum`. An offset conflict returns 409; invalid length/checksum never advances the offset. |
@@ -360,7 +410,10 @@ then reselect the original
 files when reception is incomplete. If browser storage is unavailable, keep the
 displayed task ID for authenticated API lookup. Transfer progress represents
 server-confirmed bytes; waiting and processing are separate named states.
-The form polls queued/running jobs every 3 seconds, or 15 seconds while hidden.
+Foreground clients long-poll events for up to 2.5 seconds. Older sessions
+without event history fall back to a 3-second snapshot poll. Hidden tabs poll
+every 15 seconds. FFmpeg percentages and estimates refer only to the current
+stage and are omitted if the corresponding measurements are unavailable.
 
 When the initial creation request is explicitly rejected, the browser clears
 that pending ID and keeps the files and metadata available for correction.
@@ -383,6 +436,8 @@ This is not an exactly-once transaction across the filesystem and Directus.
 
 The private spool defaults to the media directory's sibling
 `.private-media/video-uploads`. It must stay outside the public media tree.
+To move the spool through Manager, stop the API, copy the private directory including `processing-servers.json`, and keep the old copy for verification. If the parent changes, copy the sibling `video-oss` and `content-archive` outboxes as well. Manager verifies the copies before accepting the path. Keep the final media paths available to any staged OSS delivery. After starting the API, confirm the original session IDs and worker registrations.
+
 Sources and journals are retained for seven days after activity/completion by
 default. Queued or running jobs and unacknowledged direct media do not expire.
 Cleanup runs every five seconds.

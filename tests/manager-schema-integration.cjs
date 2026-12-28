@@ -73,12 +73,13 @@ async function directusFixture(t) {
     }
   }
   const upgrade = () => execute(process.execPath, [setup, "--upgrade-only"], options);
+  const checkVideo = () => execute(process.execPath, [setup, "--check-video-versions"], options);
   const noSecrets = result => {
     for (const value of [token, env.ADMIN_EMAIL, env.ADMIN_PASSWORD, env.SECRET]) {
       assert.equal((result.stdout + result.stderr).includes(value), false, "credential in schema output");
     }
   };
-  return { dir, env, url, request, upgrade, noSecrets };
+  return { dir, env, url, request, upgrade, checkVideo, noSecrets };
 }
 
 async function managerForFixture({ dir, env, url }) {
@@ -129,8 +130,21 @@ test("wrong relation target keeps the original POST failure", async t => {
 });
 
 test("repeated upgrade preserves existing content, validation and presets", async t => {
-  const { request, upgrade, noSecrets } = await directusFixture(t);
+  const { request, upgrade, checkVideo, noSecrets, dir } = await directusFixture(t);
+  await assert.rejects(checkVideo());
   noSecrets(await upgrade());
+  noSecrets(await checkVideo());
+  const video = await request("/items/video_projects", "POST", { title: "Release fixture", slug: "release-fixture", masters: [
+    { label: "Previous", type: "sdr", is_default: true, hls_url: "/media/old.m3u8", status: "ready", verification_status: "ready" }] });
+  const api = require("../apps/api/test/helpers/imf-server.cjs").loadServer(dir);
+  api.directusLogin = async () => "fixture";
+  api.directusRequest = async (route, _token, options) => ({ data: await request(route, options?.method, options?.body) });
+  const metadata = api.normalizeUpload({ title: video.title, slug: video.slug, masterType: "sdr", label: "New version", isDefault: "true" });
+  const saved = await api.createOrUpdateDirectusRecords(metadata, path.join(dir, "take.mp4"), path.join(dir, "master.m3u8"),
+    {}, {}, {}, { project: video, outputContract: {}, sourceContract: {}, sourceHash: "f".repeat(64) });
+  const masters = await request("/items/video_masters?filter[project_id][_eq]=" + video.id);
+  assert.equal(masters.length, 2);
+  assert.deepEqual(masters.filter(row => row.is_default).map(row => row.id), [saved.master.id]);
   assert.equal((await request(relation)).related_collection, "directus_files");
   const project = await request("/items/external_projects", "POST",
     { title: "Fixture", url: "https://example.invalid", open_mode: "iframe" });

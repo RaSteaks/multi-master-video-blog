@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFile } = require("node:child_process");
+const { refusal } = require("./verify-upload-spool.cjs");
 const { maxBytes } = require("./manager-config.cjs");
 const { atomicWrite, conflict, digest, invalid, localHistory, parseEnvFile } = require("./manager-env-store.cjs");
 
@@ -20,10 +21,10 @@ function environmentFiles(unit) {
 // Only the fixed name goes into sudo's command line and audit logs. Never
 // propagate stderr, stdout, or a child-process error containing request data.
 // Tests replace the command to run the reviewed helper without privilege.
-function privileged(file, request, command = ["/usr/bin/sudo", "-n", writer]) {
+function privileged(file, request, command = ["/usr/bin/sudo", "-n", writer], timeout = 10000) {
   return new Promise((resolve, reject) => {
     const child = execFile(command[0], [...command.slice(1), file], {
-      timeout: 10000, maxBuffer: 8 * maxBytes, encoding: "utf8"
+      timeout, maxBuffer: 8 * maxBytes, encoding: "utf8"
     }, (error, stdout) => {
       if (error) return reject(conflict(noWriter));
       let data;
@@ -84,7 +85,7 @@ function createEnvFiles({ root, platform, config, readUnit, managerUnit, process
     // current edit does not trigger a build. Check its account on every save.
     if (services.includes("web")) services.push("web-build");
     const units = await Promise.all(services.map(async id => {
-      const unit = await readUnit("video-blog-" + id + ".service", "LoadState,EnvironmentFiles,User").catch(() => ({}));
+      const unit = await readUnit("video-blog-" + id + ".service", "LoadState,EnvironmentFiles,User,WorkingDirectory").catch(() => ({}));
       return { id, unit, files: environmentFiles(unit) };
     }));
     source.loader = "systemd · " + units.map(item => item.id + " " + (item.files.join(" → ") || "未确认")).join(" · ");
@@ -110,11 +111,11 @@ function createEnvFiles({ root, platform, config, readUnit, managerUnit, process
         source.blocked = "无法确认标准文件是单元最后加载的 EnvironmentFile，自定义路径只读。";
       }
     }
-    return { source, slot, filename };
+    return { source, slot, filename, unitDirectory: units[0].unit.WorkingDirectory };
   }
 
   async function open(file) {
-    const { source, slot, filename } = await locate(file);
+    const { source, slot, filename, unitDirectory } = await locate(file);
     if (source.blocked) return { source };
     let content, history, write;
     if (source.systemd && (helper !== privileged || fs.existsSync(writer))) {
@@ -173,9 +174,20 @@ function createEnvFiles({ root, platform, config, readUnit, managerUnit, process
       source.blocked = "存在重复变量，请先消除冲突：" + parsed.duplicates.join(", ");
       return { source };
     }
-    return { source, parsed, history, write };
+    const apiDirectory = unitDirectory?.endsWith(path.join("apps", "api")) ? unitDirectory : path.join(unitDirectory || root, "apps/api");
+    return { source, parsed, history, write, apiDirectory };
   }
-  return { open };
+  async function verifyNativeSpool(previous, next) {
+    const command = ["/usr/bin/sudo", "-n", "-u", "video-blog", "--", "/usr/local/libexec/video-blog-verify-upload-spool"];
+    const result = await helper("api", { previous, next }, command, 3600000).catch(() => {
+      throw conflict("请按 Linux 部署文档安装只读续传目录核验助手及对应的 sudoers 配置。");
+    });
+    if (result?.ok !== true || typeof result.moved !== "boolean") {
+      throw refusal(["busy", "copy"].includes(result?.reason) ? result.reason : "read");
+    }
+    return result.moved;
+  }
+  return { open, verifyNativeSpool };
 }
 
 module.exports = { createEnvFiles, environmentFiles, privileged };

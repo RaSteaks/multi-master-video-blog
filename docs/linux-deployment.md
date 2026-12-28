@@ -102,7 +102,7 @@ Docker 的周期探针和 Manager 面板轮询通过 Web 端口请求 `HEAD /fav
 sudo bash deployment/linux/update-native.sh /path/to/repository COMMIT_OR_TAG
 ```
 
-脚本用 flock 防并行更新，要求现有 `current` 版本包含维护接口；从指定提交创建独立 release，以专用用户顺序安装和构建。它先开启维护模式并确认无在途 API 写请求和活跃任务，再停止原来运行的应用服务。构建或就绪检查失败时恢复旧链接和原服务状态，保留失败目录供排查。不自动执行 schema 迁移或修改 PostgreSQL。构建会依次加载 `/etc/video-blog/resources.env` 与 `/etc/video-blog/web.env`，后者覆盖前者，保留 `BUILD_HEAP_MIB`、`BUILD_WORKERS` 和服务端地址等配置。
+脚本用 flock 防并行更新，要求现有 `current` 版本包含维护接口；从指定提交创建独立 release，以专用用户顺序安装和构建。它先开启维护模式并确认无在途 API 写请求和活跃任务，再停止原来运行的应用服务。构建或就绪检查失败时恢复旧链接和原服务状态，保留失败目录供排查。两参数命令默认只读核验本版本所需的视频字段与关系。发布脚本先启动 CMS，核验通过才恢复 API 和 Web。数据库需要迁移时，先备份，再在上述命令末尾加 `--upgrade-schema`，以服务账号执行 `--upgrade-only` 并复核。核验失败会恢复旧 release 和原服务运行状态，数据库备份单独管理。构建会依次加载 `/etc/video-blog/resources.env` 与 `/etc/video-blog/web.env`，后者覆盖前者，保留 `BUILD_HEAP_MIB`、`BUILD_WORKERS` 和服务端地址等配置。
 
 首次从旧版本迁入时，按首次安装步骤在人工维护窗口切换，不能对不支持 `drain` 动作及 `activeWrites` 诊断的旧版本使用更新脚本。
 
@@ -352,6 +352,7 @@ Manager 只监听本机（默认 `127.0.0.1:8070/manager`）。从本机或受�
 # 从已审阅的版本安装。确认 /usr/local 和 libexec 均由 root 控制。
 sudo install -d -o root -g root -m 0755 /usr/local/libexec
 sudo install -o root -g root -m 0755 deployment/linux/video-blog-env-writer /usr/local/libexec/video-blog-env-writer
+sudo install -o root -g root -m 0755 scripts/verify-upload-spool.cjs /usr/local/libexec/video-blog-verify-upload-spool
 sudo visudo -cf deployment/linux/manager.sudoers &&
 sudo install -o root -g root -m 0440 deployment/linux/manager.sudoers /etc/sudoers.d/video-blog-manager &&
 sudo visudo -c
@@ -365,7 +366,8 @@ systemctl show video-blog-{api,cms,web}.service -p User -p EnvironmentFiles
 
 **预览与应用**。容量按二进制单位换算，例如 8 GiB 写成 `8589934592`。时间按各变量的毫秒、秒或小时原始单位写回。原文只读，隐藏注释内容、密钥及未托管变量的原值。未托管项只能替换已有键或移除，不能任意新增。密钥留空表示不更换，可清除的项目有单独按钮。清除 `ARTICLE_API_TOKEN` 会恢复继承上传令牌。只支持 UTF-8 单行赋值，每个文件最多 1 MiB，单次编辑请求最多 256 KiB。重复键、跨行或不支持的引号需先在受控环境修正。
 
-- **仅保存** 会先备份旧版，再同目录原子替换，不重启服务。若文件或加载来源已经变化，重新读取并核对差异。监听地址和端口变更还要同步代理、探针和 Manager 的固定服务端口，需手动重启。
+- **切换主站续传目录** 时先停止 Upload API，将旧目录完整复制到新位置。父目录变更时一并复制旁边的 `video-oss` 与 `content-archive`。Manager 核对已有任务、分块和节点登记后才接受新配置。Manager 和 API 分账户运行时，上方的只读助手以 `video-blog` 身份比较私有数据，只返回核验结果。启动 API 后用原任务 ID 和节点 ID 确认可以恢复。
+- **仅保存** 会先备份旧版，再同目录原子替换，不重启服务。若文件或加载来源已经变化，重新读取并核对差异。监听地址和端口变更还要同步调整代理、探针和 Manager 的固定服务端口，需手动重启。
 - **保存并应用** 与其他服务操作共用互斥锁。重启 API 前用原上传令牌查询本机健康接口的写入、处理、胶片与续传队列。若要先重启 CMS，在 CMS 就绪后再次检查 API。繁忙或计数不可用时默认阻止应用，优先等待任务结束。只有明确勾选 **仍要应用** 才继续，可能中断上传或处理。此检查不会自动开启维护模式，正式维护窗口可先使用上文的维护流程阻止新写入。
 - 生产 Web 构建沿用下文的构建单元、同账号同工作目录及 swap 检查，开发模式直接重启。等待各服务 HTTP 健康检查，进度见 **当前任务**。若失败，自动恢复写入前的文件，再次启动已尝试的服务，必要时重建旧配置的 Web。恢复失败或期间文件又被改动时，查看任务提示，核对当前配置和服务状态。回滚只涉及配置，不会恢复数据库、媒体文件或外部账号。
 - **历史 → 预览恢复** 显示修改前的版本、时间与变更键名。恢复经过相同校验、预览、保存与应用流程。Linux 助手在 `/etc/video-blog/.history/`（0700）保留含原始配置的 0600 记录。每个文件在写入时只保留最近 30 个版本，本地开发也采用这个上限。历史不包含在面板的加密配置导出和 Docker 构建上下文中。
@@ -445,7 +447,7 @@ sudo -u admin sudo -n -l /usr/bin/systemctl start video-blog-web-build.service
 - **升级状态与重试**：`logs/schema-update.json` 保存已完成的 schema 指纹，以及所有未完成 checkout 更新的影响范围和原先运行的服务，不保存凭据。普通依赖安装、构建、健康检查失败也会保留重试状态，Manager 重启后仍可读取。任务面板显示失败阶段，Schema 输出可在日志查看器的 **Schema** 标签查看。修正问题后点击 **Retry update**，即使 Git 已是最新也会按原影响范围重新执行更新，并恢复此前运行的服务；后续服务不会越过失败步骤启动。定义未变化且迁移已完成时不重复迁移。首次加载新版 Manager 后，若代码已更新但 schema 尚未确认，面板会提供 **Apply schema**，无需终端迁移命令。
 - **核对指纹**。Manager 按磁盘上 `scripts/manager-repo.cjs` 的 `SCHEMA_FILES` 顺序计算文件名和内容的指纹。拉取后即使用新清单，已移除的输入不再参与计算。若清单中的文件缺失，状态会提示指纹不可用，保留恢复记录，且不会将迁移记为成功。修复对应文件后重试。Schema 日志会显示脱敏后的 Directus 错误码和简短说明。CMS 地址中不能包含登录凭据。
 - **CMS 健康检查认证**：健康检查与 schema 升级都读取 `CMS_ENV_FILE` 指定的外置 CMS 配置，未指定时读取项目 CMS `.env`，进程环境优先。健康检查优先使用 `DIRECTUS_HEALTH_EMAIL` / `DIRECTUS_HEALTH_PASSWORD`，其次 `DIRECTUS_EMAIL` / `DIRECTUS_PASSWORD`，再其次管理员凭据。缓存 token 收到 401/403 后会清除，下次轮询重新登录；401/403、503 和非 `ok` 健康状态都不会被当作启动成功。持续 403 时应核对账号与 CMS 的认证配置。
-- **独立 release**：运行在 `/opt/video-blog/current` 等其他目录的单元仍使用原 release。即使只有 schema 变化，确认框和执行结果也会列出 **Deploy release units** 和指向已审核提交的 `update-native.sh` 命令。请通过该发布流程升级 schema。重启 Manager 不会切换这些单元的 release。
+- **独立 release**：运行在 `/opt/video-blog/current` 等其他目录的单元仍使用原 release。即使只有 schema 变化，确认框和执行结果也会列出 **Deploy release units** 和指向已审核提交的 `update-native.sh` 命令。含 schema 变更的命令带 `--upgrade-schema`，在新 CMS 就绪后执行迁移和核验。重启 Manager 不会切换这些单元的 release。
 
 systemd 的重试沿用原服务列表和健康检查顺序。若需用新提交修复旧版本，先 **Check for updates**，再确认新目标。不要删除恢复记录，删除文件属于不受支持的最后手段。Windows 本地模式另有 [替换失败提交的操作与 CLI](deployment.md#recovering-a-windows-update)，包括 `stack pull-update NEW --supersede PENDING` 和混合升级用的 `repo pull NEW --supersede PENDING`。迁移前阻止 API/Web 启动、重试时识别并重启不健康的本地进程也仅适用于 Windows。
 

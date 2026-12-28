@@ -183,6 +183,7 @@ const envManager = createEnvManager({
   files: envFiles,
   platform: process.platform,
   workerIdle: () => workerManager.assertIdle(),
+  apiStopped: async () => (await getServiceStatus(serviceMap.get("api"))).running === false,
   async checkWorkerSettings(values) {
     const port = Number(values.get("VIDEO_WORKER_PORT") || 8061);
     if (port === PORT) throw conflict("节点端口不能与 Manager 共用。");
@@ -1473,6 +1474,12 @@ async function allStatus() {
     managerRuntime()
   ]);
 
+  const api = serviceStatuses.find(item => item.id === "api");
+  if (api?.healthy) {
+    // An older API can still serve the blog without the task monitor.
+    try { api.monitor = await workerManager.connection(serviceMap.get("api").healthUrl, { action: "monitor" }); }
+    catch (error) { api.monitorError = error.message; }
+  }
   return {
     updatedAt: new Date().toISOString(),
     manager: { ...managerStatus(), ...runtime },
@@ -2147,7 +2154,17 @@ async function readRepoStatus() {
     }
     const release = await fsp.realpath(RELEASE_LINK).catch(() => null);
     repo.release = release && { path: release, revision: path.basename(release).match(/-([0-9a-f]{12})$/)?.[1] || null };
-    if (serverRole !== "worker" && !repo.canMigrate) repo.deployCommand = deployCommand(repo.head.hash);
+    if (serverRole !== "worker" && !repo.canMigrate) {
+      // A completed pull clears incoming impact, but a separate release may
+      // still be running the previous schema contract.
+      let upgradeSchema = repo.impact?.schema;
+      if (!upgradeSchema && release && !repo.head.hash.startsWith(repo.release.revision || "unknown")) {
+        const installed = await schemaSignature(release).catch(() => null);
+        const target = await schemaSignature().catch(() => null);
+        upgradeSchema = Boolean(target && target !== installed);
+      }
+      repo.deployCommand = deployCommand(repo.head.hash, upgradeSchema);
+    }
   }
   return repo;
 }
@@ -2156,8 +2173,9 @@ function shellQuote(value) {
   return /^[A-Za-z0-9_./:@%+=-]+$/.test(value) ? value : "'" + value.replace(/'/g, "'\\''") + "'";
 }
 
-function deployCommand(revision) {
-  return "sudo bash " + shellQuote(path.join(ROOT, "deployment", "linux", "update-native.sh")) + " " + shellQuote(ROOT) + " " + revision;
+function deployCommand(revision, upgradeSchema) {
+  return "sudo bash " + shellQuote(path.join(ROOT, "deployment", "linux", "update-native.sh")) + " " + shellQuote(ROOT) + " " + revision
+    + (upgradeSchema ? " --upgrade-schema" : "");
 }
 
 function repoUpdateResult(message, plan, requested, updatedApps = false) {
@@ -2242,14 +2260,14 @@ async function schemaInputs() {
   return files;
 }
 
-async function schemaSignature() {
+async function schemaSignature(root = ROOT) {
   let files;
   try { files = await schemaInputs(); }
   catch { throw conflict("CMS schema signature unavailable. Check SCHEMA_FILES in scripts/manager-repo.cjs."); }
   const hash = crypto.createHash("sha256");
   for (const file of files) {
     hash.update(file + "\0");
-    try { hash.update(await fsp.readFile(path.join(ROOT, file))); }
+    try { hash.update(await fsp.readFile(path.join(root, file))); }
     catch { throw conflict("CMS schema signature unavailable. Restore the required file " + file + " or correct SCHEMA_FILES."); }
   }
   return hash.digest("hex");
@@ -2439,7 +2457,7 @@ async function pullSystemdCheckout(plan, restartManager) {
   if (running.length) summary.push("Restarted and verified healthy in order: " + running.join(" → ") + ".");
   const outside = affected.filter(id => !units[id]);
   if (outside.length) summary.push("Outside this checkout or not installed: " + outside.join(", ") + ".");
-  if (outside.length || (!canMigrate && plan.impact.schema)) summary.push("Deploy release units with " + deployCommand(plan.to) + ".");
+  if (outside.length || (!canMigrate && plan.impact.schema)) summary.push("Deploy release units with " + deployCommand(plan.to, plan.impact.schema) + ".");
   return repoUpdateResult(summary.join(" "), plan, restartManager);
 }
 
@@ -2788,7 +2806,7 @@ const server = http.createServer({ maxHeaderSize: 16384, headersTimeout: 10000, 
         res.setHeader("X-Config-File-Count", String(included.length));
         sendJson(res, 200, archive);
       } else {
-        const files = await withOperation("config-import", () => configTransfer.importConfig(payload.password, payload.archive));
+        const files = await withOperation("config-import", () => configTransfer.importConfig(payload.password, payload.archive, envManager.checkImportedSpool));
         sendJson(res, 200, { ok: true, files });
       }
       return;
@@ -4380,11 +4398,39 @@ function html(csrfToken = "") {
       return '<div class="fact"><dt>' + esc(label) + '</dt><dd>' + esc(value) + '</dd></div>';
     }
 
+    function mediaActivity(activity, resources) {
+      const host = activity?.resources || resources;
+      const names = { probing: "探测素材", checking_media: "校验媒体", packaging: "封装 HLS", transcoding: "转码",
+        converting_sdr: "生成 SDR", converting_imf: "转换 IMF", sending: "传送原片", retrieving: "回传文件" };
+      const parts = [];
+      if (activity) parts.push(names[activity.stage] || activity.stage);
+      for (const [n, unit] of [[activity?.percent, "%"], [activity?.fps, " fps"], [activity?.speed, "×"]]) {
+        if (Number.isFinite(n)) parts.push(n + unit);
+      }
+      if (activity?.remainingSeconds != null) parts.push("预计剩余 " + activity.remainingSeconds + " s");
+      if (activity?.bytesPerSecond != null) parts.push((activity.bytesPerSecond / 1048576).toFixed(1) + " MiB/s");
+      for (const [key, name] of [["cpu", "CPU"], ["memory", "RAM"], ["gpu", "GPU"], ["gpuMemory", "VRAM"]]) {
+        if (Number.isFinite(host?.[key])) parts.push(name + " " + host[key] + "%");
+      }
+      return esc(parts.join(" · "));
+    }
+    function primaryTasks(item) {
+      if (item.monitorError) return '<p class="service-help">' + esc("任务监控不可用 · " + item.monitorError) + '</p>';
+      if (!item.monitor) return "";
+      const names = { queued: "已排队", waiting_worker: "等待节点", processing: "准备处理", sending: "传送原片",
+        remote_processing: "节点处理", retrieving: "回传", verifying_delivery: "验收", storing: "写入存储",
+        publishing: "发布", derivatives: "处理其他版本", releasing: "等待节点释放中转文件" };
+      return '<p class="service-help">' + mediaActivity(null, item.monitor.resources) + '</p>'
+        + '<ul class="worker-jobs">' + item.monitor.tasks.map(job => '<li>' + esc(job.id.slice(0, 8)) + ' · '
+          + esc(names[job.phase] || job.phase) + (job.activity ? ' · ' + mediaActivity(job.activity) : '') + '</li>').join("") + '</ul>';
+    }
+
     function workerTools(item) {
       const status = item.startup?.enabled;
       const action = status == null ? "开机自启不可用" : status ? "关闭开机自启" : "开启开机自启";
       const phases = { receiving: "接收素材", sealed: "原片已核对，等待处理", processing: "正在处理", ready: "等待主站确认", failed: "处理失败" };
       const jobs = (item.tasks || []).map(job => '<li>' + (job.direct ? "直收 · " : "") + esc(job.id.slice(0, 8)) + ' · ' + esc(phases[job.state] || job.state)
+        + (job.activity ? ' · ' + mediaActivity(job.activity) : '')
         + ' · ' + esc(new Date(job.created).toLocaleString()) + '</li>').join("");
       const canPair = SERVER_ROLE === "combined" && item.healthy && item.origin?.startsWith("http://");
       const local = SERVER_ROLE === "combined" ? '<button class="button" type="button" data-configure="api">主站连接设置</button>' : "";
@@ -4397,6 +4443,9 @@ function html(csrfToken = "") {
         + '<button class="button" type="button" data-worker="probe">检测 GPU</button>'
         + '<button class="button" type="button" data-worker="startup">' + action + '</button></div>'
         + (item.startup?.error ? '<p class="service-help">' + esc(item.startup.error) + '</p>' : "")
+        + (item.resources ? '<p class="service-help">' + mediaActivity(null, item.resources) + '</p>' : "")
+        + (item.tunnel ? '<p class="service-help">SSH · ' + esc(item.tunnel.port) + ' · '
+          + esc(({ starting: "正在启动", running: "进程运行中", retrying: "正在重连" })[item.tunnel.state]) + '</p>' : "")
         + (jobs ? '<ul class="worker-jobs">' + jobs + '</ul>' : "")
         + (item.healthy ? '<p class="service-help">' + esc(hint) + '</p>' : "");
     }
@@ -4464,6 +4513,7 @@ function html(csrfToken = "") {
         + (issue ? '<div class="svc-error"><p class="svc-issue">' + esc(issue) + '</p>'
           + '<button class="button copy-error" type="button" data-copy-error="' + esc(item.id) + '" aria-label="Copy ' + esc(item.name) + ' error">Copy error</button></div>' : "")
         + '<dl class="facts">' + facts.join("") + '</dl>'
+        + (item.id === "api" ? primaryTasks(item) : "")
         + (item.id === "worker" ? workerTools(item) : '<p class="service-help">' + (item.kind === "systemd" && item.id === "web"
           ? (item.modeSwitchAvailable ? "Switching to Production stops Web, builds it, then starts it. Restart reuses the selected mode." : "To enable mode switching, follow the Linux Web setup in docs/linux-deployment.md.")
           : item.kind === "systemd" ? "Start, stop and restart control the systemd unit." : item.id === "web"

@@ -8,7 +8,7 @@ import type { WorkerCheck } from "../../../../shared/video-worker-compatibility.
 import styles from "./VideoWorkerPicker.module.css";
 
 type VideoWorker = { id: string; name: string; enabled: boolean; direct?: boolean };
-export type VideoWorkers = { defaultId: string; servers: VideoWorker[]; configured: boolean };
+export type VideoWorkers = { automatic?: boolean; defaultId: string; servers: VideoWorker[]; configured: boolean };
 export type WorkerInspection = { id: string; check: WorkerCheck | null };
 type ResponseData = VideoWorkers & { origins?: string[]; id?: string; capabilities?: WorkerCheck; error?: string };
 
@@ -68,7 +68,8 @@ export function VideoWorkerPicker({ token, lang, workers, selected, onSelect, on
   const request = useRef<AbortController | null>(null);
   const justPaired = useRef<string | null>(null);
   const current = workers.servers.find(server => server.id === selected);
-  const unavailable = selected !== "local" && !current?.enabled;
+  const automatic = workers.automatic && workers.servers.some(server => server.enabled);
+  const unavailable = selected !== "local" && !(selected === "auto" && automatic) && !current?.enabled;
 
   // Check only the selected worker. Recovery stays pinned to its original
   // session and must remain accessible even if a new upload would be blocked.
@@ -115,7 +116,7 @@ export function VideoWorkerPicker({ token, lang, workers, selected, onSelect, on
       const check = data.capabilities;
       if (checking) onCheck?.({ id: selected, check: response.ok && check?.compatibility ? check : null });
       if (!response.ok) { setError(data.error || t.failed); return; }
-      if (!checking) onSettings({ defaultId: data.defaultId, servers: data.servers, configured: data.configured });
+      if (!checking) onSettings({ automatic: data.automatic, defaultId: data.defaultId, servers: data.servers, configured: data.configured });
       if (action === "load") {
         setOrigins(data.origins || []);
         if (data.origins?.length === 1) setOrigin(data.origins[0]);
@@ -154,7 +155,8 @@ export function VideoWorkerPicker({ token, lang, workers, selected, onSelect, on
       <label>{t.label}
         <select aria-label={t.label} value={selected} disabled={pending === "manage"} onChange={event => select(event.target.value)}>
           <option value="local">{t.local}{workers.defaultId === "local" ? " · " + t.preferred : ""}</option>
-          {!current && selected !== "local" && <option disabled value={selected}>{t.lost}</option>}
+          {automatic && <option value="auto">{lang === "zh" ? "自动选择空闲节点（主站中转）" : "Auto-select an available worker (relay)"}</option>}
+          {!current && unavailable && <option disabled value={selected}>{t.lost}</option>}
           {workers.servers.map(server => <option key={server.id} value={server.id}>
             {server.name}{server.id === workers.defaultId ? " · " + t.preferred : ""}{!server.enabled ? " · " + t.disabled : ""}
           </option>)}
@@ -172,7 +174,7 @@ export function VideoWorkerPicker({ token, lang, workers, selected, onSelect, on
       {current?.enabled && <button type="button" disabled={busy} onClick={() => {
         setRotating(!rotating); setOpen(false); setConfirm(false); setSecret(""); setMessage(""); setError("");
       }}>{rotating ? t.cancel : t.rotate}</button>}
-      {onSelect && !unavailable && workers.defaultId !== selected &&
+      {onSelect && !unavailable && selected !== "auto" && workers.defaultId !== selected &&
         <button type="button" disabled={busy} onClick={() => void manage("default")}>{t.set}</button>}
       {onSelect && current && workers.defaultId !== selected && <button type="button" disabled={busy}
         onClick={() => confirm ? void manage("remove") : setConfirm(true)}>{confirm ? t.confirm : t.remove}</button>}

@@ -5,6 +5,7 @@ const path = require("node:path");
 const { Readable, Transform } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const { setTimeout: pause } = require("node:timers/promises");
+const { transferMeter } = require("./video-task-events.cjs");
 const { saveJournal, linkOrCopy } = require("./video-spool.cjs");
 const { DELIVERY, CONTENT_LIMITS, JOB_ID, fail, workerFailure, validRelative, batches, receiveFiles, sourceDigests } = require("./video-worker-protocol.cjs");
 
@@ -106,7 +107,7 @@ async function verifyFile(file, signal) {
   return hash.digest("hex") === file.sha256;
 }
 
-async function resumeFile(file, length, index, fetchFiles, signal) {
+async function resumeFile(file, length, index, fetchFiles, signal, measure) {
   if (length < file.size) {
     const response = await fetchFiles(String(index), length);
     if (length && (response.status !== 206 ||
@@ -118,6 +119,7 @@ async function resumeFile(file, length, index, fetchFiles, signal) {
     await pipeline(Readable.fromWeb(response.body), new Transform({
       transform(data, _, done) {
         bytes += data.length;
+        measure?.(data.length);
         if (bytes > file.size) return done(fail(413, "节点返回了超出清单的字节。"));
         done(null, data);
       }
@@ -132,7 +134,7 @@ async function resumeFile(file, length, index, fetchFiles, signal) {
 
 // Originals are immutable. Rebuilding a rendition may put different bytes
 // at the same ordinal, so only resume outputs with the same expected hash.
-async function receiveDelivery(result, direct, files, folder, fetchFiles, signal) {
+async function receiveDelivery(result, direct, files, folder, fetchFiles, signal, reporter) {
   const entries = [...result.sources, ...result.outputs].map((file, index) => ({
     size: file.size, sha256: file.sha256, chunkRoot: index < files.length ? file.chunkRoot : undefined,
     target: path.join(direct.directory, index < files.length ? String(index) : index + "-" + file.sha256)
@@ -160,11 +162,12 @@ async function receiveDelivery(result, direct, files, folder, fetchFiles, signal
   }
   const free = await fsp.statfs(direct.directory);
   if (free.bavail * free.bsize < needed + 64 * 1024 ** 2) throw fail(507, "主站没有足够空间暂存交付包。");
+  const measure = transferMeter(reporter, "retrieving", needed - reusedBytes);
   try {
     for (let first = 0; first < entries.length;) {
       const file = entries[first];
       if (file.reuse || file.received !== undefined) {
-        if (!file.reuse) await resumeFile(file, file.received, first, fetchFiles, signal);
+        if (!file.reuse) await resumeFile(file, file.received, first, fetchFiles, signal, measure);
         first++;
         continue;
       }
@@ -172,7 +175,7 @@ async function receiveDelivery(result, direct, files, folder, fetchFiles, signal
       while (limit < entries.length && !entries[limit].reuse && entries[limit].received === undefined) limit++;
       for (const batch of batches(entries, true, first, limit)) {
         const response = await fetchFiles(batch.suffix, 0);
-        await receiveFiles(Readable.fromWeb(response.body), batch.files, signal, true);
+        await receiveFiles(Readable.fromWeb(response.body), batch.files, signal, true, measure);
       }
       first = limit;
     }
@@ -213,16 +216,17 @@ async function receiveDelivery(result, direct, files, folder, fetchFiles, signal
   return summary;
 }
 
-async function retrieveDirect({ direct, inputs, files, folder, request, metadata, generateSdr, checkpoint, timeout, outputLimit, signal }) {
+async function retrieveDirect({ direct, events, messages, reporter, inputs, files, folder, request, metadata, generateSdr, checkpoint, timeout, outputLimit, signal }) {
   const jobSignal = AbortSignal.any([AbortSignal.timeout(timeout), ...(signal ? [signal] : [])]);
   const job = "/v1/direct/" + direct.id;
   const status = { signal: jobSignal, limit: 24 * 1024 ** 2 };
   let progress = await request(job + "/run", { ...status, method: "POST", json: { generateSdr, attempt: direct.attempt } });
+  if (events && progress?.state !== "processing") progress = await events(request, job, messages, jobSignal, progress);
   while (progress?.state === "processing") {
     // A healthy long poll consumes this interval itself. Bound requests
     // even when an older worker immediately repeats a stale status.
     const started = performance.now();
-    progress = await request(job + "/wait", status);
+    progress = events ? await events(request, job, messages, jobSignal) : await request(job + "/wait", status);
     const delay = 1000 - (performance.now() - started);
     if (progress?.state === "processing" && delay > 0) await pause(delay, undefined, { signal: jobSignal });
   }
@@ -238,7 +242,7 @@ async function retrieveDirect({ direct, inputs, files, folder, request, metadata
   checkDelivery(result, direct, inputs, outputLimit, metadata.mode === "transcode");
   await checkpoint("retrieving");
   result.primary.verification.delivery = await receiveDelivery(result, direct, files, folder, (suffix, start) =>
-    request(job + "/files/" + suffix, { signal: jobSignal, timeout, binary: true, start }), jobSignal);
+    request(job + "/files/" + suffix, { signal: jobSignal, timeout, binary: true, start }), jobSignal, reporter);
   await checkpoint("verifying_delivery", undefined, undefined, result.receipt);
   return result;
 }

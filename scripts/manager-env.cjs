@@ -1,11 +1,15 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs/promises");
 const path = require("node:path");
+const { parseEnv } = require("node:util");
+const { verifyUploadSpoolMove, refusal } = require("./verify-upload-spool.cjs");
+const { videoUploadRoot } = require("../config/storage.cjs");
 const { JOB_ID } = require("../apps/api/src/video-worker-protocol.cjs");
 const { catalog, impact, profileDefaults, validate } = require("./manager-env-schema.cjs");
 const { conflict, diffEnv, invalid, parseEnvFile, rewriteEnv, versionPattern } = require("./manager-env-store.cjs");
 
 const etagKey = crypto.randomBytes(32);
+const spoolKeys = ["MEDIA_ROOT", "VIDEO_UPLOAD_ROOT", "SERVICE_CWD"];
 function etag(source, content, shared) {
   // A plain file hash can be an offline password oracle for a one-key file.
   return crypto.createHmac("sha256", etagKey).update(JSON.stringify([source, shared])).update(content).digest("hex");
@@ -78,7 +82,7 @@ async function mediaActivity(token, request = fetch) {
 }
 
 function createEnvManager({ files, processEnv, platform = process.platform, activity = mediaActivity, checkBuild, restart, appLaunchBlockReason,
-  workerIdle, checkWorkerSettings }) {
+  workerIdle, checkWorkerSettings, apiStopped }) {
   async function read(file) {
     const current = await files.open(file);
     current.shared = {};
@@ -93,6 +97,41 @@ function createEnvManager({ files, processEnv, platform = process.platform, acti
   async function view(file) {
     const current = await read(file);
     return describe(current.source, current.parsed, processEnv, current.shared);
+  }
+
+  async function checkApiSpool(api, before, after) {
+    const location = settings => {
+      const env = api.source.systemd ? settings : { ...settings, ...processEnv };
+      return videoUploadRoot(api.apiDirectory, env, env.SERVICE_CWD || api.apiDirectory);
+    };
+    const from = location(before), to = location(after);
+    try { return await verifyUploadSpoolMove(from, to); }
+    catch (error) {
+      if (!["EACCES", "EPERM"].includes(error.code)) throw error;
+      if (!api.source.systemd) throw refusal("read");
+      return files.verifyNativeSpool(from, to);
+    }
+  }
+
+  async function checkImportedSpool(staged) {
+    // A backup can change API and shared systemd settings together. Compare
+    // the effective combination before the first file in the archive is applied.
+    const changes = new Map();
+    for (const item of staged) {
+      if (!["apps/api/.env", "systemd/api.env", "systemd/resources.env"].includes(item.name)) continue;
+      const before = parseEnv(item.original?.toString("utf8") || "");
+      const after = parseEnv(item.content.toString("utf8"));
+      if (spoolKeys.some(key => before[key] !== after[key])) changes.set(item.name, after);
+    }
+    if (!changes.size) return;
+    const api = await read("api");
+    if (api.source.loader === "Docker Compose") return;
+    const settings = changes.get(api.source.systemd ? "systemd/api.env" : "apps/api/.env");
+    const shared = api.source.shared && changes.get("systemd/resources.env");
+    if (!settings && !shared) return;
+    if (!api.parsed) throw conflict("无法核对 API 实际使用的续传目录。");
+    const current = Object.fromEntries(api.parsed.values);
+    await checkApiSpool(api, { ...api.shared, ...current }, { ...(shared || api.shared), ...(settings || current) });
   }
 
   async function workerToolPaths() {
@@ -208,14 +247,46 @@ function createEnvManager({ files, processEnv, platform = process.platform, acti
       if (restartWorker?.tasks?.some(task => task.direct) || inbox.some(item => item.isDirectory() && JOB_ID.test(item.name))) {
         throw conflict("原工作目录仍有未释放的直收任务。请在主站完成交付核对或取消未完成的上传，再切换工作目录。");
       }
+      // Even a stopped worker can hold acknowledged inputs or a ready relay.
+      // Let it reattach or reap expired leases before changing volumes.
+      const jobs = path.join(previousRoot, "jobs");
+      const entries = await fs.readdir(jobs, { withFileTypes: true }).catch(error => {
+        if (error.code === "ENOENT") return [];
+        throw conflict("无法核对原工作目录的中转任务，请检查磁盘和读取权限。");
+      });
+      for (const item of entries) {
+        if (!item.isDirectory() || !JOB_ID.test(item.name)) continue;
+        const journal = await fs.stat(path.join(jobs, item.name, "relay.json")).catch(error => {
+          if (error.code !== "ENOENT") throw error;
+        });
+        if (journal) throw conflict("原工作目录仍有中转任务。请先用原目录启动节点完成恢复或清理。");
+      }
     }
     let jobs, api, token;
+    let movedSpool = false;
+    if ((file === "api" || (file === "resources" && source.consumers.includes("api"))) &&
+        keys.some(key => spoolKeys.includes(key))) {
+      api = file === "api" ? current : await read("api");
+      if (!api.parsed) throw conflict("无法核对 API 实际使用的续传目录。");
+      const effectiveApi = values => {
+        const settings = Object.fromEntries(values);
+        return file === "resources" ? { ...settings, ...Object.fromEntries(api.parsed.values) } : { ...current.shared, ...settings };
+      };
+      movedSpool = await checkApiSpool(api, effectiveApi(parsed.values), effectiveApi(next.values));
+    }
     const busy = counts => !counts || counts.active || counts.pending || counts.writes;
+    async function activityNow() {
+      const counts = await activity(token);
+      // A verified offline migration has no HTTP health endpoint. Confirm
+      // the service's stopped state before offering a normal Save and apply.
+      if (!counts && movedSpool && await apiStopped?.()) return { writes: 0, active: 0, pending: 0 };
+      return counts;
+    }
     if (!manual && action.services.includes("api") && (!saving || apply)) {
       api = file === "api" ? current : await read("api");
       token = !api.source.systemd && Object.hasOwn(processEnv, "UPLOAD_API_TOKEN")
         ? processEnv.UPLOAD_API_TOKEN : api.parsed?.values.get("UPLOAD_API_TOKEN") ?? api.shared.UPLOAD_API_TOKEN;
-      jobs = await activity(token);
+      jobs = await activityNow();
       if (apply && busy(jobs) && !payload.force) {
         throw conflict("API 忙碌或无法确认写入状态。请重新预览，等待完成或明确选择仍要应用。");
       }
@@ -236,7 +307,7 @@ function createEnvManager({ files, processEnv, platform = process.platform, acti
         for (const service of action.services) {
           // CMS readiness can take minutes. An idle API during admission
           // may have accepted work since then. Leave it running in that case.
-          if (service === "api" && attempted.length && !payload.force && busy(await activity(token))) {
+          if (service === "api" && attempted.length && !payload.force && busy(await activityNow())) {
             reason = "API 活动状态已改变或无法确认，已取消 API 重启";
             throw conflict(reason);
           }
@@ -271,7 +342,7 @@ function createEnvManager({ files, processEnv, platform = process.platform, acti
     return { preview, commit };
   }
 
-  return { view, workerToolPaths, history, prepare };
+  return { view, workerToolPaths, history, prepare, checkImportedSpool };
 }
 
 module.exports = { createEnvManager, mediaActivity };

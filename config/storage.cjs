@@ -6,6 +6,11 @@ const { loadEnvironment } = require("./resource-profile.cjs");
 // CMS registration, upload requests and archive references must agree on these names.
 const fileStorageLocations = { article: "oss_article", album: "oss_album", video: "oss_video" };
 
+function videoUploadRoot(apiDirectory, env, cwd = apiDirectory) {
+  const media = path.resolve(apiDirectory, env.MEDIA_ROOT || "../../media");
+  return path.resolve(cwd, env.VIDEO_UPLOAD_ROOT || path.join(media, "..", ".private-media", "video-uploads"));
+}
+
 function fileStorageRoots(root) {
   const prefix = root ? root + "/" : "";
   return {
@@ -71,4 +76,4 @@ function loadStorageEnvironment(filename, environment = process.env, sharedFilen
   return configureStorage({ ...service, ...storageSettings(shared), ...storageSettings(environment) });
 }
 
-module.exports = { fileStorageLocations, fileStorageRoots, configureStorage, contentStorageConfig, loadStorageEnvironment };
+module.exports = { fileStorageLocations, fileStorageRoots, configureStorage, contentStorageConfig, loadStorageEnvironment, videoUploadRoot };

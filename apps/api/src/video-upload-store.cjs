@@ -1,8 +1,9 @@
 const fsp = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { createTaskFeed, appendEvent } = require("./video-task-events.cjs");
 const { lockSpool, saveJournal, appendChunk, linkOrCopy } = require("./video-spool.cjs");
-const { validRelative, validateHlsPaths } = require("./video-worker-protocol.cjs");
+const { validRelative, validateHlsPaths, WORKER_IDLE_MS } = require("./video-worker-protocol.cjs");
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 // Only pre-publication transfers can be replayed. CMS writes may have committed even if the response was lost.
@@ -19,8 +20,11 @@ const inside = (root, target) => {
 function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
   maxTotalBytes = 8 * 1024 ** 3, quotaBytes = 20 * 1024 ** 3, maxSessions = 32,
   chunkBytes = 1024 ** 2, ttlMs = 7 * 24 * 3600_000, processUpload, completeStorage,
-  canProcess = () => true, now = Date.now, remoteConcurrency = 2, checkWorker, directUploads }) {
+  canProcess = () => true, now = Date.now, remoteConcurrency = 2, checkWorker, candidates, discardRelay, directUploads }) {
   const sessions = new Map();
+  const feed = createTaskFeed();
+  const processorOf = item => item.assigned || item.fields.processingServerId || "local";
+  let assigning = false;
   const legacyReservations = new Map();
   const busy = new Set();
   const draining = new Set();
@@ -29,9 +33,32 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
   const folder = id => path.join(root, id);
   const dataPath = (id, index) => path.join(folder(id), `${index}.bin`);
 
-  async function save(session) {
+  async function save(session, remote) {
+    const previous = sessions.get(session.id);
+    const changed = previous?.state !== session.state || previous?.phase !== session.phase;
+    if (changed) {
+      // The source is still on the primary. Keep the worker's ready output
+      // recoverable until our own result or storage checkpoint is durable.
+      const relay = session.relayId || (session.admissionUncertain && session.attempt);
+      if (discardRelay && relay && (session.phase === "storing" ||
+          ["completed", "failed", "interrupted", "canceled"].includes(session.state))) {
+        session.pendingRelay = { id: relay, processor: processorOf(session), until: now() + WORKER_IDLE_MS };
+        delete session.relayId;
+        delete session.admissionUncertain;
+      }
+      const type = ["failed", "interrupted"].includes(session.state) ? session.state : session.phase;
+      session.events = appendEvent(session, type, now(), session.failureCode);
+    } else if (previous?.direct && !session.direct && session.sourcesReleased) {
+      session.events = appendEvent(session, "released", now());
+    }
     await saveJournal(path.join(folder(session.id), "session.json"), session);
     sessions.set(session.id, session);
+    if (remote) {
+      if (remote.activity) feed.live.set(session.id, remote.activity);
+      else feed.live.delete(session.id);
+    }
+    if (session.state !== "processing") feed.clear(session.id);
+    else if (changed || session.events !== previous?.events) feed.wake(session.id, session.events.at(-1).type);
   }
 
   function get(id) {
@@ -45,7 +72,7 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
   }
 
   function canRetry(session) {
-    return session.state === "failed" && (REMOTE_PHASES.has(session.phase) ||
+    return session.state === "failed" && (session.phase === "storing" || REMOTE_PHASES.has(session.phase) ||
       (Boolean(session.direct) && ["queued", "processing"].includes(session.phase)));
   }
 
@@ -62,6 +89,8 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
 
   function view(session) {
     return { id: session.id, state: session.state, phase: session.phase,
+      assigned: session.assigned, activity: feed.sample(session.id), events: session.events || [],
+      relayReleasePending: Boolean(session.pendingRelay),
       canRetryProcessing: canRetry(session), deliveryReview: deliveryReview(session),
       expiresAt: session.expiresAt, chunkBytes, fields: session.fields,
       files: session.files.map(({ chunks, ...file }) => file),
@@ -85,6 +114,9 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
         throw fail(400, "Invalid upload metadata.");
       }
       fields[key] = input.fields[key];
+    }
+    if (fields.processingServerId === "auto" && (!candidates || fields.uploadPath)) {
+      throw fail(400, "自动分配仅适用于主站中转任务。");
     }
     const counts = {};
     if (fields.uploadPath !== undefined && (fields.uploadPath !== "direct" || !directUploads ||
@@ -124,8 +156,14 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
   }
 
   async function cleanup(retryDelivery = false) {
-    for (const session of sessions.values()) {
+    for (let session of sessions.values()) {
       if (closed) break;
+      if (session.pendingRelay && !busy.has(session.id)) {
+        if (retryDelivery || session.pendingRelay.until <= now()) {
+          await exclusive(session.id, () => releaseRelay(session));
+          session = sessions.get(session.id);
+        }
+      }
       if (retryDelivery && session.direct && session.state === "receiving" &&
           session.expiresAt <= now() && !busy.has(session.id)) {
         await exclusive(session.id, async () => {
@@ -142,6 +180,14 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
         continue;
       }
       if (!busy.has(session.id) && !["receiving", "queued", "processing"].includes(session.state)) {
+        if (session.state === "canceled" && session.prepared) {
+          await exclusive(session.id, async () => {
+            if (!await discardUnpublishedFiles(session)) return;
+            const empty = session.fields.uploadPath === "direct" && !session.files.some(file => file.field === "cover" && file.offset);
+            await save({ ...session, prepared: undefined, sourcesReleased: empty || session.sourcesReleased });
+          });
+          continue;
+        }
         if (session.cleanupPublications || (session.state === "completed" && !session.sourcesReleased &&
             !session.direct && ["oss", "nas"].includes(session.result?.storage))) {
           await exclusive(session.id, () => cleanCompletedUpload(session));
@@ -151,15 +197,55 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
         }
       }
       // Never discard the sole reference to an unacknowledged inbox.
-      if (session.direct) continue;
+      if (session.direct || session.pendingRelay) continue;
       // The session may still hold the sole durable copy of an unqueued cleanup receipt.
       if (sessions.get(session.id)?.cleanupPublications) continue;
       // Never expire queued or running jobs. Failed/interrupted sources retain the same TTL.
       if (session.expiresAt > now() || ["queued", "processing"].includes(session.state) || busy.has(session.id)) continue;
       await exclusive(session.id, async () => {
+        if (!await discardUnpublishedFiles(sessions.get(session.id))) return;
         await fsp.rm(folder(session.id), { recursive: true, force: true });
         sessions.delete(session.id);
       });
+    }
+  }
+
+  async function discardUnpublishedFiles(session) {
+    // The publishing checkpoint drops this private record before the first
+    // CMS mutation. Only these uniquely generated local copies can be reclaimed.
+    const stage = session.prepared;
+    if (!stage) return true;
+    const companion = stage.companionInput?.prepared;
+    const targets = [stage.archiveDir || stage.sourcePath, companion?.sourcePath];
+    for (const part of [stage.finalized, companion?.finalized, stage.remoteSdr?.finalized]) {
+      if (part) targets.push(path.dirname(part.playlistPath));
+    }
+    const project = path.resolve(mediaRoot, stage.metadata.slug);
+    try {
+      for (const target of new Set(targets.filter(Boolean))) {
+        const relative = path.relative(project, target);
+        if (!inside(mediaRoot, project) || project === mediaRoot || !inside(project, target) ||
+            relative.split(path.sep).length < 2) throw fail(500, "Invalid unpublished staging path.");
+        await fsp.rm(target, { recursive: true, force: true });
+      }
+      return true;
+    } catch (error) {
+      // Keep this cleanup journal for the next sweep. A temporarily unavailable
+      // directory must not stop unrelated uploads or prevent API startup.
+      console.error("[video-upload] Unpublished staging cleanup deferred:", session.id, error.message);
+      return false;
+    }
+  }
+
+  async function releaseRelay(session) {
+    const pending = session.pendingRelay;
+    try {
+      // A disconnected relay has a bounded idle lease. A direct inbox has
+      // no such timeout and must always receive its separate receipt.
+      if (pending.until > now()) await discardRelay(pending.processor, pending.id);
+      await save({ ...session, pendingRelay: undefined });
+    } catch (error) {
+      console.error("[video-upload] Relay cleanup pending:", session.id, error.message);
     }
   }
 
@@ -310,7 +396,7 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
       if (session.files.some(file => (!session.direct || file.field === "cover") && file.offset !== file.size)) {
         throw fail(409, "Upload is incomplete.");
       }
-      const next = { ...session, state: "queued", phase: "queued", expiresAt: now() + ttlMs };
+      const next = { ...session, attempt: crypto.randomUUID(), state: "queued", phase: "queued", expiresAt: now() + ttlMs };
       if (session.direct) {
         if (!Array.isArray(roots) || roots.length !== session.files.filter(file => file.field !== "cover").length ||
             roots.some(root => typeof root !== "string" || !/^[a-f0-9]{64}$/.test(root))) throw fail(400, "缺少原片分块摘要。");
@@ -328,14 +414,32 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
     return ["receiving", "queued"].includes(session.state) || canRetry(session);
   }
 
-  async function retryProcessing(id) {
+  async function retryProcessing(id, messageId) {
+    // A redelivered command can arrive while the new attempt owns the lock
+    // or even after that attempt has failed. Return the authoritative state.
+    if (messageId !== undefined) {
+      if (typeof messageId !== "string" || !UUID.test(messageId)) throw fail(400, "Invalid retry command ID.");
+      if (get(id).retryCommands?.includes(messageId)) return view(get(id));
+    }
     return exclusive(id, async () => {
       const current = get(id);
       if (!canRetry(current)) {
-        throw fail(409, "Only failed pre-publication worker jobs can be retried.");
+        throw fail(409, "Only failed pre-publication processing or storage transfers can be retried.");
       }
-      const next = { ...current, state: "queued", phase: "queued", error: undefined, result: undefined, expiresAt: now() + ttlMs };
-      if (current.direct) next.direct = { ...current.direct, attempt: crypto.randomUUID() };
+      const next = { ...current, state: "queued", phase: "queued", error: undefined, failureCode: undefined, result: undefined, expiresAt: now() + ttlMs };
+      if (messageId) next.retryCommands = [...(current.retryCommands || []).slice(-63), messageId];
+      if (current.prepared) next.phase = "storing";
+      else {
+        // The attempt ID changes on manual retry, but an automatic assignment
+        // which previously accepted bytes must retain its original worker.
+        if (current.assigned && current.admittedAt !== undefined) next.pinned = true;
+        next.attempt = crypto.randomUUID();
+        next.relayId = undefined;
+        next.admittedAt = undefined;
+        next.admissionUncertain = undefined;
+        if (current.direct) next.direct = { ...current.direct, attempt: next.attempt };
+        else next.workerSequence = 0;
+      }
       await save(next);
       setImmediate(() => void drain());
       return view(next);
@@ -350,7 +454,12 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
     const originals = [];
     for (const [index, file] of session.files.entries()) {
       const tempPath = path.join(work, String(index));
-      if (!session.direct || file.field === "cover") await linkOrCopy(dataPath(session.id, index), tempPath);
+      // Storage retries only need a working link for the cover or a local
+      // paired SDR which will be packaged after the primary is published.
+      const companion = session.prepared?.companionInput;
+      const needsInput = !session.prepared || (companion && !companion.prepared && !companion.error &&
+        (file.field === "sdrVideo" || (file.field === "video" && companion.videoIndex === (files.videos?.length || 0))));
+      if (file.field === "cover" || (!session.direct && needsInput)) await linkOrCopy(dataPath(session.id, index), tempPath);
       const item = { field: file.field, filename: file.name, originalName: file.name,
         size: file.size, mimeType: file.type, tempPath, tempDir: work };
       if (file.field !== "cover") originals.push(item);
@@ -359,8 +468,72 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
       } else if (file.field === "masterPackage") (files.masterPackage ||= []).push(item);
       else files[file.field] = item;
     }
-    return { fields: session.fields, files, file: files.video || null, tempDir: work,
+    const id = session.id;
+    const reporter = feed.reporter(id, async stage => {
+      const current = get(id);
+      await save({ ...current, events: appendEvent(current, stage, now()) });
+    });
+    const messages = {
+      attempt: session.direct?.attempt || session.attempt,
+      managedRelease: Boolean(discardRelay),
+      admitted: Boolean(session.relayId),
+      admittedAt: session.admittedAt,
+      get cursor() { return get(id).workerSequence || 0; },
+      async admit(relayId) {
+        const current = get(id);
+        if (!current.relayId) await save({ ...current, relayId, admittedAt: now(), admissionUncertain: undefined,
+          events: appendEvent(current, "admitted", now()) });
+      },
+      async accept(delta) {
+        const current = get(id);
+        if (delta.reset || delta.cursor !== this.cursor) {
+          const next = { ...current, workerSequence: delta.cursor };
+          if (delta.reset) next.events = appendEvent(next, "resynced", now());
+          for (const event of delta.events) next.events = appendEvent(next, "worker." + event.type, event.at);
+          return save(next, delta);
+        }
+        if (delta.activity) reporter.update(delta.activity);
+        else feed.live.delete(id);
+      }
+    };
+    const fields = session.assigned ? { ...session.fields, processingServerId: session.assigned } : session.fields;
+    return { fields, reporter, messages, files, file: files.video || null, tempDir: work, prepared: session.prepared,
       direct: session.direct && { ...session.direct, originals, directory: path.join(folder(session.id), "delivery") } };
+  }
+
+  async function assignWaiting() {
+    if (assigning || !candidates) return;
+    assigning = true;
+    // Each dispatch pass reserves at most one task per idle processor.
+    // A later pass can move an automatic task only before acknowledgement.
+    const reserved = new Set(draining);
+    for (const session of sessions.values()) {
+      if (session.state === "queued" && processorOf(session) !== "auto") reserved.add(processorOf(session));
+    }
+    const probes = new Map();
+    let slots = remoteConcurrency - draining.size + Number(draining.has("local"));
+    try {
+      for (const item of sessions.values()) {
+        if (closed || !canProcess() || slots <= 0) break;
+        if (item.state !== "queued" || processorOf(item) !== "auto" || busy.has(item.id)) continue;
+        let available;
+        try { available = await candidates(item.fields, item.files, probes); }
+        catch (error) {
+          if (sessions.get(item.id) === item && !busy.has(item.id)) {
+            await exclusive(item.id, () => failProcessing({ ...item, phase: "sending" }, error));
+          }
+          continue;
+        }
+        if (closed || sessions.get(item.id) !== item || busy.has(item.id)) continue;
+        const choice = available.find(node => !reserved.has(node.id) && !draining.has(node.id));
+        if (choice) {
+          reserved.add(choice.id);
+          slots--;
+        }
+        if (!choice && item.phase === "waiting_worker") continue;
+        await exclusive(item.id, () => save({ ...item, assigned: choice?.id, phase: choice ? "queued" : "waiting_worker" }));
+      }
+    } finally { assigning = false; }
   }
 
   async function drain() {
@@ -369,9 +542,14 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
     // make progress without occupying the primary's image/video compute slot.
     const processors = new Set();
     for (const item of sessions.values()) {
-      if (item.state === "queued") processors.add(item.fields.processingServerId || "local");
+      if (item.state === "queued") processors.add(processorOf(item));
     }
     const local = processors.delete("local") ? drainProcessor("local") : null;
+    if (processors.delete("auto")) {
+      try { await assignWaiting(); }
+      catch (error) { console.error("[video-upload] Automatic assignment paused:", error.message); }
+      for (const item of sessions.values()) if (item.state === "queued" && item.assigned) processors.add(item.assigned);
+    }
     // Share one pass over the pending nodes. When admission fails on a busy
     // or offline node, give the freed slot to the next node in this pass.
     const remaining = processors.values();
@@ -387,14 +565,21 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
     if (processor !== "local" && remoteCount >= remoteConcurrency) return;
     draining.add(processor);
     try {
-      for (const queued of sessions.values()) {
+      // A new task can finish uploading before a reserved task reconnects.
+      // Check the owner first or its own busy response blocks both tasks.
+      const pending = [...sessions.values()].filter(item => item.state === "queued" && processorOf(item) === processor);
+      const reserved = item => Number(Boolean(item.relayId || item.admissionUncertain));
+      pending.sort((a, b) => reserved(b) - reserved(a));
+      for (const queued of pending) {
         if (closed || !canProcess()) break;
-        if (queued.state !== "queued" || busy.has(queued.id) || (queued.fields.processingServerId || "local") !== processor) continue;
-        if (queued.phase === "waiting_worker" && checkWorker && !queued.direct) {
+        if (sessions.get(queued.id) !== queued || busy.has(queued.id) || (queued.pendingRelay && !queued.prepared)) continue;
+        if (queued.phase === "waiting_worker" && checkWorker) {
           // Rebuilding the work directory can require copying the entire
-          // source. Probe first, leaving the queue cancelable during the GET.
+          // source. Probe first even on recovery, but the busy slot may be
+          // our own. Direct jobs can also have an already prepared result.
           try {
-            if ((await checkWorker(processor)).busy) break;
+            const status = await checkWorker(processor, queued.admittedAt);
+            if (status.busy && !queued.direct && !reserved(queued)) break;
           } catch (error) {
             if (!error.workerTemporary && sessions.get(queued.id) === queued && !busy.has(queued.id)) {
               await exclusive(queued.id, () => failProcessing(queued, error));
@@ -411,8 +596,16 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
         keys.forEach(key => activeProjects.add(key));
         await exclusive(queued.id, async () => {
           try {
-            const parsed = await parsedInput(queued);
+            if (!queued.attempt) await save({ ...queued, attempt: crypto.randomUUID() });
+            const parsed = await parsedInput(get(queued.id));
             const checkpoint = async (phase, result, cleanupPublications, receipt) => {
+              if (["remote_processing", "retrieving", "verifying_delivery", "storing", "publishing"].includes(phase)) feed.live.delete(queued.id);
+              if (phase === "storing") {
+                // Private staging details include paths and probes. Never return them in the public job result.
+                await save({ ...get(queued.id), state: "processing", phase, prepared: result });
+                if (get(queued.id).pendingRelay) await releaseRelay(get(queued.id));
+                return;
+              }
               if (phase === "stored") {
                 // Publication is final. Commit its result and cleanup work together,
                 // before returning to the caller or attempting media/spool eviction.
@@ -421,6 +614,7 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
                 return;
               }
               await save({ ...get(queued.id), state: "processing", phase,
+                ...(phase === "publishing" && { prepared: undefined }),
                 ...(receipt ? { direct: { ...get(queued.id).direct, receipt } } : {}),
                 ...(cleanupPublications?.length ? { cleanupPublications } : {}),
                 ...(result ? { result } : {}) });
@@ -443,16 +637,21 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
             }
             // Admission failure is recoverable and retains the completed upload.
             if (current.state === "queued" && error.statusCode === 503) return;
-            if ((current.phase === "sending" && (error.workerBusy || error.workerUnavailable)) ||
+            if (error.workerResume || (current.phase === "sending" && (error.workerBusy || error.workerUnavailable)) ||
                 (current.direct && REMOTE_PHASES.has(current.phase) && error.workerTemporary)) {
               // A later credentials check can fail before reopening the IMF.
-              await save({ ...current, state: "queued", phase: "waiting_worker",
+              const uncertain = error.admissionUncertain || (current.admissionUncertain && !error.workerBusy);
+              await save({ ...current, state: "queued", phase: "waiting_worker", admissionUncertain: uncertain,
+                assigned: current.pinned || current.relayId || uncertain ? current.assigned : undefined,
                 waitingSourceFormat: error.uploadResult?.sourceFormat || undefined });
               return;
             }
             await failProcessing(current, error);
           } finally {
+            feed.clear(queued.id);
             keys.forEach(key => activeProjects.delete(key));
+            const current = sessions.get(queued.id);
+            if (current?.pendingRelay) await releaseRelay(current);
             await fsp.rm(path.join(folder(queued.id), "work"), { recursive: true, force: true });
           }
         });
@@ -469,6 +668,7 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
     const message = String(error.message).slice(0, 2000);
     const result = current.result || error.uploadResult;
     return save({ ...current, state: current.phase === "publishing" ? "interrupted" : "failed",
+      failureCode: error.workerIssue || (error.statusCode ? "http_" + error.statusCode : "processing"),
       error: message, result: result || (current.waitingSourceFormat
         ? { status: "error", error: message, sourceFormat: current.waitingSourceFormat } : undefined),
       expiresAt: now() + ttlMs });
@@ -490,8 +690,10 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
         catch (error) { if (error.code === "ENOENT") continue; throw error; }
         if (session.id !== entry.name) throw new Error("Invalid video upload journal.");
         if (session.state === "processing") {
+          session.events = appendEvent(session, "recovered", now());
           // Before publication replay is safe; after publication use the saved primary result.
-          if (session.phase === "processing" || REMOTE_PHASES.has(session.phase)) session = { ...session, state: "queued", phase: "queued" };
+          if (session.phase === "storing") session = { ...session, state: "queued" };
+          else if (session.phase === "processing" || REMOTE_PHASES.has(session.phase)) session = { ...session, state: "queued", phase: "queued" };
           else if (["derivatives", "stored"].includes(session.phase) && session.result) {
             session = { ...session, state: "completed", phase: "completed",
               result: { ...session.result, ...(session.phase === "stored" ? {} : { processingInterrupted: true }) } };
@@ -512,12 +714,18 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
   }
 
   return { init, create, append, complete, directGrant, retryProcessing, reviewDelivery, drain, reserveLegacy,
-    workerInUse: id => [...sessions.values()].some(session => session.fields.processingServerId === id &&
-      (session.direct || ["receiving", "queued", "processing"].includes(session.state) || view(session).canRetryProcessing)),
+    workerInUse: id => [...sessions.values()].some(session => session.pendingRelay?.processor === id ||
+      (processorOf(session) === id && (session.direct || ["receiving", "queued", "processing"].includes(session.state) || canRetry(session)))),
     // Older clients omit the processor when the original default was local.
     // Replaying their PUT after pairing a node must keep the existing manifest.
     previousProcessor: id => sessions.has(id) ? sessions.get(id).fields.processingServerId || "local" : undefined,
     status: id => view(get(id)),
+    events: (id, params, res) => feed.read(id, () => get(id), params, res),
+    monitor: () => ({ resources: feed.sampleHost(), tasks: [...sessions.values()]
+      .filter(item => item.pendingRelay || ["queued", "processing"].includes(item.state)).map(item => ({
+        id: item.id, state: item.state, phase: item.pendingRelay ? "releasing" : item.phase,
+        processor: processorOf(item), activity: feed.sample(item.id)
+      })) }),
     async progress(id) {
       const session = get(id);
       if (!session.direct || session.state !== "receiving") return view(session);
@@ -545,6 +753,7 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
       return { offset: file.offset, chunks: file.chunks, chunkBytes };
     },
     async cancel(id) {
+      if (get(id).state === "canceled") return view(get(id));
       if (!canCancel(get(id))) throw fail(409, "This upload can no longer be canceled.");
       return exclusive(id, async () => {
         const current = get(id);
@@ -556,8 +765,10 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
           await fsp.rm(path.join(folder(id), "delivery"), { recursive: true, force: true });
         }
         const next = { ...current, direct: undefined, state: "canceled", phase: "canceled", expiresAt: now() + ttlMs };
-        if (current.direct && !current.files.some(file => file.field === "cover" && file.offset)) next.sourcesReleased = true;
-        await save(next); return view(next);
+        if (current.direct && !current.prepared && !current.files.some(file => file.field === "cover" && file.offset)) next.sourcesReleased = true;
+        await save(next);
+        if (next.pendingRelay) await releaseRelay(next);
+        return view(get(id));
       });
     },
     snapshot: () => ({ sessions: sessions.size, active: draining.size > 0,
@@ -566,15 +777,14 @@ function createVideoUploadStore({ root, mediaRoot, maxFileBytes, maxCoverBytes,
       (session.expiresAt > now() || ["queued", "processing"].includes(session.state)))).reverse().map(session => ({
       id: `video:${session.id}`, kind: "video", label: session.fields.title || "视频上传",
       state: deliveryReview(session) ? "delivery_review" : session.state,
-      // Encoder phases have no measured percentage; never turn upload completion
-      // into a fabricated encoding percentage.
+      // A phase percentage describes just the current FFmpeg invocation.
       progress: session.state === "receiving" && !session.direct ? Math.round(session.files.reduce((sum, file) => sum + file.offset, 0) / session.total * 100)
-        : session.state === "completed" ? 100 : null,
+        : session.state === "completed" ? 100 : feed.sample(session.id)?.percent ?? null,
     })),
     async close() {
       closed = true; clearInterval(timer);
       await sweeping;
-      while (draining.size) await new Promise(resolve => setTimeout(resolve, 20));
+      while (assigning || draining.size) await new Promise(resolve => setTimeout(resolve, 20));
       await unlock?.();
     }
   };

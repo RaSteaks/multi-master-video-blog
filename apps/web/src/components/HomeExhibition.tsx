@@ -6,7 +6,8 @@ import { HOME_LIMITS, type HomeCuration } from "../../../../shared/home-curation
 import type { ContactFrame } from "@/lib/contact-sheet";
 import { masterFormatLabels } from "@/lib/video-format";
 import { isPlayableMaster } from "@/lib/video-playback";
-import { readableText, readingMinutes } from "@/lib/reading-time";
+import { articleExcerpt } from "./MarkdownContent";
+import { readingMinutes } from "@/lib/reading-time";
 import { calendarDate } from "@/lib/calendar-date";
 import { siteConfig } from "@/lib/site-config";
 import { IntentLink } from "./IntentLink";
@@ -152,9 +153,9 @@ async function Posts({ curation }: SelectionProps) {
   const config = await curation;
   const posts = await highlights("posts", config);
   return <ReadingDesk posts={posts.map(post => {
-    const text = readableText(post.content ?? "").replace(/^#{1,6}\s+.*$/gm, "").replace(/\s+/g, " ").trim();
+    const text = articleExcerpt(post.content ?? "");
     // Keep the server payload bounded and never repeat the lead as body copy.
-    const copy = Array.from(text.slice(0, 1200)).slice(0, 600);
+    const copy = Array.from(text).slice(0, 600);
     const sentence = copy.findIndex(char => /[。！？]/.test(char));
     const lead = sentence >= 0 && sentence < 104 ? sentence + 1 : 104;
     const excerpt = copy.slice(0, lead).join("");

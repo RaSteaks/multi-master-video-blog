@@ -20,7 +20,8 @@ import { SLUG_MAX_LENGTH, SLUG_PATTERN, sanitizeSlugInput, slugify, slugifyFileN
 import { VideoProjectPicker, type UploadProject } from "./VideoProjectPicker";
 import { VideoFormatInfo } from "./VideoFormatInfo";
 import type { SourceFormat } from "@/lib/video-format";
-import { isRetryableVideoUploadError, matchUploadFiles, rememberedVideoUpload, rememberVideoUpload, transferVideoUpload,
+import { VideoTaskActivity } from "./VideoTaskActivity";
+import { nextVideoStatus, isRetryableVideoUploadError, matchUploadFiles, rememberedVideoUpload, rememberVideoUpload, transferVideoUpload,
   uploadDelay, uploadManifest, uploadRequest, VideoUploadError, type UploadProgress, type VideoUploadSession } from "@/lib/video-upload";
 
 type UploadState = "idle" | "uploading" | "paused" | "queued" | "processing" | "canceling" | "reviewing" | "success" | "error";
@@ -511,7 +512,8 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const worker = workers.servers.find(item => item.id === processorId && item.enabled);
   const check = worker && inspection?.id === worker.id && inspection.check?.compatibility !== "incompatible"
     ? inspection.check : null;
-  const processorAvailable = processorId === "local" || Boolean(check);
+  const processorAvailable = processorId === "local" || Boolean(check) ||
+    (processorId === "auto" && workers.automatic && workers.servers.some(item => item.enabled));
   // The registry knows the ingress address, not whether this live process can
   // verify a delivery. Keep an explicit relay choice across credential changes.
   const supportsDirect = worker?.direct && check?.direct;
@@ -558,7 +560,9 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   }, mediaFiles, !appendProject);
   const storageTarget = target && targets.includes(target) ? target : targets[0];
   const credential = token.trim() || (author.author ? author.csrf : "");
-  const recoveryWorker = session?.canRetryProcessing || session?.offsetsUnavailable ? session.fields.processingServerId : undefined;
+  const actualWorker = session?.assigned || session?.fields.processingServerId;
+  const recoveryWorker = actualWorker !== "local" && actualWorker !== "auto" && session?.phase !== "storing" &&
+    (session?.canRetryProcessing || session?.offsetsUnavailable) ? actualWorker : undefined;
   const needsUploadSettings = sessionId ? Boolean(recoveryWorker) : (!editing && !linked) || Boolean(cover);
   const observeUploadResponse = useCallback((status: number) => {
     observeAuthorResponse(status, token);
@@ -694,13 +698,13 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
   const processingLabels: Record<string, string> = lang === "zh" ? {
     waiting_worker: "节点忙或暂时离线，原片已保存在主站，恢复后将自动继续。", sending: "主站正在向处理服务器传送素材…", remote_processing: "处理服务器正在处理视频…",
     retrieving: "正在取回并核验播放文件…", publishing: "正在发布播放版本…",
-    verifying_delivery: "主站正在验收原片、播放列表和校验报告…",
+    verifying_delivery: "主站正在验收原片、播放列表和校验报告…", storing: "正在向 OSS 交付已验证的文件…",
     ...(directSession && { waiting_worker: "节点忙或暂时离线。主站将继续同一任务，无需重传。",
       remote_processing: "节点正在处理并逐帧校验视频…", retrieving: "节点正在向主站交付原片和播放版本…" })
   } : {
     waiting_worker: "The worker is busy or offline. Your source is stored and processing will resume automatically.", sending: "Sending media to the worker…", remote_processing: "Processing on the video worker…",
     retrieving: "Retrieving and checking renditions…", publishing: "Publishing playback versions…",
-    verifying_delivery: "Checking the returned originals, playlists and verification report…",
+    verifying_delivery: "Checking the returned originals, playlists and verification report…", storing: "Delivering verified files to OSS…",
     ...(directSession && { waiting_worker: "The worker is busy or offline. This job will resume without another upload.",
       remote_processing: "Processing and checking frames on the worker…", retrieving: "Returning originals and renditions to the primary…" })
   };
@@ -806,7 +810,16 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
             if (current.deliveryReview === "required") throw error;
           }
         } else if (action === "retry") {
-          current = await uploadRequest(sessionId, credential, controller.signal, "POST", "/retry-processing");
+          const command = { messageId: crypto.randomUUID() };
+          try {
+            current = await uploadRequest(sessionId, credential, controller.signal, "POST", "/retry-processing", command);
+          } catch (error) {
+            if (!isRetryableVideoUploadError(error)) throw error;
+            controller.signal.throwIfAborted();
+            // Legacy servers do not deduplicate retry commands.
+            current = session?.events ? await uploadRequest(sessionId, credential, controller.signal, "POST", "/retry-processing", command)
+              : await uploadRequest(sessionId, credential, controller.signal);
+          }
         } else current = await uploadRequest(sessionId, credential, controller.signal);
       }
       acceptSession(current);
@@ -821,9 +834,9 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
       }
       let failures = 0;
       while (["queued", "processing"].includes(current.state)) {
-        await uploadDelay(document.hidden ? 15_000 : 3000, controller.signal);
+        if (failures) await uploadDelay(Math.min(1000 * 2 ** failures, 15000), controller.signal);
         try {
-          current = await uploadRequest(current.id, credential, controller.signal);
+          current = await nextVideoStatus(current, credential, controller.signal);
           controller.signal.throwIfAborted();
           failures = 0; acceptSession(current);
         } catch (error) {
@@ -1103,7 +1116,8 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         <p className="field-note">{session ? session.fields.title || session.fields.projectId : copy.saved}</p>
         {session?.fields.storageTargetId ? <p className="field-note">{t.storageTarget} · {storageNames[lang][session.fields.storageTargetId as StorageTarget]}</p> : null}
         {session?.fields.processingServerId && session.fields.processingServerId !== "local" && <p className="field-note">
-          {lang === "zh" ? "视频处理服务器" : "Video processing server"} · {workers.servers.find(item => item.id === session.fields.processingServerId)?.name || session.fields.processingServerId}
+          {lang === "zh" ? "视频处理服务器" : "Video processing server"} · {actualWorker === "auto"
+            ? (lang === "zh" ? "自动分配" : "Automatic") : workers.servers.find(item => item.id === actualWorker)?.name || actualWorker}
           {directSession && (lang === "zh" ? " · 节点直收" : " · Direct upload")}
         </p>}
         {recoveryWorker && !busy && targets.length > 0 && <VideoWorkerPicker token={token} lang={lang} workers={workers}
@@ -1130,6 +1144,11 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
               · {copy.remaining}: {Math.ceil((transfer.total - transfer.confirmed) / transfer.bytesPerSecond / 60)} {copy.minutes}</> : null}
           </p>
         </>}
+        {session && <VideoTaskActivity session={session} lang={lang} />}
+        {session?.state === "canceled" && session.relayReleasePending && <p className="field-note">
+          {lang === "zh" ? "主站已取消任务，正在等待节点释放中转文件。可稍后刷新状态。"
+            : "Canceled on the primary. Worker cleanup is pending. Refresh later to check."}
+        </p>}
         {session?.state === "receiving" && !busy && !sourcesRef.current.length ? <>
           <p className="field-note">{copy.reselect}</p>
           <label>{copy.select}<input type="file" multiple onChange={event => setResumeFiles(files => [...files, ...Array.from(event.target.files || [])])} /></label>
@@ -1148,7 +1167,9 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
         <div className="upload-actions">
           {state === "uploading" ? <button type="button" onClick={() => requestRef.current?.abort()}>{copy.pause}</button> : null}
           {!busy && session?.canRetryProcessing ? <button type="button" disabled={workerBusy || !canAuthorize(token)}
-            onClick={() => void runUpload(undefined, "retry")}>{lang === "zh" ? "重试远程处理（无需重新上传）" : "Retry processing without uploading again"}</button> : null}
+            onClick={() => void runUpload(undefined, "retry")}>{session.phase === "storing"
+              ? (lang === "zh" ? "重试 OSS 交付" : "Retry OSS delivery")
+              : (lang === "zh" ? "重试远程处理（无需重新上传）" : "Retry processing without uploading again")}</button> : null}
           {!busy && (review === "releasing" || (!review && state !== "success" && !session?.canRetryProcessing)) ? <button type="button" disabled={!canAuthorize(token)}
             onClick={() => void runUpload(undefined, session?.state === "receiving" ? "resume" : "recover")}>{session?.state === "receiving" ? copy.resume : copy.recover}</button> : null}
           {canCancelUpload && !confirmingRemoval && <button className="upload-secondary" type="button" disabled={!canAuthorize(token)}

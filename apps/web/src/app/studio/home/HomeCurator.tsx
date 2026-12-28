@@ -14,7 +14,7 @@ type Candidate = { id: number; title: string; cover: string | null; albumTitle?:
 type Catalogue = { items: Candidate[]; hasMore: boolean };
 type Library = Record<HomeSection, Candidate[]>;
 type Tab = HomeSection | "profile";
-type Edit = { saved: HomeCuration; draft: HomeCuration; known: Library; tab: Tab };
+type Edit = { saved: HomeCuration; draft: HomeCuration; known: Library; tab: Tab; revision: string };
 
 // Like the album workspace, keep unsaved edits in this tab only. A fresh
 // authenticated read is required before restoring them after Back or expiry.
@@ -28,10 +28,11 @@ const profileFields: Record<keyof HomeProfile, string> = {
   intro: "个人介绍", work: "创作经历与研究方向", contact: "联系说明", github: "GitHub 链接", bilibili: "哔哩哔哩链接",
 };
 
-async function request(query: string, options: { signal?: AbortSignal; config?: HomeCuration } = {}) {
+async function request(query: string, options: { signal?: AbortSignal; config?: HomeCuration; revision?: string } = {}) {
   const response = await fetch("/api/home-curation" + query, {
     method: options.config ? "PATCH" : "GET", cache: "no-store",
-    headers: { ...authorHeaders(""), ...(options.config ? { "Content-Type": "application/json" } : {}) },
+    headers: { ...authorHeaders(""), ...(options.config ? { "Content-Type": "application/json" } : {}),
+      ...(options.revision && { "If-Match": options.revision }) },
     body: options.config ? JSON.stringify(options.config) : undefined,
     signal: options.signal ?? AbortSignal.timeout(20000),
   });
@@ -39,8 +40,8 @@ async function request(query: string, options: { signal?: AbortSignal; config?: 
   const data: unknown = await response.json();
   if (!response.ok) {
     if (response.status >= 500) throw new Error("策展服务暂时不可用，请稍后重试。");
-    throw new Error(data && typeof data === "object" && "error" in data && typeof data.error === "string"
-      ? data.error : "保存失败，请检查登录状态。");
+    throw Object.assign(new Error(data && typeof data === "object" && "error" in data && typeof data.error === "string"
+      ? data.error : "保存失败，请检查登录状态。"), { status: response.status });
   }
   if (!data || typeof data !== "object") throw new Error("策展数据暂时不可用。");
   return data;
@@ -55,7 +56,7 @@ function candidates(value: unknown): Candidate[] {
 
 async function loadEditor(signal: AbortSignal): Promise<Edit> {
   const data = await request("", { signal });
-  if (!("config" in data) || !("pinned" in data) || !data.pinned || typeof data.pinned !== "object") {
+  if (!("config" in data) || !("revision" in data) || typeof data.revision !== "string" || !("pinned" in data) || !data.pinned || typeof data.pinned !== "object") {
     throw new Error("无法读取已保存的策展内容。");
   }
   const pinned = data.pinned as Record<string, unknown>;
@@ -64,7 +65,7 @@ async function loadEditor(signal: AbortSignal): Promise<Edit> {
     photos: candidates(pinned.photos), videos: candidates(pinned.videos),
     posts: candidates(pinned.posts), projects: candidates(pinned.projects),
   };
-  if (!pending) return { saved, draft: saved, known, tab: "photos" };
+  if (!pending) return { saved, draft: saved, known, revision: data.revision, tab: "photos" };
 
   // PATCH replaces the whole setting. Carry over only the edited fields,
   // so a fresh selection or biography from the server survives a later save.
@@ -92,7 +93,7 @@ async function loadEditor(signal: AbortSignal): Promise<Edit> {
     if (value === undefined) delete draft.summaries[id];
     else draft.summaries[id] = value;
   }
-  return { saved, draft, known, tab: previous.tab };
+  return { saved, draft, known, revision: data.revision, tab: previous.tab };
 }
 
 function Thumbnail({ item }: { item: Candidate }) {
@@ -125,7 +126,7 @@ function AuthorizedCurator() {
     return () => controller.abort();
   }, [retry]);
 
-  if (editor) return <Desk initial={editor} />;
+  if (editor) return <Desk initial={editor} reload={() => { setEditor(undefined); setRetry(count => count + 1); }} />;
   if (error) return <div className={styles.gate}>
     <p role="alert">{error}</p>
     <button type="button" onClick={() => { setError(""); setRetry(retry + 1); }}>重新加载</button>
@@ -133,9 +134,11 @@ function AuthorizedCurator() {
   return <p role="status">正在读取首页…</p>;
 }
 
-function Desk({ initial }: { initial: Edit }) {
+function Desk({ initial, reload }: { initial: Edit; reload: () => void }) {
   const [tab, setTab] = useState(initial.tab);
   const [saved, setSaved] = useState(initial.saved);
+  const [revision, setRevision] = useState(initial.revision);
+  const [conflict, setConflict] = useState(false);
   const [draft, setDraft] = useState(initial.draft);
   const [known, setKnown] = useState(initial.known);
   const [saving, setSaving] = useState(false);
@@ -143,8 +146,8 @@ function Desk({ initial }: { initial: Edit }) {
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   const [notice, setNotice] = useState(dirty ? "已恢复此标签页未保存的更改，请核对后保存。" : "");
   useEffect(() => {
-    pending = dirty ? { saved, draft, known, tab } : undefined;
-  }, [dirty, saved, draft, known, tab]);
+    pending = dirty ? { saved, draft, known, tab, revision } : undefined;
+  }, [dirty, saved, draft, known, tab, revision]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -180,15 +183,17 @@ function Desk({ initial }: { initial: Edit }) {
     setSaving(true);
     setError("");
     try {
-      const data = await request("", { config: draft });
-      if (!("config" in data)) throw new Error("未收到保存结果，请重新加载确认。");
+      const data = await request("", { config: draft, revision });
+      if (!("config" in data) || !("revision" in data) || typeof data.revision !== "string") throw new Error("未收到保存结果，请重新加载确认。");
       const next = readHomeCuration(data.config, true);
       // A save can finish after a history navigation has unmounted this desk.
       if (pending?.draft === draft) pending = undefined;
       setSaved(next);
+      setRevision(data.revision);
       setDraft(next);
       setNotice("已保存，首页将在缓存刷新后更新。");
     } catch (cause) {
+      if (cause instanceof Error && "status" in cause && cause.status === 412) setConflict(true);
       setError(cause instanceof Error ? cause.message : "保存失败，请重试。");
     } finally { setSaving(false); }
   }
@@ -223,7 +228,8 @@ function Desk({ initial }: { initial: Edit }) {
     <div className={styles.actions}>
       <span role={error ? "alert" : "status"}>{error || notice || (dirty ? "有未保存的更改" : "与已保存设置一致")}</span>
       <button type="button" disabled={!dirty || saving} onClick={() => change(saved)}>放弃更改</button>
-      <button type="button" className={styles.primary} disabled={!dirty || saving} onClick={save}>{saving ? "正在保存…" : "保存首页"}</button>
+      {conflict && <button type="button" onClick={reload}>重新读取并核对草稿</button>}
+      <button type="button" className={styles.primary} disabled={!dirty || saving || conflict} onClick={save}>{saving ? "正在保存…" : "保存首页"}</button>
       <a href="/" target="_blank" rel="noreferrer">查看首页 ↗</a>
     </div>
   </div>;

@@ -1,3 +1,11 @@
+function workerJobRequirements(fields, files, generateSdr = !fields.projectId) {
+  const imf = fields.sourceKind === "master_package" &&
+    files.some(file => /(?:^|\/)ASSETMAP(?:\.xml)?$/i.test(file.name || file.originalName));
+  const paired = files.some(file => file.field === "sdrVideo") || files.filter(file => file.field === "video").length > 1;
+  const needsSdr = generateSdr && !paired && (imf || ["hdr10", "hlg", "dolby_vision"].includes(fields.masterType));
+  return { imf, paired, needsSdr };
+}
+
 // The picker and the API use the same admission rules. The browser only has a
 // file manifest, so actual streams are checked again before media processing.
 function workerJobIssue(status, fields, files, generateSdr = !fields.projectId) {
@@ -6,15 +14,12 @@ function workerJobIssue(status, fields, files, generateSdr = !fields.projectId) 
   const direct = fields.uploadPath === "direct";
   if (direct && !status.direct) return "direct";
   const features = status.features;
-  const imf = fields.sourceKind === "master_package" &&
-    files.some(file => /(?:^|\/)ASSETMAP(?:\.xml)?$/i.test(file.name || file.originalName));
+  const { imf, paired, needsSdr } = workerJobRequirements(fields, files, generateSdr);
   if (imf && !features.imf) return "imf";
   if (!imf && fields.masterType === "dolby_vision" && !features.dolbyVision) return "dolbyVision";
   if (fields.mode === "transcode" && !imf && !features.sdrTranscode) return "transcode";
-  const paired = files.some(file => file.field === "sdrVideo") || files.filter(file => file.field === "video").length > 1;
   // Relay supports publishing the original when an optional derivative fails.
   // Direct delivery requires every requested rendition to pass verification.
-  const needsSdr = generateSdr && !paired && (imf || ["hdr10", "hlg", "dolby_vision"].includes(fields.masterType));
   if (direct && needsSdr && !features.hdrToSdr) return "hdrToSdr";
   if (!features.multiAudio) {
     // HLS playlists can be preserved verbatim. Generating a new SDR from the
@@ -58,4 +63,4 @@ const workerMessages = {
   }
 };
 
-module.exports = { workerJobIssue, workerMessages };
+module.exports = { workerJobIssue, workerJobRequirements, workerMessages };

@@ -2,17 +2,17 @@ const crypto = require("node:crypto");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const path = require("node:path");
-const { pipeline } = require("node:stream/promises");
+const { appendEvent } = require("./video-task-events.cjs");
 const { videoWorkerOrigin } = require("../../../config/video-workers.cjs");
 const { createKeyedQueue } = require("./task-limiter.cjs");
 const { saveJournal, appendChunk } = require("./video-spool.cjs");
 const { DELIVERY, DIRECT_CHUNK, JOB_ID, fail, chunkRoot, sourceDigests, validRelative,
-  BATCH_LIMIT, streamFiles } = require("./video-worker-protocol.cjs");
+  BATCH_LIMIT, sendWorkerFiles } = require("./video-worker-protocol.cjs");
 
 // Originals live outside disposable compute directories. Neither the relay
 // janitor nor a worker restart may release a direct upload on behalf of Linux.
 async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, now, parseManifest,
-  compute, collect, sha256File, readJsonBody, sendJson, canRun }) {
+  feed, compute, collect, sha256File, readJsonBody, sendJson, canRun }) {
   const records = new Map();
   const reserve = createKeyedQueue();
   const writing = new Set();
@@ -34,13 +34,18 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
     if (item.id !== entry.name || item.version !== DELIVERY) throw new Error("Invalid worker inbox journal.");
     // Processing is replayable from immutable originals, ready deliveries
     // are served verbatim. Browser grants intentionally die with the process.
-    if (item.state === "processing") item.state = "sealed";
     records.set(item.id, item);
+    if (item.state === "processing") await save({ ...item, state: "sealed" }, "recovered");
   }
 
-  async function save(record) {
-    await saveJournal(journal(record.id), record);
-    records.set(record.id, record);
+  async function save(record, stage) {
+    const previous = records.get(record.id);
+    const type = stage || (previous?.state !== record.state && record.state);
+    const events = type ? appendEvent(previous || record, type, now(), record.code) : previous?.events;
+    const next = { ...record, events };
+    await saveJournal(journal(record.id), next);
+    records.set(record.id, next);
+    if (type) feed.wake(record.id, type);
   }
 
   async function exclusive(id, task) {
@@ -148,7 +153,11 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
   }
 
   async function execute(previous, attempt, generateSdr) {
-    const record = { ...previous, attempt, generateSdr, code: undefined, paths: undefined, delivery: undefined };
+    // An older /run can arrive after an explicit retry. Preserve the command
+    // history even when the new attempt only revalidates the cached delivery.
+    const retired = previous.attempt && previous.attempt !== attempt
+      ? [...(previous.retired || []).slice(-63), previous.attempt] : previous.retired;
+    const record = { ...previous, attempt, retired, generateSdr, code: undefined, paths: undefined, delivery: undefined };
     const { id } = record;
     const signal = AbortSignal.timeout(timeout);
     const job = { id, folder: work(id), fields: record.fields, generateSdr: record.generateSdr,
@@ -157,7 +166,7 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
       // A new manual attempt can repair a broken cached delivery. A
       // network reconnect uses the same attempt and never comes here.
       if (previous.state === "ready" && previous.generateSdr === generateSdr && await intact(previous, signal)) {
-        await save({ ...previous, attempt });
+        await save({ ...previous, attempt, retired });
         return;
       }
       await save({ ...record, state: "processing" });
@@ -176,6 +185,7 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
         await fsp.copyFile(source, tempPath, fs.constants.COPYFILE_FICLONE);
         job.files.push({ field: file.field, size: file.size, originalName: file.originalName, tempPath });
       }
+      job.reporter = feed.reporter(id, stage => save(records.get(id), stage));
       const prepared = await compute(job, signal);
       if (prepared.secondary?.failed) throw fail(422, "Incomplete secondary rendition.");
       const result = await collect(job, prepared);
@@ -194,7 +204,7 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
         records.set(id, { ...failed, code: "journal" });
         throw writeError;
       }
-    } finally { running.delete(id); }
+    } finally { running.delete(id); feed.clear(id); }
   }
 
   function progress(record) {
@@ -215,37 +225,30 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
       if (!validRelative(name)) throw fail(422, "Invalid saved path.");
       return { tempPath: path.join(work(record.id), name), size: outputs[n - sources.length].size };
     });
-    const size = files.reduce((sum, file) => sum + file.size, 0);
-    // A missing segment after restart is a bad cache, not a transient
-    // socket reset. Fail before committing a successful HTTP response.
-    for (const file of files) {
-      const stat = await fsp.lstat(file.tempPath).catch(error => {
-        if (error.code !== "ENOENT") throw error;
-      });
-      if (!stat?.isFile() || stat.size !== file.size) throw fail(410, "Delivery file missing or truncated.");
-    }
-    const headers = { "Content-Type": "application/octet-stream", "Content-Length": size, "Accept-Ranges": "bytes" };
-    if (req.headers.range) {
-      const start = Number(/^bytes=(\d+)-$/.exec(req.headers.range)?.[1]);
-      if (count !== 1 || !Number.isSafeInteger(start) || start >= size) throw fail(416, "Invalid byte range.");
-      res.writeHead(206, { ...headers, "Content-Length": size - start, "Content-Range": "bytes " + start + "-" + (size - 1) + "/" + size });
-      await pipeline(fs.createReadStream(files[0].tempPath, { start }), res);
-      return;
-    }
-    res.writeHead(200, headers);
-    await pipeline(streamFiles(files, AbortSignal.timeout(timeout)), res);
+    await sendWorkerFiles(files, req, res, AbortSignal.timeout(timeout));
   }
 
   async function handle(req, res) {
-    const match = /^\/v1\/direct\/([a-f0-9-]+)(?:\/(seal|run|wait|ack|cancel|expire|files)(?:\/(\d+)(?:\/(\d+))?)?)?$/.exec(req.url);
+    const url = new URL(req.url, "http://localhost");
+    const match = /^\/v1\/direct\/([a-f0-9-]+)(?:\/(seal|run|wait|events|ack|cancel|expire|files)(?:\/(\d+)(?:\/(\d+))?)?)?$/.exec(url.pathname);
     if (!match || !JOB_ID.test(match[1])) throw fail(404, "Invalid direct job.");
     const [, id, action] = match;
     if (req.method === "GET" && !action) {
       const record = records.get(id);
       return sendJson(res, 200, { offsets: record?.files.map(file => file.offset) ?? [] });
     }
+    if (req.method === "GET" && action === "events") {
+      // /run reserves the slot before its first journal write. A fast poll
+      // must not mistake the previous sealed/ready snapshot for completion.
+      const delta = await feed.read(id, () => {
+        const current = records.get(id);
+        return running.has(id) ? { ...current, state: "processing" } : current;
+      }, url.searchParams, res);
+      if (!res.destroyed) sendJson(res, 200, delta);
+      return;
+    }
     if (req.method === "GET" && action === "wait") {
-      const pending = running.get(id);
+      const pending = running.get(id)?.waiters;
       if (pending) await new Promise(resolve => {
         const finish = () => { clearTimeout(timer); pending.delete(finish); res.off("close", finish); resolve(); };
         const timer = setTimeout(finish, 10000);
@@ -274,6 +277,7 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
           await discardWork(id);
           await fsp.rm(inbox(id), { recursive: true, force: true, maxRetries: 3 });
           records.delete(id);
+          feed.clear(id);
           for (const [key, permit] of grants) if (permit.id === id) grants.delete(key);
         }
         return sendJson(res, 200, { removed: true });
@@ -287,16 +291,27 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
         return sendJson(res, 200, { sealed: true });
       }
       if (action === "run" && req.method === "POST") {
-        if (!JOB_ID.test(body.attempt) || typeof body.generateSdr !== "boolean" || record.state === "receiving") {
+        if (typeof body?.attempt !== "string" || !JOB_ID.test(body.attempt) ||
+            typeof body.generateSdr !== "boolean" || record.state === "receiving") {
           throw fail(409, "Missing sealed sources.");
         }
-        if (running.has(id)) return sendJson(res, 202, { state: "processing" });
+        const active = running.get(id);
+        if (active) {
+          if (active.attempt !== body.attempt || active.generateSdr !== body.generateSdr) {
+            throw fail(409, "Another attempt is running.");
+          }
+          return sendJson(res, 202, { state: "processing" });
+        }
+        if (record.retired?.includes(body.attempt) ||
+            (record.attempt === body.attempt && record.generateSdr !== body.generateSdr)) {
+          throw fail(409, "Stale or conflicting direct command.");
+        }
         if (["ready", "failed"].includes(record.state) && body.attempt === record.attempt) {
           return sendJson(res, 200, progress(record));
         }
         if (!canRun()) throw fail(503, "Worker busy.");
         const waiters = new Set();
-        running.set(id, waiters);
+        running.set(id, { waiters, attempt: body.attempt, generateSdr: body.generateSdr });
         void execute(record, body.attempt, body.generateSdr)
           .catch(error => console.error("[worker] Could not persist direct task:", error.message))
           .finally(() => { for (const wake of waiters) wake(); });
@@ -310,7 +325,8 @@ async function openDirectInbox({ root, mediaRoot, maxBytes, capacity, timeout, n
   }
 
   return { ingest, handle, active: () => running.size, busy: () => running.size > 0 || writing.size > 0,
-    tasks: () => [...records.values()].map(({ id, state, created }) => ({ id, state, created, direct: true })) };
+    tasks: () => [...records.values()].map(({ id, state, created, events }) =>
+      ({ id, state, created, direct: true, events, activity: feed.sample(id) })) };
 }
 
 module.exports = { openDirectInbox };

@@ -5,7 +5,7 @@ const { pipeline } = require("node:stream/promises");
 
 // FFmpeg 9 checks key URIs against its HLS media extensions as well. Keep the
 // media list bounded and add .key only for playlists, never allowed_extensions=ALL.
-const hlsExtensions = "3gp,aac,avi,ac3,eac3,flac,mkv,m3u8,m4a,m4s,m4v,mpg,mov,mp2,mp3,mp4,mpeg,mpegts,ogg,ogv,oga,ts,vob,vtt,wav,webvtt,cmfv,cmfa,ec3,fmp4,key";
+const { hlsExtensions } = require("./hls-metadata.cjs");
 
 function mediaInputArgs(input, worker) {
   const playlist = /\.m3u8$/i.test(input);

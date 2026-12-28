@@ -70,6 +70,26 @@ export function MarkdownContent(props: MarkdownContentProps) {
   return <ReactMarkdown {...markdownOptions(props)} />;
 }
 
+/** Extract display prose with the same dialects and HTML filtering as the reader.
+ * Skip layout, navigation and React body construction for homepage cards. */
+export function articleExcerpt(source: string) {
+  let excerpt = "";
+  function collect() {
+    return (tree: Root) => {
+      const result = detectArticlePairs(tree);
+      applyArticlePairs(result);
+      excerpt = articleDescription(tree, preferredReadingLanguage(result.summary), 1200);
+      tree.children = [];
+    };
+  }
+  ReactMarkdown({ ...markdownOptions({ children: source }), rehypePlugins: [...REHYPE_PLUGINS, collect] });
+  return excerpt;
+}
+
+function preferredReadingLanguage(pairing: PairSummary) {
+  if (pairing.confidence >= .9) return pairing.languages.includes("zh") ? "zh" : pairing.languages[1];
+}
+
 /** The synchronous renderer runs the outline transform on the exact tree it will
  * render. The page receives its navigation and body together, with one parse. */
 export function renderArticleMarkdown(props: MarkdownContentProps, preview = false, dimensions?: ReadonlyMap<string, AssetDimensions>, postTitle = "") {
@@ -174,8 +194,7 @@ export function renderArticleMarkdown(props: MarkdownContentProps, preview = fal
       for (const [heading, alias] of outline.headingAliases) heading.children.unshift(alias);
       for (const [node, children] of outline.segmentChildren) node.children = children;
       if (!asIs && pairing.confidence >= .9) languageMinutes = languageReading(tree, items, pairing.languages, props.children, ownTimes);
-      const primary = pairing.confidence >= .9 ? (pairing.languages.includes("zh") ? "zh" : pairing.languages[1]) : undefined;
-      description = articleDescription(tree, primary);
+      description = articleDescription(tree, preferredReadingLanguage(pairing));
       const first = outline.firstHeading;
       const item = first && items.find(entry => entry.id === first.id);
       if (first && item) {
