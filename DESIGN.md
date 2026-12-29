@@ -525,9 +525,10 @@ readout controls and the em-relative station signs use the `support*` radii.
   List sections hold still under the wipe: `ListHeader` gives videos, posts,
   albums and the laboratory one title position and content start, and
   `.content-grid` gives them six columns and one gutter (standard cards span two,
-  wide cards three). `MediaCard` fills every card, so a contact sheet differs from
-  a laboratory card only by the sprocket rails beside its picture. The liquid
-  background is one root-level instance, so navigation never restarts it.
+  wide cards three). `MediaCard` fills every card. An album and a laboratory card
+  share their left edge, width and picture top. Their heights differ: only an album
+  counts its pictures, and above 960px the cells of 自由网格 set the laboratory's.
+  The liquid background is one root-level instance, so navigation never restarts it.
   First-screen images and coverless laboratory previews get up to 300ms before
   the wipe starts. A preview that needs longer fades in behind the line.
   The divider is painted directly on its native image-pair layer (not a new-only

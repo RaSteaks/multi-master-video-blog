@@ -56,10 +56,13 @@ async function main() {
         assert.equal(measured[route].overflow, false, `${route} overflows at ${width}px`);
       }
       for (const route of ROUTES.slice(1)) assert.deepEqual(measured[route].head, measured["/videos"].head, `${route} head at ${width}px`);
-      assert.deepEqual(measured["/project"].card, measured["/albums"].card, `album and laboratory cards at ${width}px`);
+      // Only an album counts its pictures, and above 960px the cells of 自由网格 set the height
+      // of a laboratory card. Every other edge that the wipe crosses is the same.
+      const edges = ({ card: { height, media, ...card } }) => ({ ...card, media: width > 960 ? { ...media, height: 0 } : media });
+      assert.deepEqual(edges(measured["/project"]), edges(measured["/albums"]), `album and laboratory cards at ${width}px`);
       await page.screenshot({ path: path.join(fixture.output, `list-${width}.png`) });
     }
-    pass("all list pages share one page head and content start; album and laboratory cards coincide at every width");
+    pass("all list pages share one page head and content start; album and laboratory cards share their edges at every width");
 
     await page.setViewportSize({ width: 1280, height: 900 });
     const nav = page.getByRole("navigation", { name: "主要导航" });
@@ -98,20 +101,20 @@ async function main() {
     await page.goto(`${fixture.url}/project`, { waitUntil: "networkidle" });
     const heights = await page.locator("main .content-card").evaluateAll(cards => cards.map(card => card.getBoundingClientRect().height));
     assert.equal(heights.length, 4);
-    assert.equal(heights[1], heights[0], "A bare card matches the described card beside it.");
-    assert.equal(heights[3], heights[2]);
-    assert.ok(heights[0] - heights[2] > 30, `A row of bare cards should shrink, got ${heights}.`);
+    assert.ok(heights.every(height => height === heights[0]), `Every card of 自由网格 fills its cells, got ${heights}.`);
     await page.screenshot({ path: path.join(fixture.output, "list-bare-cards.png"), fullPage: true });
-    pass("a row of cards without descriptions drops the reserved text block");
+    pass("laboratory cards keep to their cells, with or without a description");
 
     const albumCard = page.locator("main .content-card");
     const cardHeight = () => albumCard.evaluate(card => card.getBoundingClientRect().height);
     await page.goto(`${fixture.url}/albums`, { waitUntil: "networkidle" });
     const describedAlbum = await cardHeight();
+    const description = await albumCard.locator(".content-card-copy > p:not(.meta-line)").evaluate(text => text.getBoundingClientRect().height);
     fixture.collections.albums[0].description = "";
     await page.goto(`${fixture.url}/albums`, { waitUntil: "networkidle" });
     assert.equal(await albumCard.locator(".content-card-copy > p:not(.meta-line)").count(), 0);
-    assert.ok(describedAlbum - await cardHeight() > 30, "An album without a description should shrink.");
+    const shrunk = describedAlbum - await cardHeight();
+    assert.ok(description > 15 && shrunk >= description - 1, `An album without a description should shrink by its ${description}px, got ${shrunk}.`);
     await page.screenshot({ path: path.join(fixture.output, "list-bare-album.png") });
     pass("an album without a description shows no placeholder and drops the reserved text block");
     assert.deepEqual(errors, []);

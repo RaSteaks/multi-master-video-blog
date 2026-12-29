@@ -31,6 +31,9 @@ export function ProjectCollection({ projects, layout, blocked, linkedProject, pe
   const [selectedId, setSelectedId] = useState(linkedProject);
   const selected = projects.find(project => project.id === selectedId) ?? projects[0];
   const [live, observeBudget] = useWebsitePreviews<number>();
+  // A preview only says that it is loading once it has a slot, an effect after the
+  // page arrives. Until then the list says so, or a route change starts without it.
+  const [started, setStarted] = useState(false);
 
   useEffect(() => {
     const visible = new Set<number>();
@@ -51,6 +54,7 @@ export function ProjectCollection({ projects, layout, blocked, linkedProject, pe
     });
     // A route wipe pauses observers: prime visible frames from their current geometry.
     budget.apply();
+    setStarted(true);
     return () => {
       observer.disconnect();
       budget.disconnect();
@@ -125,7 +129,7 @@ export function ProjectCollection({ projects, layout, blocked, linkedProject, pe
       listProps={sized && sizing ? { "data-editing": "" } : undefined} refreshes={refreshes} items={items(rows)} />;
   }
 
-  return <div ref={collectionRef} className={styles.collection} data-project-layout={layout} data-media-pending={pending ? "" : undefined}>
+  return <div ref={collectionRef} className={styles.collection} data-project-layout={layout} data-media-pending={pending || !started ? "" : undefined}>
     {layout === "groups" ? groupWebsiteProjects(projects).map(group => <section className={styles.group} key={group.name} aria-label={group.name}>
       <h2>{group.name}</h2>{grid(group.projects, `${group.name}网站作品`)}
     </section>) : layout === "catalogue" ? <div className={styles.catalogueColumns}>
