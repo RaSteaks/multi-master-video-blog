@@ -85,13 +85,14 @@ export default async function PostPage({ params }: PostPageProps) {
     </header>
   );
   const ending = <Suspense fallback={null}><ArticleNeighbours slug={post.slug} /></Suspense>;
+  const sent = Promise.withResolvers<void>();
 
   return (
     <>
       {bgImageUrl ? <PageBackground url={bgImageUrl} /> : null}
       {/* The header keeps to the reading card, which grows on a wide display (see .post-reading.shell). */}
       <PageChrome css={`@media screen and (min-width: 1440px) { body .site-header.site-header { padding-inline: max(48px, calc((100% - ${hasToc ? 1480 : 1360}px) / 2)); } }`} />
-      <ArticleReader key={post.id} articleKey={String(post.id)} languages={Object.keys(languageMinutes)} className={readingStyles.scope}>
+      <ArticleReader key={post.id} articleKey={String(post.id)} languages={Object.keys(languageMinutes)} className={readingStyles.scope} sent={sent.promise}>
         {/* The header overlays the shell's stacking context. Keep fixed chapter ticks
             and the progress line outside that shell so they can receive pointer input. */}
         <div className={readingStyles.progress} aria-hidden="true" />
@@ -163,9 +164,17 @@ export default async function PostPage({ params }: PostPageProps) {
             </div>
           )}
         </main>
+        <ArticleEnd reached={sent.resolve} />
       </ArticleReader>
     </>
   );
+}
+
+/** Comes last, so the server gets here once it has sent the pieces of the article before it. */
+function ArticleEnd({ reached }: { reached: () => void }) {
+  // The pieces of a very long block follow right after, in rounds of their own.
+  setTimeout(reached, 5);
+  return null;
 }
 
 /** A long Chinese date; only its figures take the monospace face (globals.css). */

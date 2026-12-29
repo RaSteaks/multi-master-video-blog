@@ -1,6 +1,6 @@
 "use client";
 
-import { createContext, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, use, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { articleFragmentId, cancelReadingScroll, readingLine } from "@/lib/reading-scroll";
 import { usePageTool } from "@/lib/page-tools-registry";
 import { TitlePhrases } from "./TitlePhrases";
@@ -95,9 +95,12 @@ function positionAnchor(root: HTMLElement, scroller: HTMLElement | null) {
   };
 }
 
-export function ArticleReader({ children, languages, articleKey, revision, className }: {
-  children: ReactNode; languages: string[]; articleKey: string; revision?: object; className?: string;
+export function ArticleReader({ children, languages, articleKey, revision, className, sent }: {
+  children: ReactNode; languages: string[]; articleKey: string; revision?: object; className?: string; sent?: Promise<void>;
 }) {
+  // A long article comes from the server in many pieces. Shown one by one, each needs a
+  // script to take its place, and without scripts the page would end after the first.
+  if (sent) use(sent);
   const root = useRef<HTMLDivElement>(null);
   const [mode, setMode] = useState<Role>("both");
   const choices = useRef(new Map<string, Role>());
@@ -208,6 +211,7 @@ export function ArticleReader({ children, languages, articleKey, revision, class
       body > div[hidden] > [data-article-views] { display: block; }
       body > div[hidden] > [data-views-separator], [data-views-pending],
       [data-route-loading], .reading-language { display: none !important; }
+      .page-transition { min-height: 0; }
     `}</style></noscript>}
     {signature && !preview ? <script dangerouslySetInnerHTML={{ __html: bootstrap }} /> : null}
     {children}

@@ -412,6 +412,10 @@ async function verifyEditor(browser, fixture) {
             for (let parent = el; parent; parent = parent.parentElement) ancestors.push([parent.tagName,parent.id,parent.hidden,getComputedStyle(parent).display,getComputedStyle(parent).visibility]);
             return JSON.stringify(ancestors);
           }));
+          // The server sends a long article in many pieces. The page must hold them as one,
+          // or the later ones lie hidden behind it until a script puts them in place.
+          const html = await (await fetch(fixture.url + urlPath)).text();
+          assert.ok(html.indexOf("data-code-tail") > 0 && html.indexOf("data-code-tail") < html.indexOf("</article>"), "the whole article arrives in place");
           ok("No-JS mobile renders both languages and the full source code");
           await ctx.close();
         }
