@@ -4,19 +4,8 @@
 .laboratory header h2 { line-height: 1.28; font-size: clamp(1.6rem, min(3.2vw, 5.6svh), 3.8rem); }
 .laboratory header a { text-shadow: 0 1px 4px #060c14, 0 0 12px #060c14; }
 @media (prefers-reduced-motion: no-preference) {
-  .laboratory { --rest: 130svh; --stay: 44svh; --leave: 100svh; }
-}
-
-/* The line between the two rooms while the lab is wiped in. */
-.laboratory [data-wipe]::after {
-  content: "";
-  position: absolute;
-  z-index: 3;
-  inset: 0 auto 0 -3px;
-  width: 3px;
-  background: #ffbc7a;
-  transform: translateX(var(--wipe));
-  pointer-events: none;
+  /* Above the still of the last page, which the lab is wiped in over. */
+  .laboratory { --rest: 130svh; --stay: 34svh; --leave: 100svh; z-index: 6; }
 }
 
 .bench {
@@ -47,23 +36,18 @@
     translate: none;
   }
 }
-.laboratory[data-zoom] .bench [data-state] > picture {
-  transform-origin: 63.9% 46%;
-  transform: translate(var(--pan-x, 0px), var(--pan-y, 0px)) scale(var(--wall-zoom, 1));
-}
-.laboratory[data-zoom] .bench [data-state] > picture:last-of-type {
-  transform: translate(var(--pan-x, 0px), var(--pan-y, 0px)) scale(var(--zoom, 1));
-}
+/* The trip through the screen moves the wall and the monitor's still. */
+.bench [data-state] > picture { transform-origin: 63.9% 46%; }
+.laboratory [data-stage]:not([data-off]) .bench [data-state] > picture { will-change: transform; }
 .bench > canvas {
   position: absolute; inset: 0; width: 100%; height: 100%;
   pointer-events: none; opacity: 0;
 }
 .bench[data-moving] > canvas { opacity: 1; }
-.bench[data-moving] [data-state] > picture:last-of-type { visibility: hidden; }
+.bench[data-moving] [data-state] > picture:last-of-type img { opacity: 0; }
 .glass {
   position: absolute;
   container-type: inline-size;
-  opacity: var(--signal-picture, 1);
   background: #070c12;
   isolation: isolate;
 }
@@ -142,8 +126,7 @@
   white-space: nowrap;
 }
 .bench .action:is(:hover,:focus-visible) { background: #ffcb9a; outline-color: #ffcb9a; }
-.actions > div { font-size: .84rem; gap: .35rem; }
-.actions button[aria-label] { border: 1px solid #d2e5f666; font: 500 1.4rem/1 var(--font-sans); }
+.actions > div { font-size: .84rem; }
 .choices { margin-top: clamp(16px, 3.5svh, 48px); }
 .bench .choices button {
   width: 100%; min-height: 44px; border-top: 1px solid #c2d8ec38;
@@ -179,7 +162,7 @@
   }
   .laboratory [data-stage] > header { padding-top: clamp(14px, 4.2svh, 58px); }
   .details {
-    inset: calc(var(--y) + .35 * var(--span)) var(--edge) max(70px, env(safe-area-inset-bottom)) var(--edge);
+    inset: calc(var(--y) + .35 * var(--span)) var(--edge) var(--above-tools) var(--edge);
     justify-content: flex-start;
   }
   .details h3, .bench[data-count="1"] h3 { font-size: clamp(1.6rem, 5.9vw, 2.4rem); }
@@ -198,7 +181,7 @@
   .bench { --span: min((100cqw - 136px) / .56, 106cqh); }
 }
 @container details (max-width: 280px) {
-  .actions > div > span { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
+  .actions > div span { position: absolute; clip-path: inset(50%); min-width: 0; width: 1px; height: 1px; overflow: hidden; }
   .bench .action { gap: .56rem; padding-inline: .84rem; }
 }
 @container details (max-width: 207px) {

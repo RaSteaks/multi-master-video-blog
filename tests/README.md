@@ -66,7 +66,7 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 | 首页、列表一致性、路由切换、排序 | `home-browser.cjs`、`list-pages-browser.cjs`、`route-wipe-browser.cjs`、`sort-browser.cjs` |
 | 相簿工作区的保存、会话恢复、草稿创建与返回导航 | `album-workspace-browser.cjs`（无头 WebKit、Firefox） |
 | 首页策展、作者权限、搜索分页、历史导航与会话过期后的草稿恢复、跨区保存、长简介、双图键盘切换、混合排序、下架、设置故障及旧选片兼容 | `home-curation-browser.cjs`（无头 Firefox、WebKit） |
-| 首页五段定位转场、双舞台吸顶、接力图对位、全帧差与近黑带、正反向滚动、导航与吸附、0–4 份报纸的叠放与扇形、键盘与触摸选读、返回恢复、回光与大图、监看器跨域网页与窄屏排版、0–3 项切换与键盘焦点、静帧像素差、WebGL 投影和工作室四角对位、空闲绘制、减少动态效果、模型中断与无 WebGL | `home-exhibition-browser.cjs`（无头 Firefox、WebKit，支持时验证上下文丢失与恢复。截图和报告在 `test-results/home-exhibition/`） |
+| 首页五段定位转场、双舞台吸顶、接力图对位、全帧差与近黑带、正反向滚动、导航与吸附、0–4 份报纸的叠放与扇形、键盘与触摸选读、返回恢复、回光与大图、监看器跨域网页与窄屏排版、0–3 项切换与键盘焦点、静帧像素差、WebGL 投影和工作室四角对位、空闲绘制、减少动态效果、模型中断与无 WebGL、滚轮下镜头连续、按滚动方向落定、十种窗口尺寸下文字和按钮不挤到悬浮工具 | `home-exhibition-browser.cjs`（无头 Firefox、WebKit，支持时验证上下文丢失与恢复。截图和报告在 `test-results/home-exhibition/`。用 `HOME_ENGINE=firefox` 与 `HOME_ENGINE=webkit` 各开一个终端可以并行，端口和目录互不影响） |
 | 首页选片、头像切换、轮播、撤展、断网恢复、转屏与减少动态效果 | `home-portfolio-browser.cjs`（无头 Firefox、WebKit） |
 | 作者登录、任务托盘、创建菜单 | `author-session-browser.cjs`、`author-tray-browser.cjs`、`create-menu-browser.cjs` |
 | 旧浏览器详情页、列表卡片、布局说明及 3D 场景全屏 | `browser-compatibility.cjs`（无头 Firefox 和 WebKit，桌面和触屏窄视口；在系统临时目录构建并自动清理，失败日志输出到终端，无截图） |

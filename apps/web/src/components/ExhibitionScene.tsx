@@ -30,12 +30,14 @@ function Plate({ files, className }: { files: Variants; className?: string }) {
     <source type="image/webp" srcSet={srcSet("webp")} sizes={sizes} />
     {/* WebKit can fetch the fallback from a detached React img before it
         sees the surrounding sources. Defer discovery until insertion. */}
-    <img alt="" loading="lazy" decoding="async" src={files[1280].webp.path} />
+    <img alt="" loading="lazy" decoding="async" fetchPriority="low" src={files[1280].webp.path} />
   </picture>;
 }
 
 // One coordinate plane for the Blender plates, projected anchors and WebGL.
-// The cover is repeated inside the opaque exposures, underneath the light shaft.
+// Every plate is a layer of its own: the back plates lie at the bottom, then the
+// cover, the light shaft and the foregrounds (see .exposure). A lamp only fades
+// its own two plates, so the cover and the shaft are drawn once for all of them.
 // There is only one interactive link, on the plane above them.
 export function ExhibitionScene({ room, children, cover, tone }: {
   room: keyof typeof scenes; children?: ReactNode; cover?: ReactNode; tone?: string;
@@ -45,19 +47,37 @@ export function ExhibitionScene({ room, children, cover, tone }: {
   const [mode, setMode] = useState<"near" | "still" | null>(null);
   const foreground = scene.layers.bench ?? scene.layers.projector ?? scene.layers.chair ?? scene.layers.monitor;
 
+  // A streamed room hydrates after the shell. ExhibitionMotion must not write a
+  // style inside it before that, or React finds markup it did not render.
   useEffect(() => {
-    const node = plane.current!;
+    plane.current!.dataset.hydrated = "";
+    plane.current!.dispatchEvent(new Event("scene-ready", { bubbles: true }));
+  }, []);
+  useEffect(() => {
+    const section = plane.current!.closest("section")!;
     const reduced = matchMedia("(prefers-reduced-motion: reduce)");
     const load = () => setMode(reduced.matches ? "still" : "near");
     const observer = new IntersectionObserver(([entry]) => {
-      if (!entry.isIntersecting) return;
+      if (entry.isIntersecting) begin();
+    }, { rootMargin: innerHeight + "px 0px" });
+    function begin() {
       observer.disconnect();
+      section.removeEventListener("warm", begin);
       load();
       reduced.addEventListener("change", load);
-    }, { rootMargin: innerHeight + "px 0px" });
-    observer.observe(node.closest("section")!);
-    return () => { observer.disconnect(); reduced.removeEventListener("change", load); };
+    }
+    observer.observe(section);
+    // ExhibitionMotion sends for the rooms ahead before they are a screen away.
+    section.addEventListener("warm", begin);
+    return () => {
+      observer.disconnect();
+      section.removeEventListener("warm", begin);
+      reduced.removeEventListener("change", load);
+    };
   }, []);
+  useEffect(() => {
+    if (mode) for (const image of plane.current!.querySelectorAll<HTMLImageElement>("picture img")) image.loading = "eager";
+  }, [mode]);
 
   // Only release a complete exposure. A responsive source change can
   // interrupt decode(), in which case the replacement fires its own load.
@@ -66,13 +86,17 @@ export function ExhibitionScene({ room, children, cover, tone }: {
     void image.decode().then(() => {
       if (image.currentSrc !== src) return;
       image.dataset.decoded = "";
-      if (!layer.querySelector("picture img:not([data-decoded])")) layer.dataset.ready = "";
+      if (layer.querySelector("picture img:not([data-decoded])")) return;
+      layer.dataset.ready = "";
+      layer.dispatchEvent(new Event("exposed", { bubbles: true }));
     }, () => {
       if (image.currentSrc === src && image.isConnected) console.warn("场景图解码失败", src);
     });
   }
 
   const lit = scene.states.at(-1)!;
+  // The screening room always opens with its beam on, so its dark plate never shows.
+  const states = mode === "still" ? [lit] : scene.states.filter(state => state !== "dark");
   const camera = scenes[room].camera;
   const horizon = "horizon" in camera ? camera.horizon : .5;
   // WebKit expands inline transform-origin into three longhands when
@@ -84,20 +108,17 @@ export function ExhibitionScene({ room, children, cover, tone }: {
       {cover}
       {foreground && <Plate files={scene.files[foreground[lit]]} />}
     </noscript>
-    {mode && scene.states.map((state, i) => {
-      if (mode === "still" && i < scene.states.length - 1) return null;
-      return <div key={state} data-state={state} aria-hidden="true" className={styles.exposure}
+    {mode && states.map((state, i) =>
+      <div key={state} data-state={state} aria-hidden="true" className={styles.exposure}
         onLoad={event => {
           const image = event.target;
           if (image instanceof HTMLImageElement && image.parentElement?.tagName === "PICTURE") decode(image, event.currentTarget);
-        }}
-        style={{ "--light": i && mode === "near" ? `var(--${state}, 1)` : 1 } as CSSProperties}>
+        }}>
         <Plate files={scene.files[scene.layers.back[state]]} />
-        {cover}
-        {scene.layers.beam && i > 0 && <Plate className={styles.shaft} files={scene.files[scene.layers.beam]} />}
+        {!i && scene.layers.beam && <Plate className={styles.shaft} files={scene.files[scene.layers.beam]} />}
         {foreground && <Plate className={styles.foreground} files={scene.files[foreground[state]]} />}
-      </div>;
-    })}
+      </div>)}
+    {mode && cover && <div aria-hidden="true" className={`${styles.exposure} ${styles.cover}`}>{cover}</div>}
     {mode && scene.masks.bounce && <div aria-hidden="true" data-bounce="" className={styles.bounce} style={{ backgroundColor: tone }}
       onLoad={event => {
         const image = event.target;

@@ -291,7 +291,12 @@ readout controls and the em-relative station signs use the `support*` radii.
   #E2E8EE / #A9B3BD / #737D88 on #1e2328; opening rotates only their fills
   clockwise, using `--motion-panel-duration`. The old framing corners are removed.
   `AuthorMenu` is a separate client-only, 40px neutral icon in the header, or
-  left of Appearance on home. No visible label/title/badge; a 6px task dot is
+  left of Appearance on home. There both are 44px circles of the same smoked glass
+  (rgb(22 26 30 / .72), 17% white hairline, `--text` icon), because they float over
+  anything from the black backdrop to a sunlit room. Home rooms keep every text and
+  control at least 10px clear of them: `--tools`, `--tools-line` and `--above-tools`
+  in `HomeExhibition.module.css`, widened by `html[data-author-tools]`.
+  No visible label/title/badge; a 6px task dot is
   the only busy indication. Completion keeps a success-colored dot for six
   seconds; failure keeps a danger-colored dot until the panel is viewed, where
   bounded failure details remain available. Dots never animate or gain labels.
@@ -457,8 +462,17 @@ readout controls and the em-relative station signs use the `support*` radii.
   Plate anchors and depth come from `public/home/scenes.json`. The film list
   leaves room for the grading console. The monitor opens onto the studio
   before the WebGL handoff. Only the room at rest accepts input.
+  Under a wheel or trackpad the camera glides after the page by about 70ms
+  instead of jumping with each step. A cut left half-done finishes the way the
+  visitor was going, or goes back if it had barely begun. The marker of the room
+  index moves with the page.
   Adjacent index and paging actions travel through one cut. Longer jumps
   dim the viewport during the move. A wheel, key or touch cancels travel.
+  The arrows and count of a room are one 44px capsule with drawn chevrons, on the
+  line of the floating tools where the row sits at the foot of a room.
+  During a cut only transforms and opacity may change. Loading, new layers and
+  texture uploads wait until the page is at rest: see `docs/home-scroll-smoothness.md`,
+  which also lists what is expensive in each engine.
   Reduced motion shows fully lit rooms in document order without snapping.
 - The journal keeps its heading and archive link on the desk. Up to four
   issues overlap on ivory newsprint (#ECE5D4) with a centred Songti masthead,
@@ -477,6 +491,11 @@ readout controls and the em-relative station signs use the `support*` radii.
   BT.2100 HLG PNG (`scripts/generate-hlg-ramp.cjs`), whose peak signal follows the
   display's own headroom. There is no setting; a capable browser and display get
   it automatically.
+
+- Never write `body:has()` or `html:has()`. With one such rule in any loaded sheet,
+  Chromium restyles the whole document after every attribute change or insertion.
+  A page that sets a rule on the chrome around it mounts it with `PageChrome`;
+  a component marks `<html>` with a data attribute.
 
 - Backdrop declarations use `-webkit-backdrop-filter` before `backdrop-filter`
   so production CSS retains the standard property. Blur values are unchanged.

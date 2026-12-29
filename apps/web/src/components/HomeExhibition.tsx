@@ -24,7 +24,8 @@ type FrameProps = { frames: Promise<ContactFrame[]> };
 function RoomHeader({ id, label, title, link }: {
   id: string; label: string; title: string; link?: { href: string; text: string };
 }) {
-  return <header>
+  // The biography carries its own heading and fades as a whole.
+  return <header data-controls={link ? "" : undefined}>
     <div className={styles.heading}>
       <span aria-hidden="true">{label}</span>
       <h2 id={id}>{title}</h2>

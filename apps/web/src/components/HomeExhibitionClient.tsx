@@ -34,7 +34,7 @@ function useWorkKeys(stage: RefObject<HTMLElement | null>, count: number, move: 
     const room = stage.current?.closest("section");
     if (!room) return;
     function keyDown(event: KeyboardEvent) {
-      if (stage.current?.closest("[inert]")) return;
+      if (stage.current?.closest("[data-busy]")) return;
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && !(dismissible && event.key === "Escape")) return;
       if (event.defaultPrevented || event.isComposing || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
       if (event.target instanceof HTMLElement && (event.target.isContentEditable ||
@@ -53,13 +53,19 @@ export function WorkControls({ index, count, unit, move, children }: {
 }) {
   if (count < 2 && !children) return null;
   return <div className={styles.controls}>
-    {count > 1 && <>
-      <button type="button" onClick={() => move(-1)} aria-label={"上一" + unit}><span aria-hidden="true">‹</span></button>
+    {count > 1 && <div className={styles.stepper}>
+      <button type="button" onClick={() => move(-1)} aria-label={"上一" + unit}><Chevron path="M14.7 6.5 9.2 12l5.5 5.5" /></button>
       <span aria-live="polite">{index + 1} / {count}</span>
-      <button type="button" onClick={() => move(1)} aria-label={"下一" + unit}><span aria-hidden="true">›</span></button>
-    </>}
+      <button type="button" onClick={() => move(1)} aria-label={"下一" + unit}><Chevron path="M9.3 6.5l5.5 5.5-5.5 5.5" /></button>
+    </div>}
     {children}
   </div>;
+}
+
+// Drawn, because the ‹ › of a text font hang below the middle of a button.
+function Chevron({ path }: { path: string }) {
+  return <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7"
+    strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={path} /></svg>;
 }
 
 // Decode before sampling. A change of selection or responsive source
@@ -178,8 +184,9 @@ export function Gallery({ albums, fallback = true }: { albums: ContactFrame[]; f
       if (!entry.isIntersecting) return;
       observer.disconnect();
       refresh();
-    }, { rootMargin: "85% 0px" });
-    observer.observe(room.current!);
+    }, { rootMargin: "185% 0px" });
+    // The wall is pinned above its section, which clips it out of the observer's sight.
+    observer.observe(room.current!.closest("section")!);
     window.addEventListener("home-portfolio-saved", refresh);
     return () => {
       observer.disconnect();
@@ -208,6 +215,13 @@ export function Gallery({ albums, fallback = true }: { albums: ContactFrame[]; f
     zoom(true);
     dialog.current?.showModal();
   }
+  useEffect(() => {
+    if (!zoomed) return;
+    const { style } = document.documentElement;
+    const previous = style.overflow;
+    style.overflow = "hidden";
+    return () => { style.overflow = previous; };
+  }, [zoomed]);
   const controls = { index: selected, count: photos.length, unit: "张照片", move };
   return <>
     <div ref={room} className={styles.wall} {...gestures}>
@@ -232,14 +246,14 @@ export function Gallery({ albums, fallback = true }: { albums: ContactFrame[]; f
         })}
       </ExhibitionScene>
     </div>
-    {current ? <div className={styles.caption} data-photo-key={current.key}>
+    {current ? <div className={styles.caption} data-controls="" data-photo-key={current.key}>
       <IntentLink href={current.href} aria-label={`查看 ${current.title} 所在相簿`}>
         <strong>{current.title}</strong>
         {current.album && current.album !== current.title && <span className={styles.album}>{current.album}</span>}
         <span>所在相簿 <span aria-hidden="true">→</span></span>
       </IntentLink>
       <WorkControls {...controls}><button type="button" onClick={openLarge}>全屏</button></WorkControls>
-    </div> : <IntentLink className={styles.empty} href="/albums">浏览相簿 <span aria-hidden="true">→</span></IntentLink>}
+    </div> : <IntentLink className={styles.empty} data-controls="" href="/albums">浏览相簿 <span aria-hidden="true">→</span></IntentLink>}
     <dialog {...gestures} className={styles.lightbox} aria-label="摄影作品大图" ref={dialog} onClose={() => zoom(false)}>
       {zoomed && current && <Image src={current.large} alt={current.title} draggable={false} unoptimized fill loading="eager" />}
       <WorkControls {...controls}><button type="button" onClick={() => dialog.current?.close()}>关闭</button></WorkControls>
@@ -260,37 +274,36 @@ function Reels() {
   useEffect(() => {
     const node = ref.current!;
     const room = node.closest("section")!;
-    const contexts = Array.from(node.querySelectorAll("canvas"), canvas => canvas.getContext("2d"));
-    let previous: number | undefined;
-    function paint(event?: Event) {
+    const wheels = Array.from(node.querySelectorAll("canvas"));
+    for (const canvas of wheels) {
+      const ctx = canvas.getContext("2d");
+      if (!ctx) continue;
+      const { width, height } = canvas;
+      ctx.setTransform(width / 2, 0, 0, height / 2, width / 2, height / 2);
+      ctx.clearRect(-1, -1, 2, 2);
+      ctx.lineWidth = .068;
+      ctx.strokeStyle = "#998771";
+      ctx.beginPath();
+      for (let j = 0; j < 6; j++) {
+        ctx.rotate(Math.PI / 3);
+        ctx.moveTo(.21, 0);
+        ctx.lineTo(.93, 0);
+      }
+      ctx.stroke();
+    }
+    // The wheels are seen at an angle. Turn the painted ellipse in its own
+    // plane, which costs a transform instead of a repaint in every frame.
+    function turn(event: Event) {
       const angle = event instanceof CustomEvent ? event.detail : 0;
-      if (angle === previous) return;
-      previous = angle;
-      for (const ctx of contexts) {
-        if (!ctx) continue;
-        const { width, height } = ctx.canvas;
-        ctx.clearRect(0, 0, width, height);
-        ctx.save();
-        ctx.translate(width / 2, height / 2);
-        ctx.scale(width / 2, height / 2);
-        ctx.rotate(angle);
-        ctx.lineWidth = .068;
-        ctx.strokeStyle = "#998771";
-        ctx.beginPath();
-        for (let j = 0; j < 6; j++) {
-          ctx.rotate(Math.PI / 3);
-          ctx.moveTo(.21, 0);
-          ctx.lineTo(.93, 0);
-        }
-        ctx.stroke();
-        ctx.restore();
+      const cos = Math.cos(angle), sin = Math.sin(angle);
+      for (const { width, height, style } of wheels) {
+        style.transform = `matrix(${cos}, ${sin * height / width}, ${-sin * width / height}, ${cos}, 0, 0)`;
       }
     }
-    paint();
-    room.addEventListener("reels", paint);
-    return () => room.removeEventListener("reels", paint);
+    room.addEventListener("reels", turn);
+    return () => room.removeEventListener("reels", turn);
   }, []);
-  return <div className={styles.foreground} ref={ref} aria-hidden="true">
+  return <div className={`${styles.foreground} ${styles.reels}`} ref={ref} aria-hidden="true">
     {reelPlates.map((plate, i) => <canvas key={i} {...plate} />)}
   </div>;
 }
@@ -358,7 +371,7 @@ export function ScreeningRoom({ videos }: { videos: (Work & { formats: string })
         </div>
       </ExhibitionScene>
     </div>
-    {video ? <div className={styles.playlist}>
+    {video ? <div className={styles.playlist} data-controls="">
       <div className={styles.now}>
         <div aria-live="polite">
           <IntentLink href={video.href} aria-label={"观看 " + video.title}>
@@ -376,7 +389,7 @@ export function ScreeningRoom({ videos }: { videos: (Work & { formats: string })
           </WorkChoice>
         ))}
       </div>
-    </div> : <p className={styles.empty}>暂无可放映的作品</p>}
+    </div> : <p className={styles.empty} data-controls="">暂无可放映的作品</p>}
   </>;
 }
 
@@ -578,7 +591,7 @@ export function ReadingDesk({ posts }: { posts: Issue[] }) {
     const run = shuffling.current;
     run.timers.forEach(clearTimeout);
     run.timers = [];
-    if (posts.length < 2 || papers.length !== posts.length || desk.current?.closest("[inert]") ||
+    if (posts.length < 2 || papers.length !== posts.length || desk.current?.closest("[data-busy]") ||
       matchMedia("(prefers-reduced-motion: reduce)").matches) {
       setShuffle(null);
       return;
@@ -658,6 +671,7 @@ export function ReadingDesk({ posts }: { posts: Issue[] }) {
             } as CSSProperties}>
             <div className={styles.sheet}>
               <div className={styles.print} data-illustrated={Boolean(post.cover)}>
+                <div className={styles.night} data-night="" aria-hidden="true" />
                 <div className={styles.dateline}><time>{post.date}</time><span>约 {post.minutes} 分钟</span></div>
                 <div className={styles.masthead} aria-hidden="true">影像手记</div>
                 <h3 data-vt="title">{post.title}</h3>
@@ -673,12 +687,12 @@ export function ReadingDesk({ posts }: { posts: Issue[] }) {
         })}
       </div>
     </ExhibitionScene>
-    {current ? <div className={styles.readActions}>
+    {current ? <div className={styles.readActions} data-controls="">
       {selected === null
         ? <span>选一份报纸，摊开来读</span>
         : <IntentLink href={current.href} aria-label={"阅读全文 " + current.title}>阅读全文 <span aria-hidden="true">→</span></IntentLink>}
       <WorkControls index={index} count={posts.length} unit="篇文章" move={move} />
-    </div> : <p className={styles.empty}>暂无文章</p>}
+    </div> : <p className={styles.empty} data-controls="">暂无文章</p>}
     {posts.length > 1 && <noscript>{posts.map(post => <a key={post.href} href={post.href}>{post.title}</a>)}</noscript>}
   </>;
 }

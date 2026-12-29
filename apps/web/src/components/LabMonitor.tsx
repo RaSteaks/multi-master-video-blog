@@ -3,6 +3,7 @@
 import { useEffect, type ReactNode, type RefObject } from "react";
 import type { WebsitePreview } from "@/lib/external-projects";
 import type { MonitorFrame } from "@/lib/monitor-geometry";
+import type { MonitorRenderer } from "@/lib/monitor-renderer";
 import { useWebsitePreviews } from "@/lib/use-website-previews";
 import scenes from "../../public/home/scenes.json";
 import { anchor, ExhibitionScene } from "./ExhibitionScene";
@@ -51,21 +52,27 @@ function useMonitor(stage: RefObject<HTMLDivElement | null>) {
     const events = new AbortController();
     const options = { signal: events.signal };
     let near = false, visible = true, requested = false;
-    let frame: MonitorFrame | undefined;
-    let draw: ((frame: MonitorFrame, image: HTMLImageElement) => void) | null = null;
+    let frame: MonitorFrame | undefined, view: MonitorFrame | undefined;
+    let renderer: MonitorRenderer | null = null;
     const budget = observeBudget(() => near && visible ? [true] : []);
+    const plate = () => node.querySelector<HTMLImageElement>('[data-state="signal"] picture:last-child img');
 
     function paint() {
-      const image = node.querySelector<HTMLImageElement>('[data-state="signal"] picture:last-child img');
+      const image = plate();
       // At rest the decoded foreground is already pixel-aligned with the DOM.
       // Hand off to the projected case only during the trip through the screen.
-      if (!frame || !draw || node.dataset.live !== "true" ||
+      if (!frame || !renderer || node.dataset.live !== "true" ||
           reduced.matches || !image?.complete || !image.naturalWidth) {
         delete node.dataset.moving;
         return;
       }
-      draw(frame, image);
+      renderer.draw(frame, image);
       node.dataset.moving = "";
+    }
+    // Upload the plate and run the shader once, ahead of the trip.
+    function prime() {
+      const image = plate();
+      if (near && view && image?.dataset.decoded === "" && !reduced.matches) void renderer?.prime(view, image);
     }
     function ready(value: boolean) {
       node.dataset.live = String(value);
@@ -77,32 +84,44 @@ function useMonitor(stage: RefObject<HTMLDivElement | null>) {
       try {
         const { mountMonitor } = await import("@/lib/monitor-renderer");
         if (events.signal.aborted) return;
-        draw = await mountMonitor(canvas, events.signal, ready);
-        if (!events.signal.aborted) ready(Boolean(draw));
+        renderer = await mountMonitor(canvas, events.signal, ready);
+        if (events.signal.aborted) return;
+        ready(Boolean(renderer));
+        prime();
       } catch (error) {
         if (events.signal.aborted) return;
         console.warn("监看器使用静帧", error);
         ready(false);
       }
     }
-    const observer = new IntersectionObserver(([entry]) => {
-      near = entry.isIntersecting;
+    // Loading or unloading a site in the middle of a cut drops frames. Do either
+    // when the page comes to rest (see ExhibitionMotion). Until then a site that
+    // has faded out stays, and one still to come is stood in for by the signal.
+    let resting = false;
+    function settle() {
       budget.apply();
       void load();
+      prime();
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      near = entry.isIntersecting;
+      if (resting) settle();
     }, { rootMargin: innerHeight + "px 0px" });
     observer.observe(section);
+    window.addEventListener("scroll", () => { resting = false; }, { ...options, passive: true });
+    section.addEventListener("rest", event => {
+      view = (event as CustomEvent<MonitorFrame>).detail;
+      resting = true;
+      settle();
+    }, options);
     section.addEventListener("monitor", event => {
       const state = (event as CustomEvent<{ frame?: MonitorFrame; visible: boolean }>).detail;
       frame = state.frame;
-      if (visible !== state.visible) {
-        visible = state.visible;
-        budget.apply();
-      }
+      visible = state.visible;
       paint();
     }, options);
     node.addEventListener("load", paint, { ...options, capture: true });
     reduced.addEventListener("change", () => { void load(); paint(); }, options);
-    node.dispatchEvent(new Event("bench-ready", { bubbles: true }));
     return () => {
       events.abort();
       observer.disconnect();
@@ -132,7 +151,7 @@ export function LabMonitor({ projects, pending = false }: { projects: Project[];
       </div>
     </ExhibitionScene>
     <canvas aria-hidden="true" />
-    <div className={styles.details} aria-busy={pending}>
+    <div className={styles.details} data-controls="" aria-busy={pending}>
       {project ? <>
         <div className={styles.copy} aria-live="polite" aria-atomic="true">
           {project.group && <p className={styles.group}>{project.group}</p>}

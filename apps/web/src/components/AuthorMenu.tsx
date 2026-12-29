@@ -57,6 +57,13 @@ export function AuthorMenu() {
   const [dragging, setDragging] = useState(false);
 
   useEffect(() => { setNotice(""); }, [pathname]);
+  // The exhibition keeps its own controls clear of the floating tools (--tools).
+  const floating = device && pathname === "/";
+  useEffect(() => {
+    if (!floating) return;
+    document.documentElement.dataset.authorTools = "";
+    return () => { delete document.documentElement.dataset.authorTools; };
+  }, [floating]);
   useEffect(() => {
     if (open && failed) acknowledgeFailures();
   }, [open, failed, acknowledgeFailures]);
@@ -152,9 +159,9 @@ export function AuthorMenu() {
     finally { setExiting(false); }
   }
 
-  const menu = device ? <ActionMenu className={`author-menu${pathname === "/" ? " author-menu-floating" : ""}`}
+  const menu = device ? <ActionMenu className={`author-menu${floating ? " author-menu-floating" : ""}`}
     triggerClassName="bg-control-toggle" open={open} onOpenChange={setOpen} label="工具"
-    placement={pathname === "/" ? "up" : "down"} groups={authenticatedGroups}
+    placement={floating ? "up" : "down"} groups={authenticatedGroups}
     trigger={<><Icon><path d="m16 3 5 5-12 12H4v-5Z M13 6l5 5" /></Icon>{activity.tasks.length || activity.completed || activity.failed ? <span className="author-task-dot"
       data-state={activity.failed ? "failed" : activity.completed ? "completed" : "active"} aria-hidden="true" /> : null}</>}
     header={activity.tasks.length || activity.failedTasks.length ? <div className="author-tasks">

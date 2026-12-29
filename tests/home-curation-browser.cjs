@@ -189,7 +189,7 @@ async function main() {
         await page.goto(fixture.url, { waitUntil: "networkidle" });
         await page.locator('#photography a[href="/albums/second"]').waitFor({ state: "attached" });
         await page.locator("#cinema").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
-        await page.locator("#cinema [data-stage]:not([inert])").waitFor();
+        await page.locator("#cinema [data-stage]:not([data-busy], [inert])").waitFor();
         const order = [6, 1, 2, 3, 4];
         assert.deepEqual(await page.locator("#cinema [data-selected]").allTextContents(), order.map(id => "短片" + id));
         assert.equal(await page.locator("#cinema [data-selected] button").count(), 4);
@@ -199,7 +199,7 @@ async function main() {
           await button("下一部视频").click();
         }
         await page.locator("#journal").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
-        await page.locator('#journal [data-stage]:not([inert]) [data-paper] a[aria-current="true"]').waitFor();
+        await page.locator('#journal [data-stage]:not([data-busy], [inert]) [data-paper] a[aria-current="true"]').waitFor();
         assert.equal(await page.locator("#journal [data-selected]").count(), 1);
         assert.equal(await page.locator("#journal [data-paper] a").getAttribute("href"), "/posts/entry-5");
         assert.equal(await page.locator('#journal [data-paper] [aria-hidden="true"]').last().innerText(), "文章的原始段落。");
@@ -209,7 +209,7 @@ async function main() {
         assert.equal(await page.locator("#profile a").nth(1).getAttribute("href"), "https://example.org/work");
         assert.ok(!(await page.locator(".profile-hub").innerText()).includes("用光记录"));
         await page.locator("#profile").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
-        await page.locator("#profile [data-stage]:not([inert])").waitFor();
+        await page.locator("#profile [data-stage]:not([data-busy], [inert])").waitFor();
         assert.ok((await page.locator("#profile").innerText()).includes("用光记录"));
         assert.deepEqual(data.video_projects.map(row => row.sort_order), [1, 2, 3, 4, 5, 6, 7]);
 
@@ -220,7 +220,7 @@ async function main() {
         assert.equal(await page.locator("#cinema [data-selected]", { hasText: "短片6" }).count(), 0);
         assert.equal(await page.locator("#cinema [data-selected]").count(), 5);
         await page.locator("#journal").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
-        await page.locator("#journal [data-stage]:not([inert])").waitFor();
+        await page.locator("#journal [data-stage]:not([data-busy], [inert])").waitFor();
         assert.ok(!(await page.locator("#journal").innerText()).includes("手动选择的首页摘录"));
         assert.equal(await page.locator("#journal p").innerText(), "暂无文章");
         assert.equal(await page.locator("#photography [data-frame]").count(), 0);
@@ -241,7 +241,7 @@ async function main() {
         } })).status, 200);
         await page.reload({ waitUntil: "networkidle" });
         await page.locator("#photography").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
-        await page.locator('#photography [data-stage]:not([inert]) button[data-frame="0"]').waitFor();
+        await page.locator('#photography [data-stage]:not([data-busy], [inert]) button[data-frame="0"]').waitFor();
         assert.equal(await page.locator("#photography [data-frame] img").count(), 2);
         const center = page.locator('#photography button[data-frame="0"]');
         const side = page.locator('#photography button[data-frame="1"]');
@@ -278,7 +278,7 @@ async function main() {
           await page.goto(fixture.url, { waitUntil: "networkidle" });
           await page.locator("#photography").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
           assert.equal((await gallery).status(), 503);
-          await page.locator("#photography [data-stage]:not([inert])").waitFor();
+          await page.locator("#photography [data-stage]:not([data-busy], [inert])").waitFor();
           assert.ok(await page.locator(".contact-frame").count() > 0);
           assert.equal(await page.locator('#photography [data-frame], #cinema [data-selected], #journal [data-selected], #laboratory a[href*="?project="]').count(), 0);
         } finally { fixture.unavailableCollections.delete("site_settings"); }

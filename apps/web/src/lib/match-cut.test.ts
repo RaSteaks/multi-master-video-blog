@@ -12,13 +12,22 @@ describe("match cuts", () => {
     expect(mid.height).toBeCloseTo(785.84);
     expect(mid.width).toBeLessThan(view.width);
     expect(matchCut(photo, paper, { width: 390, height: 844 }, .5).width).toBeCloseTo(366.6);
-    expect(matchCut(photo, paper, view, .25).height).toBeCloseTo(Math.sqrt(260 * mid.height));
+    // Halfway to the work, a little over half of the enlargement is done.
+    expect(matchCut(photo, paper, view, .25).height).toBeCloseTo(260 * (mid.height / 260) ** .55);
     for (let i = 0; i <= 100; i++) {
       const t = i / 100;
       const rect = matchCut(photo, paper, view, t);
       const reversed = matchCut(paper, photo, view, 1 - t);
       for (const key of ["x", "y", "width", "height"] as const) expect(rect[key]).toBeCloseTo(reversed[key], 8);
     }
+  });
+
+  it("answers the first pixels of scrolling, and stands still where the rooms dissolve", () => {
+    const height = (t: number) => matchCut(photo, paper, view, t).height;
+    expect(height(.01) - photo.height).toBeGreaterThan(1.5);
+    expect(height(.99) - paper.height).toBeGreaterThan(1.5);
+    expect(height(.5) - height(.49)).toBeLessThan(1);
+    expect(height(.5) - height(.51)).toBeLessThan(1);
   });
 
   it("registers both corners and moves a nearer foreground faster without crossing infinity", () => {

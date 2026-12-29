@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useEffect } from "react";
+import { PageChrome } from "@/components/PageChrome";
 import { useKeepSiteHeader } from "@/components/SiteHeader";
 
 /**
@@ -41,6 +42,8 @@ export default function RouteError({
           错误编号 <code>{error.digest}</code>
         </p>
       ) : null}
+      {/* Page tools act on an article, video or album; a status page has none of those. */}
+      <PageChrome css=".create-menu { display: none; }" />
     </main>
   );
 }

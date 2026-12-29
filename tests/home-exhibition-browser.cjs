@@ -25,7 +25,7 @@ async function checkMonitorPaint(page, screenshot, name) {
   const compare = async (suffix, canvas, still) => {
     const style = `#profile { visibility:hidden!important }
       [data-bench] canvas { opacity: ${canvas} !important }
-      [data-bench] [data-state] > picture:last-of-type { visibility: ${still} !important }`;
+      [data-bench] [data-state=signal] > picture:last-of-type img { opacity: 1 !important; visibility: ${still} !important }`;
     return sharp(await screenshot(name + suffix, style)).removeAlpha().raw().toBuffer();
   };
   const poster = await compare("-still", 0, "visible");
@@ -275,7 +275,7 @@ async function layoutMatrix(page, fixture, screenshot, visit) {
         await visit("laboratory");
         await page.waitForFunction(() => {
           const bench = document.querySelector("[data-bench]");
-          return !bench.closest("[inert]") && bench.querySelector('[data-state="signal"][data-ready]') &&
+          return !bench.closest("[data-busy], [inert]") && bench.querySelector('[data-state="signal"][data-ready]') &&
             [...bench.querySelectorAll("picture img")].every(img => img.complete && img.naturalWidth);
         });
         if (count) await page.locator('[data-bench] [data-preview-state="unverified"]').waitFor();
@@ -382,16 +382,25 @@ async function checkReels(page) {
 async function registration(page, id, p) {
   const sample = await page.evaluate(({ id, p }) => {
     const stage = document.querySelector("#" + id + " [data-stage]");
-    const visible = [...document.querySelectorAll("[data-stage]")].filter(s => getComputedStyle(s).visibility === "visible");
-    const active = visible.map(s => s.closest("section").id);
-    const overlay = document.querySelector("[data-cut]:not([hidden])");
+    const rooms = [...document.querySelectorAll("[data-exhibition] > section")];
+    const overlay = document.querySelector("[data-cut]");
     const anchors = [
       document.querySelector('#photography [data-frame="0"]'),
       document.querySelector("#cinema [data-scene] a"),
       document.querySelector('#journal [data-front="true"] img') ?? document.querySelector('#journal [data-front="true"]'),
       document.querySelector("#laboratory [data-glass]"),
     ];
-    const index = [...document.querySelectorAll("[data-exhibition] > section")].indexOf(stage.parentElement);
+    const index = rooms.indexOf(stage.parentElement);
+    const visible = rooms.slice(Math.max(0, index - 1), index + 1).map(room => room.querySelector("[data-stage]"));
+    const active = visible.filter(s => getComputedStyle(s).visibility === "visible").map(s => s.closest("section").id);
+    // A neighbour may keep its layers for the next cut, but never shows: it
+    // lies under the opaque room before this cut, or has not opened yet.
+    const stray = rooms.filter((room, i) => {
+      if (i === index || i === index - 1) return false;
+      const style = getComputedStyle(room.querySelector("[data-stage]"));
+      return style.visibility === "visible" && i > index && style.opacity !== "0" &&
+        style.clipPath !== `inset(0px ${innerWidth}px 0px 0px)` && getComputedStyle(room.querySelector("[data-stage] > div")).opacity !== "0";
+    }).map(room => room.id);
     const wiped = id === "laboratory";
     const bench = getComputedStyle(stage);
     const check = wiped ? Boolean(overlay) : index === 0 ? p >= .8 : index < 4 && (p <= .39 || p >= .61);
@@ -401,15 +410,20 @@ async function registration(page, id, p) {
       const b = overlay.getBoundingClientRect();
       error = Math.max(...["top", "left", "right", "bottom"].map(key => Math.abs(a[key] - b[key])));
     }
-    return { active, pinned: visible.every(s => Math.abs(s.getBoundingClientRect().top) <= 1),
-      blocked: visible.every(s => s.inert), error, check, overlay: overlay?.dataset.cut,
-      wipe: wiped && { opacity: bench.opacity, clip: bench.clipPath, still: overlay && getComputedStyle(overlay).clipPath },
-      layers: overlay && [...overlay.children].map(canvas => Number(getComputedStyle(canvas).opacity)) };
+    const { width: w, height: h } = document.documentElement.getBoundingClientRect();
+    return { active, stray, pinned: visible.every(s => Math.abs(s.getBoundingClientRect().top) <= 1),
+      blocked: visible.every(s => s.hasAttribute("data-busy") && [s, ...s.querySelectorAll("a, button")].every(el => getComputedStyle(el).pointerEvents === "none")) &&
+        !document.elementFromPoint(w / 2, Math.min(h, innerHeight) / 2)?.closest("[data-stage]"),
+      error, check, overlay: overlay?.dataset.cut,
+      wipe: wiped && { opacity: bench.opacity, clip: bench.clipPath, over: Number(getComputedStyle(stage.parentElement).zIndex) > Number(overlay ? getComputedStyle(overlay).zIndex : 0) },
+      layers: overlay && [...overlay.children].map(print => Number(getComputedStyle(print).opacity)),
+      files: overlay && [...overlay.children].map(print => print.src.split("?")[0]) };
   }, { id, p });
   const label = JSON.stringify({ id, p, width: page.viewportSize().width, sample });
   assert.ok(sample.pinned && sample.blocked, label);
   assert.equal(sample.active.length, id === "photography" ? 1 : 2, label);
   assert.equal(sample.active.at(-1), id, label);
+  assert.deepEqual(sample.stray, [], "only the two rooms of a cut show " + label);
   if (id === "laboratory") {
     // One straight line parts the rooms. Neither is ever seen through the other.
     assert.equal(sample.wipe.opacity, "1", label);
@@ -417,16 +431,20 @@ async function registration(page, id, p) {
     if (p <= .65 || p >= .67) assert.equal(sample.overlay, p < .66 ? id : undefined, label);
     if (sample.check) assert.ok(sample.error < 1, "the still stays on its page " + label);
     if (p === .5) {
-      assert.deepEqual(sample.layers, [1, 0], label);
+      assert.deepEqual(sample.layers.filter(Boolean), [1], label);
       assert.match(sample.wipe.clip, /^inset\(0px \d+px 0px 0px\)$/, label);
-      assert.match(sample.wipe.still, /^inset\(0px 0px 0px [\d.]+%\)$/, label);
+      assert.ok(sample.wipe.over, "the lab covers the still where it is wiped in " + label);
     }
     if (p >= .67) assert.equal(sample.wipe.clip, "none", label);
   } else if (id !== "profile") {
     assert.equal(sample.overlay, id, label);
     if (sample.check) assert.ok(sample.error < 1, label);
     if (p === .5) {
-      assert.ok(sample.layers.every(a => a > .2) && sample.layers[1] < .8, "both works contribute " + label);
+      const [below, above, ...others] = sample.layers.filter(Boolean);
+      // The strip can hold the very photograph that hangs on the wall.
+      const same = id === "photography" && sample.files[0] === sample.files[1];
+      assert.ok(below === 1 && (same ? above === undefined : above > .2 && above < .8) && !others.length,
+        "the new work dissolves in over the old one, unless it is the same " + label);
     }
   }
   return sample.error ?? 0;
@@ -667,9 +685,10 @@ async function checkHover(page, points) {
     for (let i = 0; i < 16; i++) for (let j = 0; j < 10; j++) grid.push([left + (right - left) * (i + .5) / 16, top + (bottom - top) * (j + .5) / 10]);
     window.hoverFrames = [];
     window.hovering = true;
-    (function tick() {
+    // The time of the frame, not of the clock, which Firefox rounds.
+    requestAnimationFrame(function tick(t) {
       window.hoverFrames.push({
-        t: performance.now(),
+        t,
         phase: papers.map(paper => paper.dataset.hover ?? ""),
         sheet: papers.map(paper => { const m = new DOMMatrix(getComputedStyle(paper.firstElementChild).transform); return [m.a, m.e, m.f]; }),
         stacks: grid.map(([x, y]) => x < 0 || y < 0 || x >= innerWidth || y >= innerHeight ? [] :
@@ -677,7 +696,7 @@ async function checkHover(page, points) {
             .filter(paper => paper && desk.contains(paper)).map(paper => Number(paper.dataset.paper)))]),
       });
       if (window.hovering) requestAnimationFrame(tick);
-    })();
+    });
   });
   const stop = () => page.evaluate(() => { window.hovering = false; return window.hoverFrames; });
   // Rest on two sheets, sweep across all three, then go back and forth.
@@ -767,7 +786,7 @@ async function checkPapers(page, fixture, screenshot, reduced = false) {
   // 30-100 ms after the key. Let that finish before returning to the room.
   await scrolled(page);
   await page.locator("#journal").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
-  await page.locator("#journal [data-stage]:not([inert])").waitFor();
+  await page.locator("#journal [data-stage]:not([data-busy], [inert])").waitFor();
   await lead.locator("button").click();
   assert.equal(page.url(), url, "the first press only unfolds the top sheet");
   const fan = await checkCentre(0);
@@ -899,13 +918,18 @@ async function checkTransitions(page, screenshot) {
   const { width, height } = page.viewportSize();
   const peaks = {}, alignment = [], darkScenes = [];
   const cuts = await intervals(page);
+  // The first scroll sends for the plates of every room. Wait for them, or one
+  // position holds more layers on the way back than it did on the way there.
+  await jump(page, cuts[0].end);
+  await page.waitForFunction(() => [...document.querySelectorAll("[data-exhibition] > section")].every(room =>
+    room.querySelector("[data-state]") && !room.querySelector("[data-state]:not([data-ready])")), null, { timeout: 15000 });
   const frame = () => page.evaluate(() => ({
-    exposures: [...document.querySelectorAll("[data-state]")].map(layer => getComputedStyle(layer).opacity),
-    position: document.querySelector("[data-cut]:not([hidden])")?.style.transform,
+    exposures: [...document.querySelectorAll("[data-state] img")].map(plate => getComputedStyle(plate).opacity),
+    position: document.querySelector("[data-cut]")?.style.transform,
     cameras: [...document.querySelectorAll("[data-scene]")].map(node => node.style.transform),
-    blends: [...document.querySelectorAll("[data-cut] canvas")].map(node => node.style.opacity),
+    blends: [...document.querySelectorAll("[data-cut] img")].map(node => node.style.opacity),
     portal: getComputedStyle(document.querySelector("#profile [data-stage] > div")).clipPath,
-    monitor: document.querySelector("#laboratory").style.getPropertyValue("--zoom"),
+    monitor: [...document.querySelectorAll("#laboratory [data-state] > picture")].map(node => node.style.transform),
   }));
   for (const cut of cuts) {
     const id = cut.name;
@@ -915,7 +939,7 @@ async function checkTransitions(page, screenshot) {
       const room = document.getElementById(id);
       const layers = room.querySelectorAll("[data-state]");
       return layers.length > 1 && [...layers].every(node => node.hasAttribute("data-ready")) &&
-        !room.querySelector("[data-stage]").inert && Math.abs(Number(getComputedStyle(layers[layers.length - 1]).opacity) - 1) < .001;
+        !room.querySelector("[data-stage]").matches("[data-busy], [inert]") && Math.abs(Number(getComputedStyle(layers[layers.length - 1].querySelector("img")).opacity) - 1) < .001;
     }, id, { timeout: 6000 });
     if (id === "laboratory") {
       await page.locator('[data-live="true"]').waitFor();
@@ -961,9 +985,8 @@ async function checkTransitions(page, screenshot) {
         }
       }
       if (p === 1) {
-        assert.ok(await room.locator("[data-stage]").evaluate(stage => !stage.inert));
-        assert.ok(await room.locator("[data-scene]").evaluate(el =>
-          getComputedStyle(el).transform === "none" && getComputedStyle(el).willChange === "auto"));
+        assert.ok(await room.locator("[data-stage]").evaluate(stage => !stage.matches("[data-busy], [inert]")));
+        assert.ok(await room.locator("[data-scene]").evaluate(el => new DOMMatrix(getComputedStyle(el).transform).isIdentity), "no residual transform at rest");
         assert.equal(await page.locator("[data-cut]:visible").count(), 0);
       }
       const png = i % (steps / 10) === 0 ? await screenshot(width + "-" + id + "-" + Math.round(p * 100)) :
@@ -1024,7 +1047,7 @@ async function checkTransitions(page, screenshot) {
 async function checkSnap(page) {
   const landed = () => page.waitForFunction(() => {
     const room = document.getElementById("cinema");
-    return room && !room.querySelector("[data-stage]").inert &&
+    return room && !room.querySelector("[data-stage]").matches("[data-busy], [inert]") &&
       Math.abs(room.getBoundingClientRect().top - parseFloat(getComputedStyle(room).scrollMarginTop)) < 2;
   }, null, { timeout: 3000 });
   const middle = async () => {
@@ -1088,8 +1111,129 @@ async function checkSnap(page) {
   await landed();
 }
 
+// A mouse wheel moves the page in steps. The camera glides after it, without
+// jumping at a step or stopping between two, and a cut left half-done finishes
+// the way the visitor was going, even when the stop behind is nearer.
+async function checkGlide(page) {
+  const landed = id => page.waitForFunction(id => {
+    const room = document.getElementById(id);
+    return !room.querySelector("[data-stage]").matches("[data-busy], [inert]") &&
+      Math.abs(room.getBoundingClientRect().top - parseFloat(getComputedStyle(room).scrollMarginTop)) < 2;
+  }, id, { timeout: 4000 });
+  const cut = (await intervals(page)).find(item => item.name === "cinema");
+  await page.keyboard.press("Shift");
+  await page.evaluate(y => scrollTo({ top: y, behavior: "instant" }), cut.start - 4);
+  await page.waitForTimeout(900);
+  await page.mouse.move(300, 300);
+  const recording = page.evaluate(() => new Promise(resolve => {
+    const scene = document.querySelector('[data-scene="gallery"]'), log = [], start = performance.now();
+    // Each frame has a time of its own. Firefox rounds the clock, and two reads can agree.
+    requestAnimationFrame(function tick(t) {
+      log.push({ t, y: scrollY, scale: new DOMMatrix(getComputedStyle(scene).transform).a });
+      if (performance.now() - start < 760) requestAnimationFrame(tick);
+      else resolve(log);
+    });
+  }));
+  for (let i = 0; i < 4; i++) {
+    await page.mouse.wheel(0, 100);
+    await page.waitForTimeout(110);
+  }
+  const log = await recording;
+  assert.ok(log.at(-1).scale > 1.6, "the wheel drives the camera " + JSON.stringify(log.at(-1)));
+  const speeds = log.slice(1).map((now, i) => Math.log(now.scale / log[i].scale) / (now.t - log[i].t) * 1000);
+  // A step taken at once is worth 15-19 a second. Gliding peaks near 3.
+  assert.ok(Math.max(...speeds) < 8, "the camera never jumps with a wheel step " + Math.max(...speeds));
+  assert.ok(Math.min(...speeds) > -.05, "the camera never swings back " + Math.min(...speeds));
+  await landed("cinema");
+  await page.mouse.wheel(0, -300);
+  await landed("photography");
+  // A nudge that barely starts a cut is undone.
+  await page.locator("#cinema").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
+  await page.waitForTimeout(300);
+  const stop = await page.evaluate(() => scrollY);
+  await page.mouse.wheel(0, -60);
+  await page.waitForFunction(y => scrollY < y - 30, stop);
+  await landed("cinema");
+  // So is one off a home screen longer than the window. It goes back to its end, not to its top.
+  const long = await page.addStyleTag({ content: "#home { min-height: 260vh !important; }" });
+  const { start } = (await intervals(page))[0];
+  await page.evaluate(y => scrollTo({ top: y, behavior: "instant" }), start);
+  await page.waitForTimeout(300);
+  await page.mouse.wheel(0, 40);
+  await page.waitForFunction(y => scrollY > y + 20, start);
+  await page.waitForTimeout(1300);
+  await scrolled(page);
+  assert.ok(start > 400 && Math.abs(await page.evaluate(() => scrollY) - start) < 2, "a long home screen stays where it was left");
+  // A key leaves no direction to go on in. The nearer stop is still the end of the home screen.
+  await page.keyboard.press("Shift");
+  await page.waitForTimeout(900);
+  await page.evaluate(y => scrollTo({ top: y, behavior: "instant" }), start + 60);
+  await page.waitForTimeout(1500);
+  await scrolled(page);
+  assert.ok(Math.abs(await page.evaluate(() => scrollY) - start) < 2, "a small move without a direction returns there too");
+  await long.evaluate(style => style.remove());
+  await page.locator("#cinema").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
+  await landed("cinema");
+  return Math.max(...speeds);
+}
+
+// The author's menu and the appearance button float over every room. No text or
+// control may come close to them or to the room index, at any window size.
+async function checkTools(browser, fixture, engine) {
+  const context = await browser.newContext({ viewport: { width: 1512, height: 860 } });
+  await context.addCookies([{ name: "author_device", value: "1", url: fixture.url }]);
+  const page = await context.newPage();
+  await page.goto(fixture.url, { waitUntil: "networkidle" });
+  await page.locator(".author-menu-floating").waitFor();
+  const pair = await page.locator(".author-menu-floating > button, .bg-control-floating > button").evaluateAll(tools =>
+    tools.map(tool => { const { width, height, bottom } = tool.getBoundingClientRect(); return { width, height, bottom }; }));
+  assert.deepEqual(pair, [pair[0], pair[0]], "both tools share one size and line");
+  for (const [width, height] of [[1920, 1080], [1512, 860], [1280, 720], [1024, 768], [1000, 581], [844, 390], [820, 1180], [390, 844], [375, 667], [320, 568]]) {
+    await page.setViewportSize({ width, height });
+    for (const id of ["photography", "cinema", "journal", "laboratory", "profile"]) {
+      await page.locator("#" + id).evaluate(el => el.scrollIntoView({ behavior: "instant" }));
+      await page.locator("#" + id + " [data-stage]:not([data-busy])").waitFor();
+      const crowded = await page.evaluate(id => {
+        const box = el => {
+          if (/^(A|BUTTON|IMG)$/.test(el.tagName)) return el.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          return range.getBoundingClientRect();
+        };
+        const tools = [...document.querySelectorAll(".bg-control-floating > button, .author-menu-floating > button, nav[aria-label=首页展区]")]
+          .map(el => el.getBoundingClientRect()).filter(rect => rect.width);
+        return [...document.querySelectorAll("#" + id + " :is(a, button, h2, h3, p, strong)")]
+          .filter(el => !el.closest("[data-scene], dialog, noscript") && el.checkVisibility({ visibilityProperty: true }))
+          .filter(el => {
+            const a = box(el);
+            return a.width && a.bottom > 0 && a.top < innerHeight &&
+              tools.some(b => Math.max(b.left - a.right, a.left - b.right, b.top - a.bottom, a.top - b.bottom) < 10);
+          }).map(el => el.getAttribute("aria-label") ?? el.textContent.trim());
+      }, id);
+      assert.deepEqual(crowded, [], id + " keeps clear of the floating tools at " + width + "×" + height);
+      if (width === 1512) await page.screenshot({ path: path.join(fixture.output, engine + "-tools-" + id + ".png") });
+    }
+  }
+  // The arrows sit in the middle of their buttons, and the row on the tools' line.
+  await page.setViewportSize({ width: 1512, height: 860 });
+  await page.locator("#journal").evaluate(el => el.scrollIntoView({ behavior: "instant" }));
+  const row = await page.locator("#journal [aria-label=上一篇文章], #journal [aria-label=下一篇文章]").evaluateAll(buttons => buttons.map(button => {
+    const middle = rect => [rect.left + rect.width / 2, rect.top + rect.height / 2];
+    const [x, y] = middle(button.getBoundingClientRect()), [cx, cy] = middle(button.querySelector("path").getBoundingClientRect());
+    const tool = middle(document.querySelector(".bg-control-floating > button").getBoundingClientRect());
+    return { x: Math.abs(x - cx), y: Math.abs(y - cy), line: Math.abs(y - tool[1]) };
+  }));
+  assert.ok(row.every(({ x, y, line }) => x < 1 && y < .6 && line < .6), "arrows are centred, in line with the tools " + JSON.stringify(row));
+  await context.close();
+}
+
 async function main() {
-  const fixture = await startFixture({ name: "home-exhibition", cmsPort: 18241, apiPort: 18242, webPort: 13241 });
+  // HOME_ENGINE=firefox or webkit checks one engine, on ports of its own, so that
+  // both can run side by side.
+  const only = process.env.HOME_ENGINE;
+  const offset = only === "webkit" ? 10 : 0;
+  const fixture = await startFixture({ name: "home-exhibition" + (only ? "-" + only : ""),
+    cmsPort: 18241 + offset, apiPort: 18242 + offset, webPort: 13241 + offset });
   const preview = http.createServer((req, res) => {
     res.writeHead(200, { "Content-Type": "text/html;charset=utf-8" });
     res.end(`<!doctype html><body style="margin:0;background:#101827;color:white;font:54px system-ui">
@@ -1126,7 +1270,7 @@ async function main() {
       data.video_masters.push({ id: i + 20, project_id: i + 4, type: "sdr", hls_url: "/media/mock/playlist.m3u8",
         verification_status: "ready", resolution_height: 1080 });
     }
-    for (const engine of [firefox, webkit]) {
+    for (const engine of [firefox, webkit].filter(engine => !only || engine.name() === only)) {
       const browser = await engine.launch({ headless: true });
       const page = await browser.newPage({ viewport: { width: 1280, height: 850 }, hasTouch: true });
       const errors = [];
@@ -1172,7 +1316,7 @@ async function main() {
         const landed = id => page.waitForFunction(id => {
           const room = document.getElementById(id);
           return room && Math.abs(room.getBoundingClientRect().top - parseFloat(getComputedStyle(room).scrollMarginTop)) < 2 &&
-            !room.querySelector("[data-stage]").inert;
+            !room.querySelector("[data-stage]").matches("[data-busy], [inert]");
         }, id);
         assert.ok(await page.locator("[data-exhibition] > section").evaluateAll(rooms =>
           rooms.every(room => parseFloat(getComputedStyle(room).scrollMarginTop) < 0)), "Each room has an entrance");
@@ -1256,7 +1400,9 @@ async function main() {
         }
         await at("photography", .34);
         assert.ok(await page.locator('[data-cut="photography"]:visible').evaluate(layer => getComputedStyle(layer).pointerEvents === "none"));
-        assert.equal(await page.locator("#photography [data-stage]").evaluate(stage => stage.inert), true);
+        assert.equal(await page.locator("#photography [data-stage]").evaluate(stage => getComputedStyle(stage).pointerEvents), "none");
+        await page.keyboard.press("Tab");
+        assert.equal(await page.locator("#photography [data-stage]").evaluate(stage => stage.inert), true, "the keyboard finds nothing in a moving room");
         const screen = page.locator('#cinema [data-scene] a[aria-label^=观看]');
         await at("laboratory", .61);
         await screenshot("standby");
@@ -1273,6 +1419,7 @@ async function main() {
         assert.equal(await navigation.locator("[aria-current]").getAttribute("aria-label"), "视频");
         assert.equal(await page.locator("[data-cut]:visible").count(), 0);
         await checkSnap(page);
+        const glided = await checkGlide(page);
         // The stage can share its section with editing controls. Their native
         // arrow keys must keep working without advancing the playlist.
         await page.locator("#cinema header").evaluate(header => {
@@ -1358,7 +1505,7 @@ async function main() {
         await page.waitForTimeout(350);
         assert.equal(await page.locator("[data-bench]").getAttribute("data-index"), "0", "scroll inside the hold preserves the work");
         await visit("profile");
-        assert.equal(await page.locator("#laboratory iframe").count(), 0);
+        await page.locator("#laboratory iframe").waitFor({ state: "detached" });
         assert.ok(!requests.some(url => /playcanvas|home-optics|lens\.glb/i.test(url)));
         await screenshot("profile");
         await page.getByRole("link", { name: "回到顶部", exact: true }).click();
@@ -1533,6 +1680,23 @@ async function main() {
         await page.locator('[data-bench] [data-preview-state="unverified"]').waitFor();
         await screenshot("fallback");
         await page.unroute("**/home/lab/monitor.glb");
+        // One of two lamps can fail to arrive. The other keeps the film and the projector.
+        for (const lost of ["beam", "house"]) {
+          await page.route("**/home/cinema/" + lost + "-projector-*", route => route.abort());
+          await page.goto(fixture.url, { waitUntil: "networkidle" });
+          await visit("cinema");
+          const other = lost === "beam" ? "house" : "beam";
+          await page.locator(`#cinema [data-state="${other}"][data-ready]`).waitFor({ state: "attached" });
+          assert.equal(await page.locator(`#cinema [data-state="${lost}"][data-ready]`).count(), 0);
+          const shown = await page.locator("#cinema [data-scene]").evaluate((scene, other) => {
+            const seen = el => { const { visibility, opacity } = getComputedStyle(el); return visibility === "visible" && Number(opacity) > .99; };
+            return { projector: seen(scene.querySelector(`[data-state="${other}"] > picture:last-child img`)),
+              film: [...scene.querySelectorAll('[data-state] ~ [aria-hidden="true"] > div img')].some(seen) };
+          }, other);
+          assert.deepEqual(shown, { projector: true, film: true }, "the screening room without its " + lost + " plate");
+          await screenshot("without-" + lost);
+          await page.unroute("**/home/cinema/" + lost + "-projector-*");
+        }
         // Last document only: emulate browsers without WebGL2, leaving 2D
         // canvas available for the print, reel and ambient-colour paths.
         await page.addInitScript(() => {
@@ -1579,7 +1743,8 @@ async function main() {
         assert.ok(await page.locator("#profile [data-stage] > div").evaluate(el => getComputedStyle(el).clipPath.startsWith("polygon")));
         await screenshot("no-webgl-portal");
         assert.deepEqual(errors, []);
-        report.push({ engine: engine.name(), idle });
+        await checkTools(browser, fixture, engine.name());
+        report.push({ engine: engine.name(), idle, glided });
         console.log("PASS", engine.name());
       } catch (error) {
         console.error(errors, await page.evaluate(() => ({

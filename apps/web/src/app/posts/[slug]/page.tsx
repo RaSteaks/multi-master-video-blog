@@ -15,6 +15,7 @@ import { ArticleToc } from "@/components/ArticleToc";
 import readingStyles from "@/components/ArticleReading.module.css";
 import { BackLink } from "@/components/BackLink";
 import { MarkdownPre } from "@/components/MarkdownPre";
+import { PageBackground, PageChrome } from "@/components/PageChrome";
 import { ArticleViews } from "@/components/AnalyticsTracker";
 import { readingMinutes } from "@/lib/reading-time";
 import { chineseDateParts, updateShowsYear } from "@/lib/article-date";
@@ -87,13 +88,9 @@ export default async function PostPage({ params }: PostPageProps) {
 
   return (
     <>
-      {bgImageUrl ? (
-        <div
-          className="site-bg"
-          style={{ backgroundImage: `url(${bgImageUrl})`, "--site-bg-blur": "14px" } as React.CSSProperties}
-          aria-hidden="true"
-        />
-      ) : null}
+      {bgImageUrl ? <PageBackground url={bgImageUrl} /> : null}
+      {/* The header keeps to the reading card, which grows on a wide display (see .post-reading.shell). */}
+      <PageChrome css={`@media screen and (min-width: 1440px) { body .site-header.site-header { padding-inline: max(48px, calc((100% - ${hasToc ? 1480 : 1360}px) / 2)); } }`} />
       <ArticleReader key={post.id} articleKey={String(post.id)} languages={Object.keys(languageMinutes)} className={readingStyles.scope}>
         {/* The header overlays the shell's stacking context. Keep fixed chapter ticks
             and the progress line outside that shell so they can receive pointer input. */}

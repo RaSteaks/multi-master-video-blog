@@ -122,7 +122,30 @@ export async function mountMonitor(canvas: HTMLCanvasElement, signal: AbortSigna
     gl.deleteProgram(gpu.shader);
   }, { once: true });
 
-  return (frame: MonitorFrame, image: HTMLImageElement) => {
+  // Decoding a plate and uploading it takes longer than a frame. Do both while
+  // the page is at rest, the decoding on another thread, and then draw once so
+  // that the shaders are compiled too.
+  let pending = "";
+  async function prime(frame: MonitorFrame, image: HTMLImageElement) {
+    const url = image.currentSrc;
+    if (gpu.url === url || pending === url) return;
+    pending = url;
+    try {
+      const file = await fetch(url, { signal, cache: "force-cache" });
+      const plate = await createImageBitmap(await file.blob(), { premultiplyAlpha: "premultiply", colorSpaceConversion: "none" });
+      // The trip may have begun meanwhile. Then it has uploaded the plate, and
+      // drawing the resting view now would show for a frame.
+      if (!signal.aborted && !gl.isContextLost() && image.currentSrc === url && gpu.url !== url) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, plate);
+        gpu.url = url;
+        draw(frame, image);
+      }
+      plate.close();
+    } catch { /* The first frame of the trip uploads the plate itself. */
+    } finally { pending = ""; }
+  }
+
+  function draw(frame: MonitorFrame, image: HTMLImageElement) {
     if (gl.isContextLost()) return;
     const { width, height } = frame;
     const limit = width < 800 ? 1.4e6 : 2.6e6;
@@ -155,5 +178,8 @@ export async function mountMonitor(canvas: HTMLCanvasElement, signal: AbortSigna
     }
     gl.disableVertexAttribArray(0);
     gl.disable(gl.DEPTH_TEST);
-  };
+  }
+  return { draw, prime };
 }
+
+export type MonitorRenderer = NonNullable<Awaited<ReturnType<typeof mountMonitor>>>;

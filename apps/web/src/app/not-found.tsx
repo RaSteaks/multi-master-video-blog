@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { PageChrome } from "@/components/PageChrome";
 import { siteConfig } from "@/lib/site-config";
 
 export const metadata: Metadata = {
@@ -23,6 +24,8 @@ export default function NotFound() {
         <Link href="/project">实验室</Link>
         <Link href="/">首页</Link>
       </nav>
+      {/* Page tools act on an article, video or album; a status page has none of those. */}
+      <PageChrome css=".create-menu { display: none; }" />
     </main>
   );
 }

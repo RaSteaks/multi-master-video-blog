@@ -35,6 +35,10 @@ async function checkGitHubContributions(page, browser, fixture) {
   assert.equal(await days.count(), 365);
   assert.equal(await calendar.getByRole("link", { name: /RaSteaks/ }).getAttribute("href"), "https://github.com/RaSteaks");
   const desktop = await checkPlacement(page);
+  assert.ok(await page.locator(".home-action-row").evaluate(row => {
+    const card = document.querySelector(".profile-hub").getBoundingClientRect(), links = [...row.children].map(a => a.getBoundingClientRect());
+    return Math.abs(links[0].left - card.left) < 1 && Math.abs(links.at(-1).right - card.right) < 1;
+  }), "The desktop dock keeps to both edges of the profile card.");
   assert.ok(desktop.height <= 135 && desktop.profileGap <= 45 && desktop.dockGap <= 24,
     `The full year fits the compact space immediately above the desktop dock: ${JSON.stringify(desktop)}`);
   const box = await calendar.boundingBox(), firstDay = await days.first().boundingBox(), lastDay = await days.last().boundingBox();
@@ -145,7 +149,10 @@ async function main() {
     assert.equal(await page.locator("#laboratory [data-stage]").evaluate(stage => stage.inert), true,
       "Offscreen rooms do not accept keyboard input.");
     assert.equal(await page.locator('#laboratory picture').count(), 0, "The lab does not preload on the home screen.");
-    assert.equal(await page.locator("[data-exhibition] [data-stage]:visible").count(), 0,
+    // The gallery is made ready ahead of the first scroll, clipped to its own section.
+    assert.ok(await page.locator("[data-exhibition] > section").evaluateAll(rooms => rooms.every(room =>
+      getComputedStyle(room.querySelector("[data-stage]")).visibility === "hidden" ||
+      (getComputedStyle(room).overflow === "clip" && room.getBoundingClientRect().top >= innerHeight - 1))),
       "The pinned exhibition stays behind the profile and contact strip before scrolling.");
     assert.equal(await page.locator('#journal [data-paper] a[aria-current="true"]').getAttribute("href"), "/posts/fixture-post");
     assert.equal(await page.locator("#cinema button").count(), 0, "A single film has no switching controls.");

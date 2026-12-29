@@ -6,6 +6,7 @@ import { ArticleViews } from "@/components/AnalyticsTracker";
 import { assetIdsFromMarkdown, assetUrl, getAssetDimensions, getPost, shouldTrackPost } from "@/lib/directus";
 import { markdownImageComponent } from "@/components/MarkdownImage";
 import { MarkdownTable } from "@/components/MarkdownTable";
+import { PageBackground } from "@/components/PageChrome";
 import { siteConfig } from "@/lib/site-config";
 
 export const dynamic = "force-dynamic";
@@ -56,13 +57,7 @@ export default async function AboutPage() {
     return (
       <>
         <ArticleViews key={cmsPost.id} id={cmsPost.id} track={shouldTrackPost(cmsPost)} />
-        {bgImageUrl ? (
-          <div
-            className="site-bg"
-            style={{ backgroundImage: `url(${bgImageUrl})`, "--site-bg-blur": "14px" } as React.CSSProperties}
-            aria-hidden="true"
-          />
-        ) : null}
+        {bgImageUrl ? <PageBackground url={bgImageUrl} /> : null}
         <main className="shell article-shell about-shell">
           <div className="content-glass">
             <header className="page-header about-header">

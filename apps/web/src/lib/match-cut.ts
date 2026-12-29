@@ -9,6 +9,12 @@ function geometric(a: number, b: number, t: number) {
   return a * Math.pow(b / a, t);
 }
 
+// The camera answers the first pixels of scrolling, and slows to a halt on the
+// work, where the rooms dissolve. The way back out is the same, reversed.
+function approach(x: number) {
+  return x * x * (3 - 2 * x) + .4 * x * (1 - x) ** 2;
+}
+
 export function matchCut(from: Aperture, to: Aperture, viewport: Size, t: number): Aperture {
   const a = from.width / from.height, b = to.width / to.height;
   const middle = {
@@ -17,7 +23,7 @@ export function matchCut(from: Aperture, to: Aperture, viewport: Size, t: number
   };
   const start = t < .5 ? from : middle;
   const end = t < .5 ? middle : to;
-  const p = t < .5 ? fade(t, 0, .5) : fade(t, .5, 1);
+  const p = t < .5 ? approach(2 * t) : 1 - approach(2 - 2 * t);
   const height = geometric(start.height, end.height, p);
   // Change the crop only while both rooms dissolve. Elsewhere all four
   // edges stay registered with a uniformly magnified physical opening.

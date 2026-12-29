@@ -197,13 +197,6 @@ html[data-bg-mode="image"] .liquid-bg {
   display: none;
 }
 
-/* A page that ships its own background image (post/about backgroundimage)
-   outranks the liquid layer — otherwise the opaque liquid hides it.
-   Explicit liquid mode still wins. */
-html:not([data-bg-mode="liquid"]) body:has(.page-transition .site-bg) > .liquid-bg {
-  display: none;
-}
-
 /* The liquid layer sits behind everything, like .site-bg */
 body > .liquid-bg {
   z-index: -1;
@@ -2152,11 +2145,6 @@ h3 {
   font-size: 0.95em;
 }
 
-/* Page tools act on an article, video or album; a status page has none of those. */
-body:has(main[data-route-status]) .create-menu {
-  display: none;
-}
-
 /* ==========================================================================
    Skeleton (route loading)
    ========================================================================== */
@@ -2395,7 +2383,10 @@ body:has(main[data-route-status]) .create-menu {
   scale: 0.92;
 }
 
-/* ---- Home: floating bottom-right variant (header is hidden there) ---- */
+/* ---- Home: floating bottom-right variant (header is hidden there) ----
+   The author's menu sits beside it (.author-menu-floating). Home runs from a black
+   backdrop to a sunlit room, so both carry the same smoked glass, on which their
+   icons stay readable everywhere. */
 .bg-control-floating {
   position: fixed;
   right: max(20px, env(safe-area-inset-right));
@@ -2403,25 +2394,26 @@ body:has(main[data-route-status]) .create-menu {
   z-index: 60;
 }
 
-.bg-control-floating .bg-control-toggle {
+:is(.bg-control-floating, .author-menu-floating) .bg-control-toggle {
   width: 44px;
   height: 44px;
-  border: 1px solid rgb(var(--white-rgb) / 0.13);
-  background: rgb(var(--white-rgb) / 0.07);
-  -webkit-backdrop-filter: blur(24px) saturate(170%);
-  backdrop-filter: blur(24px) saturate(170%);
-  color: var(--text-secondary);
-  box-shadow:
-    inset 0 1px 0 rgb(var(--white-rgb) / 0.12),
-    0 6px 20px rgba(0, 0, 0, 0.35);
+  border: 1px solid rgb(var(--white-rgb) / 0.17);
+  background: rgb(22 26 30 / 0.72);
+  -webkit-backdrop-filter: blur(14px) saturate(140%);
+  backdrop-filter: blur(14px) saturate(140%);
+  color: var(--text);
+  box-shadow: 0 4px 14px rgb(0 0 0 / 0.26);
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .bg-control-floating .bg-control-toggle:hover {
-    color: var(--text);
-    border-color: rgb(var(--white-rgb) / 0.22);
-    background: rgb(var(--white-rgb) / 0.11);
+  :is(.bg-control-floating, .author-menu-floating) .bg-control-toggle:hover {
+    border-color: rgb(var(--white-rgb) / 0.3);
+    background: rgb(40 46 53 / 0.84);
   }
+}
+
+.author-menu-floating .bg-control-toggle[aria-expanded="true"] {
+  border-color: rgb(var(--white-rgb) / 0.42);
 }
 
 .bg-control-floating .bg-control-toggle.active {
@@ -6996,14 +6988,13 @@ body:has(main[data-route-status]) .create-menu {
     position: relative;
     z-index: 2;
     display: grid;
-    grid-area: 4 / 1 / 5 / -1;
-    width: max-content;
-    max-width: 100%;
+    /* As wide as the card and the calendar above it, on the same two edges. */
+    grid-area: 4 / 2;
+    width: 100%;
     margin-top: var(--dock-gap);
-    grid-template-columns: repeat(3, 140px);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     align-items: center;
-    justify-content: center;
-    gap: clamp(10px, 1.25vw, 18px);
+    gap: 12px;
   }
 
   .home-action-row > .home-free-widget {
@@ -11218,7 +11209,7 @@ select:not([multiple], [size]) {
 .author-menu { position: relative; }
 /* The header creates a backdrop root; a solid token surface also keeps home text from bleeding through. */
 .author-menu .action-menu-panel { background: var(--surface-strong); max-width: calc(100vw - 40px); max-height: calc(100dvh - 100px); overflow-y: auto; }
-.author-menu-floating { position: fixed; right: calc(max(20px, env(safe-area-inset-right)) + 54px); bottom: max(22px, env(safe-area-inset-bottom)); z-index: 60; }
+.author-menu-floating { position: fixed; right: calc(max(20px, env(safe-area-inset-right)) + 54px); bottom: max(20px, env(safe-area-inset-bottom)); z-index: 60; }
 .author-menu .bg-control-toggle { position: relative; }
 .author-task-dot { position: absolute; right: 5px; top: 5px; width: 6px; height: 6px; border-radius: 50%; background: var(--text-secondary); }
 .author-task-dot[data-state="completed"] { background: var(--success); }
@@ -12139,13 +12130,7 @@ html[data-portfolio="showing"] .orbital-home { opacity: 0; }
     width: min(1480px, calc(100% - 96px));
     max-width: none;
   }
-  body:has(.post-reading) .site-header {
-    padding-inline: max(48px, calc((100% - 1480px) / 2));
-  }
   .post-reading:not(.article-shell-with-toc) { max-width: 1360px; }
-  body:has(.post-reading:not(.article-shell-with-toc)) .site-header {
-    padding-inline: max(48px, calc((100% - 1360px) / 2));
-  }
   .post-reading .markdown-body [data-pair-layout],
   .post-reading .markdown-body [data-image-row] {
     display: grid;
