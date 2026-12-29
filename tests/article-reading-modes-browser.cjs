@@ -17,6 +17,22 @@ const report = { checks: [], engines: {}, errors: [] };
 const ok = name => { report.checks.push(name); console.log("ok - " + name); };
 const role = page => page.locator("[data-reading-languages]").getAttribute("data-reading-mode");
 
+async function verifyHeadingColumns(article, asIs = false) {
+  // The manuscript puts Chinese first in the heading, but English first in the prose.
+  const heading = article.locator('h2 [data-pair-layout="heading"]').first();
+  const prose = article.locator('[data-pair-layout="blocks"]').first();
+  const slash = await heading.locator("[data-pair-separator]").boundingBox();
+  assert.ok(slash);
+  for (const [lang, text] of [["en", "Returning to the shore"], ["zh", "再次回到岸边"]]) {
+    const title = await heading.getByText(text, {exact:true}).boundingBox();
+    const paragraph = await prose.locator(`:scope > [lang|="${lang}"]`).boundingBox();
+    assert.ok(title && paragraph && Math.abs(title.y - slash.y) < 2);
+    assert.equal(paragraph.x < slash.x, lang === "en", "the English prose stays on the left");
+    assert.equal(title.x < slash.x, asIs ? lang === "zh" : paragraph.x < slash.x,
+      `${lang} heading in ${asIs ? "source" : "prose"} order (heading ${title.x}, prose ${paragraph.x}, slash ${slash.x})`);
+  }
+}
+
 async function verifyPost(browser, engine, base, width, screenshots) {
   const ctx = await browser.newContext({ viewport: {width, height: width === 390 ? 844 : 980}, reducedMotion: "reduce" });
   try {
@@ -61,6 +77,7 @@ async function verifyPost(browser, engine, base, width, screenshots) {
         const text = await link.innerText();
         assert.equal(text.includes("再次回到岸边"), mode !== "original");
         assert.equal(text.includes("Returning to the shore"), mode !== "translation");
+        if (mode === "both") await verifyHeadingColumns(page.locator("article.markdown-body"));
       }
       if (screenshots) {
         await page.evaluate(() => scrollTo({top:0,behavior:"instant"}));
@@ -302,6 +319,7 @@ async function verifyEditor(browser, fixture) {
       }, enabled);
       assert.equal(await preview.locator(".reading-language").count(), enabled ? 0 : 1);
       assert.equal(await preview.locator("details[data-reading-fold]").count(), enabled ? 0 : 1);
+      await verifyHeadingColumns(preview.locator(".markdown-flow"), enabled);
       await cb.scrollIntoViewIfNeeded();
       await page.getByRole("region",{name:"Markdown 正文",exact:true}).screenshot({ path: path.join(output, "write-as-is-" + (enabled ? "on" : "off") + ".png") });
     }

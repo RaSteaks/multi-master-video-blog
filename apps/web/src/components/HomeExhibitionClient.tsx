@@ -9,6 +9,10 @@ import { HOME_LIMITS } from "../../../../shared/home-curation.cjs";
 import type { ContactFrame } from "@/lib/contact-sheet";
 import { cssRgb, reflectedSrgb } from "@/lib/color-math";
 import { paperPose } from "@/lib/match-cut";
+import {
+  HOVER_NEXT, PAPER_STAGGER_MS, PAPER_SWAP_MS, PAPER_SWITCH_MS, PAPER_YIELD_MS,
+  hoverPhase, paperLayers, paperMotionStyle, type HoverPhase, type Quad,
+} from "@/lib/paper-motion";
 import { portfolioImage } from "@/lib/home-portfolio";
 import { readPortfolioFeed } from "@/lib/portfolio-playback";
 import scenes from "../../public/home/scenes.json";
@@ -447,7 +451,102 @@ function useRaisedPaper(desk: RefObject<HTMLElement | null>, front: number) {
         parked.current = paperAt(rest.current);
         rest.current = null;
         raise(paperAt(pointer.current));
-      }, 750);
+      }, PAPER_SWITCH_MS);
+    },
+  };
+}
+
+type Pose = ReturnType<typeof paperPose>;
+
+// A resting sheet's offset from the centre of the desk. In the pile, the
+// rear sheets keep a whole touch target clear on short, landscape viewports.
+function paperTransform(p: Pose, i: number, stacked: boolean) {
+  if (!p.angle) return "none";
+  const offset = p.x * 100 + "%";
+  if (!stacked || Math.abs(p.x) < .1) return `translate(${offset}, ${p.y * 100}%) rotate(${p.angle}deg)`;
+  const edge = Math.ceil(i / 2) * 50;
+  const x = p.x > 0 ? `max(${edge}px, ${offset})` : `min(-${edge}px, ${offset})`;
+  return `translate(${x}, ${p.y * 100}%) rotate(${p.angle}deg)`;
+}
+
+function paperOutline(paper: HTMLElement, matrix: DOMMatrix): Quad {
+  const w = paper.offsetWidth / 2, h = paper.offsetHeight / 2;
+  return [[-w, -h], [w, -h], [w, h], [-w, h]].map(([x, y]) => {
+    const point = matrix.transformPoint({ x, y });
+    return { x: paper.offsetLeft + w + point.x, y: paper.offsetTop + h + point.y };
+  });
+}
+
+// The outline of a sheet as it is drawn now, mid-transition or lifted too.
+function paperQuad(paper: HTMLElement): Quad {
+  const sheet = paper.firstElementChild as HTMLElement;
+  return paperOutline(paper, new DOMMatrix(getComputedStyle(paper).transform)
+    .multiply(new DOMMatrix(getComputedStyle(sheet).transform)));
+}
+
+// The outline it will have once it has landed in a pose.
+function landedQuad(paper: HTMLElement, p: Pose, i: number, stacked: boolean): Quad {
+  const w = paper.offsetWidth, h = paper.offsetHeight;
+  let x = p.x * w;
+  if (stacked && p.angle && Math.abs(p.x) >= .1) {
+    const edge = Math.ceil(i / 2) * 50;
+    x = p.x > 0 ? Math.max(edge, x) : Math.min(-edge, x);
+  }
+  return paperOutline(paper, p.angle ? new DOMMatrix().translate(x, p.y * h).rotate(p.angle) : new DOMMatrix());
+}
+
+// One change of newspaper. Until the chosen sheet passes over the pile the
+// sheets are stacked `before`, then `after` until they land. `lift` is the
+// sheet held up off the desk, `carry` the one that ends on top.
+type Shuffle = {
+  phase: "lift" | "carry"; before: number[]; after: number[];
+  lift: number | null; pull: number; carry: number; delays: number[] | null;
+};
+
+// The sheet under the pointer, in hover phases. A rear sheet comes over the
+// pile only once it is pulled clear of it, and goes back under the same way.
+// Each phase is a transition from wherever the sheet is, so moving quickly
+// between sheets, or back again, never makes one jump.
+function useHoverLift(target: number | null) {
+  const phases = useRef(new Map<number, HoverPhase>());
+  const timers = useRef(new Map<number, number>());
+  const pointed = useRef<number | null>(null);
+  const [view, setView] = useState<ReadonlyMap<number, HoverPhase>>(() => new Map());
+
+  function put(i: number, phase: HoverPhase | null) {
+    clearTimeout(timers.current.get(i));
+    timers.current.delete(i);
+    if (phase) phases.current.set(i, phase);
+    else phases.current.delete(i);
+    // One sheet over the pile: the one leaving goes under as this one comes up.
+    if (phase === "up") for (const [k, p] of phases.current) if (k !== i && p === "away") put(k, "down");
+    const next = phase && HOVER_NEXT[phase];
+    if (next) timers.current.set(i, window.setTimeout(() => put(i, next[1]), next[0]));
+    setView(new Map(phases.current));
+  }
+  const point = useEffectEvent((target: number | null) => {
+    const from = pointed.current;
+    pointed.current = target;
+    if (from === target) return;
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    for (const [i, on] of [[from, false], [target, true]] as const) {
+      if (i === null) continue;
+      const next = hoverPhase(phases.current.get(i), on, reduced);
+      if (next !== undefined) put(i, next);
+    }
+  });
+  useLayoutEffect(() => point(target), [target]);
+  useEffect(() => () => timers.current.forEach(clearTimeout), []);
+
+  return {
+    phase: (i: number) => view.get(i),
+    // A choice takes over from hovering: its own lift starts where this one is.
+    reset() {
+      timers.current.forEach(clearTimeout);
+      timers.current.clear();
+      phases.current.clear();
+      pointed.current = null;
+      setView(new Map());
     },
   };
 }
@@ -455,11 +554,14 @@ function useRaisedPaper(desk: RefObject<HTMLElement | null>, front: number) {
 export function ReadingDesk({ posts }: { posts: Issue[] }) {
   const desk = useRef<HTMLDivElement>(null);
   const [choice, setChoice] = useState<string | null>(null);
+  const [shuffle, setShuffle] = useState<Shuffle | null>(null);
+  const shuffling = useRef<{ since: number; timers: number[] }>({ since: -Infinity, timers: [] });
   const focusPaper = useRef(false);
   const index = Math.max(0, posts.findIndex(post => post.href === choice));
   const selected = posts.length === 1 || posts[index]?.href === choice ? index : null;
   const current = posts[index];
   const { raised, lower, settle } = useRaisedPaper(desk, index);
+  const hover = useHoverLift(raised);
 
   useLayoutEffect(() => {
     const saved = history.state?.homeExhibit;
@@ -467,9 +569,56 @@ export function ReadingDesk({ posts }: { posts: Issue[] }) {
       setChoice(saved.href);
     }
   }, [posts]);
+  useEffect(() => () => shuffling.current.timers.forEach(clearTimeout), []);
+
+  // Pick the chosen newspaper up, carry it over the pile and lay it down on
+  // top. The rest stay on the desk and slide aside, the inner ones first.
+  function shuffleTo(next: number | null) {
+    const papers = [...desk.current?.querySelectorAll<HTMLElement>(":scope > [data-paper]") ?? []];
+    const run = shuffling.current;
+    run.timers.forEach(clearTimeout);
+    run.timers = [];
+    if (posts.length < 2 || papers.length !== posts.length || desk.current?.closest("[inert]") ||
+      matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      setShuffle(null);
+      return;
+    }
+    const count = posts.length;
+    const portrait = matchMedia("(orientation: portrait)").matches;
+    const after = (i: number) => paperPose(count, i, next, portrait);
+    const chosen = next ?? 0;
+    const side = Math.sign(paperPose(count, chosen, selected, false).x);
+    const { before, after: carried } = paperLayers(
+      papers.map(paper => Number(getComputedStyle(paper).zIndex) || 0),
+      papers.map((_, i) => 2 * after(i).order),
+      papers.map(paperQuad),
+      papers.map((paper, i) => landedQuad(paper, after(i), i, next === null)),
+      chosen);
+    // Interrupted sheets carry on from where they are, without waiting.
+    const resting = performance.now() - run.since > PAPER_SWITCH_MS;
+    run.since = performance.now();
+    const delays = resting ? papers.map((_, i) => {
+      if (i === chosen) return 0;
+      // Clear the way first when the old front goes where the new one comes from.
+      if (i === index) return side && Math.sign(after(i).x) === side ? PAPER_YIELD_MS : 0;
+      return PAPER_STAGGER_MS * Math.max(0, count - after(i).order - 1);
+    }) : null;
+    // A sheet already over the pile is lifted in place; it need not come out.
+    setShuffle({
+      phase: "lift", before, after: carried,
+      lift: chosen === index ? null : chosen, pull: hover.phase(chosen) === "up" ? 0 : side, carry: chosen, delays,
+    });
+    run.timers = [
+      window.setTimeout(() => setShuffle(s => s && { ...s, phase: "carry", lift: null, delays: null }), PAPER_SWAP_MS),
+      window.setTimeout(() => setShuffle(null), PAPER_SWITCH_MS),
+    ];
+  }
 
   function choose(next: number | null) {
+    const target = next ?? (posts.length === 1 ? 0 : null);
     focusPaper.current = true;
+    if (target !== selected) shuffleTo(target);
+    hover.reset();
     settle();
     setChoice(next === null ? null : posts[next].href);
   }
@@ -486,28 +635,27 @@ export function ReadingDesk({ posts }: { posts: Issue[] }) {
 
   return <>
     <ExhibitionScene room="journal">
-      <div ref={desk} className={styles.desk} style={anchor(scenes.journal.anchors.paper)}
+      <div ref={desk} className={styles.desk} style={{ ...anchor(scenes.journal.anchors.paper), ...paperMotionStyle }}
         data-desk={selected === null ? "stack" : "fan"}
         onDragStart={event => event.preventDefault()} {...gestures} onPointerLeave={lower}
         onFocus={event => { if (event.target.matches(":focus-visible")) lower(); }}>
         {posts.map((post, i) => {
           const pose = paperPose(posts.length, i, selected, false);
           const mobile = paperPose(posts.length, i, selected, true);
-          function transform(p: typeof pose) {
-            if (!p.angle) return "none";
-            const offset = p.x * 100 + "%";
-            if (selected !== null || Math.abs(p.x) < .1) return `translate(${offset}, ${p.y * 100}%) rotate(${p.angle}deg)`;
-            // Preserve a whole touch target on short, landscape viewports.
-            const edge = Math.ceil(i / 2) * 50;
-            const x = p.x > 0 ? `max(${edge}px, ${offset})` : `min(-${edge}px, ${offset})`;
-            return `translate(${x}, ${p.y * 100}%) rotate(${p.angle}deg)`;
-          }
+          const stacked = selected === null;
           const active = selected === i;
+          const lifted = shuffle?.lift === i;
           // The outer box stays put while its sheet slides aside, so it takes
           // the click (the button's own, from a keyboard, bubbles here too).
           return <article key={post.href} onClick={active ? undefined : () => choose(i)} className={styles.paper} data-paper={i} data-selected={active} data-front={index === i} data-right={pose.x > 0}
-            data-raised={raised === i || undefined}
-            style={{ "--pose": transform(pose), "--mobile-pose": transform(mobile), "--order": pose.order } as CSSProperties}>
+            data-raised={raised === i || undefined} data-hover={hover.phase(i)} data-shuffle={shuffle ? true : undefined}
+            data-lift={lifted || undefined} data-carry={shuffle?.carry === i || undefined}
+            style={{
+              "--pose": paperTransform(pose, i, stacked), "--mobile-pose": paperTransform(mobile, i, stacked),
+              "--z": shuffle ? shuffle[shuffle.phase === "lift" ? "before" : "after"][i] : 2 * pose.order,
+              "--delay": shuffle?.delays ? shuffle.delays[i] + "ms" : undefined,
+              "--pull": shuffle?.lift === i ? shuffle.pull * 12 + "%" : undefined,
+            } as CSSProperties}>
             <div className={styles.sheet}>
               <div className={styles.print} data-illustrated={Boolean(post.cover)}>
                 <div className={styles.dateline}><time>{post.date}</time><span>约 {post.minutes} 分钟</span></div>

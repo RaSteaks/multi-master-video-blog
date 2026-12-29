@@ -467,8 +467,9 @@ async function checkRaise(page, screenshot) {
   const desk = page.locator("[data-desk]");
   const raised = desk.locator("[data-raised]");
   const settle = async () => {
-    // A sheet that rises as the others land replaces their animations.
-    await page.waitForTimeout(800);
+    // A sheet that rises as the others land replaces their animations. Hover
+    // waits until a change of newspaper has landed (PAPER_SWITCH_MS, 1.3 s).
+    await page.waitForTimeout(1400);
     await page.waitForFunction(el => el.getAnimations({ subtree: true }).every(a => a.playState !== "running"),
       await desk.elementHandle());
   };
@@ -604,6 +605,118 @@ async function checkRaise(page, screenshot) {
   assert.equal(await desk.getAttribute("data-desk"), "stack");
 }
 
+// Watch every frame of a change of newspaper on a grid over the desk. Only the
+// chosen sheet may go over another one that stays in view, and a sheet that
+// is already raised is never set down before it is carried to the front.
+async function checkShuffle(page, name, act) {
+  const record = page.evaluate(() => new Promise(resolve => {
+    const desk = document.querySelector("[data-desk]");
+    const papers = [...desk.querySelectorAll("[data-paper]")];
+    const boxes = papers.map(paper => paper.getBoundingClientRect());
+    const left = Math.min(...boxes.map(b => b.left)) - 60, right = Math.max(...boxes.map(b => b.right)) + 60;
+    const top = Math.min(...boxes.map(b => b.top)) - 60, bottom = Math.max(...boxes.map(b => b.bottom)) + 60;
+    const points = [];
+    for (let i = 0; i < 16; i++) for (let j = 0; j < 10; j++) {
+      points.push([left + (right - left) * (i + .5) / 16, top + (bottom - top) * (j + .5) / 10]);
+    }
+    const frames = [], start = performance.now();
+    (function tick() {
+      frames.push({
+        t: Math.round(performance.now() - start),
+        scales: papers.map(paper => new DOMMatrix(getComputedStyle(paper.firstElementChild).transform).a),
+        stacks: points.map(([x, y]) => x < 0 || y < 0 || x >= innerWidth || y >= innerHeight ? [] :
+          [...new Set(document.elementsFromPoint(x, y).map(el => el.closest("[data-paper]"))
+            .filter(paper => paper && desk.contains(paper)).map(paper => Number(paper.dataset.paper)))]),
+      });
+      if (performance.now() - start < 1500) requestAnimationFrame(tick);
+      else resolve(frames);
+    })();
+  }));
+  await page.waitForTimeout(30);
+  await act();
+  const frames = await record;
+  const chosen = Number(await page.locator('[data-desk] [data-front="true"]').getAttribute("data-paper"));
+  const pops = [];
+  for (let k = 1; k < frames.length; k++) {
+    frames[k].stacks.forEach((now, p) => {
+      const was = frames[k - 1].stacks[p];
+      if (!was.length || !now.length || was[0] === now[0]) return;
+      if (now.includes(was[0]) && was.includes(now[0]) && was[0] !== chosen && now[0] !== chosen) {
+        pops.push({ t: frames[k].t, from: was[0], to: now[0] });
+      }
+    });
+  }
+  assert.deepEqual(pops, [], name + ": no other sheet jumps over one in view");
+  const scales = frames.map(frame => frame.scales[chosen]);
+  const peak = scales.indexOf(Math.max(...scales));
+  assert.ok(scales.slice(0, peak).every((s, i) => !i || s >= scales[i - 1] - .002), name + ": lifted without dropping " + scales);
+  assert.ok(scales[peak] > 1.03 && Math.abs(scales.at(-1) - 1) < .002, name + ": picked up and laid down " + scales);
+  return frames.length;
+}
+
+// Sweep the pointer over the rear sheets, slowly and quickly. Their lift is a
+// transition from wherever they are, so no frame jumps, and sheets trade places
+// only where a hovered one comes up over the pile or goes back under it.
+async function checkHover(page, points) {
+  const record = () => page.evaluate(() => {
+    const desk = document.querySelector("[data-desk]"), papers = [...desk.querySelectorAll("[data-paper]")];
+    const boxes = papers.map(paper => paper.getBoundingClientRect());
+    const left = Math.min(...boxes.map(b => b.left)) - 40, right = Math.max(...boxes.map(b => b.right)) + 40;
+    const top = Math.min(...boxes.map(b => b.top)) - 40, bottom = Math.max(...boxes.map(b => b.bottom)) + 40;
+    const grid = [];
+    for (let i = 0; i < 16; i++) for (let j = 0; j < 10; j++) grid.push([left + (right - left) * (i + .5) / 16, top + (bottom - top) * (j + .5) / 10]);
+    window.hoverFrames = [];
+    window.hovering = true;
+    (function tick() {
+      window.hoverFrames.push({
+        t: performance.now(),
+        phase: papers.map(paper => paper.dataset.hover ?? ""),
+        sheet: papers.map(paper => { const m = new DOMMatrix(getComputedStyle(paper.firstElementChild).transform); return [m.a, m.e, m.f]; }),
+        stacks: grid.map(([x, y]) => x < 0 || y < 0 || x >= innerWidth || y >= innerHeight ? [] :
+          [...new Set(document.elementsFromPoint(x, y).map(el => el.closest("[data-paper]"))
+            .filter(paper => paper && desk.contains(paper)).map(paper => Number(paper.dataset.paper)))]),
+      });
+      if (window.hovering) requestAnimationFrame(tick);
+    })();
+  });
+  const stop = () => page.evaluate(() => { window.hovering = false; return window.hoverFrames; });
+  // Rest on two sheets, sweep across all three, then go back and forth.
+  const sweep = [[0, 900], [1, 900], [2, 130], [0, 130], [1, 130], [0, 220], [1, 220], [0, 220], [1, 220]];
+  await record();
+  for (const [i, dwell] of sweep) {
+    await page.mouse.move(points[i].x, points[i].y, { steps: 3 });
+    await page.waitForTimeout(dwell);
+  }
+  await page.mouse.move(4, 5, { steps: 3 });
+  await page.waitForTimeout(1100);
+  const frames = await stop();
+  const jumps = [], pops = [];
+  for (let k = 1; k < frames.length; k++) {
+    const a = frames[k - 1], b = frames[k];
+    // Judge speed, not distance per frame: headless Firefox may paint only
+    // every 30-100 ms. The lift peaks near 350 px/s and 0.2 scale per second;
+    // the old keyframes snapped at over 1200 px/s and 2.4 per second.
+    const dt = (b.t - a.t) / 1000;
+    b.sheet.forEach((s, i) => {
+      const was = a.sheet[i];
+      const speed = Math.hypot(s[1] - was[1], s[2] - was[2]) / dt, growth = Math.abs(s[0] - was[0]) / dt;
+      if (speed > 800 || growth > .5) jumps.push({ k, i, dt, speed: Math.round(speed), growth: +growth.toFixed(2) });
+    });
+    // Only a sheet that comes up, or goes back down, may change layers.
+    const turned = i => (a.phase[i] === "out" && b.phase[i] === "up") || (a.phase[i] === "away" && b.phase[i] === "down");
+    b.stacks.forEach((now, q) => {
+      const was = a.stacks[q];
+      if (!was.length || !now.length || was[0] === now[0] || !now.includes(was[0]) || !was.includes(now[0])) return;
+      if (!turned(was[0]) && !turned(now[0])) pops.push({ k, from: was[0], to: now[0], phases: [a.phase, b.phase] });
+    });
+  }
+  assert.deepEqual(jumps, [], "hovered sheets move without jumping");
+  assert.deepEqual(pops, [], "sheets trade places only as a hovered one comes up or goes down");
+  assert.ok(frames.some(frame => frame.phase.includes("up")), "a sheet held under the pointer comes up");
+  assert.ok(frames.at(-1).phase.every(phase => !phase), "every sheet is back in the pile");
+  return frames.length;
+}
+
 async function checkPapers(page, fixture, screenshot, reduced = false) {
   const desk = page.locator("[data-desk]");
   const lead = desk.locator('[data-front="true"]');
@@ -663,6 +776,25 @@ async function checkPapers(page, fixture, screenshot, reduced = false) {
     Math.max(...pile.map(p => p.x)) - Math.min(...pile.map(p => p.x)) + 20, "the fan spans a larger arc");
   assert.ok(fan.at(-1).x < 0 && fan[1].x > 0);
   if (reduced) assert.equal(await desk.evaluate(el => el.getAnimations({ subtree: true }).length), 0);
+  else {
+    await checkShuffle(page, "next", () => page.keyboard.press("ArrowRight"));
+    await checkCentre(1);
+    await checkShuffle(page, "previous", () => page.keyboard.press("ArrowLeft"));
+    await checkCentre(0);
+    const rear = await paperTarget(page, 1);
+    await page.mouse.move(rear.x - 3, rear.y);
+    await page.mouse.move(rear.x, rear.y, { steps: 3 });
+    await page.waitForTimeout(700);
+    assert.equal(await desk.locator("[data-raised]").getAttribute("data-paper"), "1");
+    await checkShuffle(page, "raised", async () => { await page.mouse.down(); await page.mouse.up(); });
+    await checkCentre(1);
+    await page.mouse.move(4, 5);
+    await settle();
+    // With 1 in front, the rear sheets of the fan are 0, 2 and 3.
+    await checkHover(page, [await paperTarget(page, 0), await paperTarget(page, 2), await paperTarget(page, 3)]);
+    await page.keyboard.press("ArrowLeft");
+    await checkCentre(0);
+  }
   await screenshot(reduced ? "mobile-fan" : "fan");
   await page.keyboard.press("Escape");
   await settle();

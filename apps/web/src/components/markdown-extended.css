@@ -239,6 +239,12 @@ details.callout[open] > summary.callout-title::after {
     align-items: start;
   }
   .markdown-flow [data-pair-layout="heading"] { grid-template-columns: 1fr auto 1fr; }
+  /* Match the prose columns without changing the heading's text or moving its slash.
+     As-is articles and individually kept headings retain the author's order. */
+  [data-pair-layout="heading"] > [data-pair-role="original"] { order: -1; }
+  [data-pair-layout="heading"] > [data-pair-role="translation"] { order: 1; }
+  [data-reading-languages=""] [data-pair-layout="heading"] > [data-pair-role],
+  [data-pair-layout="heading"][data-reading-keep] > [data-pair-role] { order: 0; }
   .markdown-flow [data-pair-layout="cell"] > [data-pair-separator] { display: none; }
   .markdown-flow [data-pair-layout] > :is(p, blockquote) { margin-block: 0; }
 }

@@ -348,7 +348,7 @@
 }
 .paper {
   position: absolute;
-  z-index: var(--order);
+  z-index: var(--z);
   left: 50%;
   top: 50%;
   width: var(--width);
@@ -365,8 +365,19 @@
   box-shadow: 1px 1px #d6cbb3, 2px 2px #b9b09a, 3px 3px #d8cfba,
     0 2px 5px #0006, 0 calc(.025 * var(--height)) calc(.055 * var(--height)) #05070c80;
 }
-.paper { --aside: -14%; }
-.paper[data-right="true"] { --aside: 14%; }
+/* The longer, softer shadow of a sheet held off the desk. Only its opacity
+   changes, so no frame repaints a large blur. */
+.sheet::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  opacity: 0;
+  box-shadow: 0 4px 10px #0004, 0 calc(.05 * var(--height)) calc(.1 * var(--height)) #05070c66;
+}
+.paper { --aside: -12%; }
+.paper[data-right="true"] { --aside: 12%; }
 .paper:nth-child(2n) { --news: #efe8d7; }
 .paper:nth-child(3n) { --news: #e5ddcb; }
 .print {
@@ -432,31 +443,54 @@
 }
 .paper :is(button, a) { position: absolute; z-index: 2; inset: 0; display: block; width: 100%; height: 100%; }
 .paper :is(button, a):focus-visible { outline: 3px solid #974423; outline-offset: -6px; }
-.paper:focus-within { z-index: 10; }
-/* Above the central sheet even while that sheet holds keyboard focus. */
-.paper[data-raised] { z-index: 11; }
+/* The front sheet is on top already, and while it is being laid down it
+   must stay under the pile it has not yet crossed. */
+.paper:not([data-front="true"]):focus-within { z-index: 10; }
+@supports selector(:has(*)) {
+  /* A click or tap focuses the sheet it chooses. Only keyboard focus brings
+     a sheet up; the choice itself lifts it over the pile in its own time. */
+  .paper:not([data-front="true"], [data-hover="up"], [data-hover="away"]):focus-within:not(:has(:focus-visible)) { z-index: var(--z); }
+}
+/* A hovered sheet is over the pile, above a central sheet that holds keyboard
+   focus too. The script decides when (see useHoverLift). */
+.paper:is([data-hover="up"], [data-hover="away"]) { z-index: 11; }
+/* Durations and curves come from PAPER_MOTION (lib/paper-motion.ts) through
+   custom properties on the desk. */
 @media (prefers-reduced-motion: no-preference) {
-  /* A sheet slides clear before it changes layers. */
-  .paper { transition: transform .7s cubic-bezier(.22,.9,.24,1), z-index 0s .11s; }
-  .sheet { transition: transform .4s cubic-bezier(.22,.9,.24,1), box-shadow .4s; }
-  .paper[data-selected="true"]:not(:only-child) .sheet { animation: lift .68s cubic-bezier(.22,.9,.24,1); }
+  /* The others stay on the desk and slide aside, the inner ones first. Out of
+     a change, a sheet slides clear before it changes layers. */
+  .paper { transition: transform var(--slide-ms) var(--slide-ease) var(--delay, 0s), z-index 0s .11s; }
+  /* The chosen sheet starts slowly, so its pull out of the pile shows before
+     it crosses over to the front. */
+  .paper[data-carry] { transition: transform var(--carry-ms) var(--carry-ease), z-index 0s .11s; }
+  /* During a change and under the pointer the script times the layers.
+     Chromium keeps an old delay that comes from an inherited variable, so
+     set it on each sheet. */
+  .paper:is([data-shuffle], [data-hover]) { transition-delay: var(--delay, 0s), 0s; }
+  /* A hovered sheet settles over the pile, or goes back down under it. */
+  .sheet { transition: transform var(--hover-ms) var(--hover-ease); }
+  .sheet::after { transition: opacity var(--hover-ms) var(--hover-ease); }
+  /* Put down after a change of newspaper. */
+  .paper[data-shuffle] .sheet, .paper[data-shuffle] .sheet::after {
+    transition-duration: var(--land-ms);
+    transition-timing-function: var(--land-ease);
+  }
+  /* Out of the pile on its own side and off the desk: a choice, or a hovered
+     sheet about to change layers. Every phase starts where the last one is. */
+  .paper:is([data-lift], [data-hover="out"], [data-hover="away"]) .sheet,
+  .paper:is([data-lift], [data-hover="out"], [data-hover="away"]) .sheet::after {
+    transition-duration: var(--lift-ms);
+    transition-timing-function: var(--lift-ease);
+  }
+  .paper[data-lift] .sheet { transform: translate(var(--pull, 0%), -2.5%) scale(1.05); }
+  .paper:is([data-hover="out"], [data-hover="away"]) .sheet { transform: translate(var(--aside), -2.5%) scale(1.04); }
+  /* Over the pile it still covers its resting outline, so the pointer never
+     falls off an edge and makes it flicker. */
+  .paper[data-hover="up"] .sheet { transform: translateY(-2%) scale(1.04); }
+  .paper:is([data-lift], [data-hover="out"], [data-hover="up"], [data-hover="away"]) .sheet::after { opacity: 1; }
   /* Keyboard focus alone. A pressed mouse button must not move the sheet, and a
      focused sheet must not slide out from under the pointer. */
   .paper[data-selected="false"]:not([data-front="true"]):has(:focus-visible) { transform: translateY(-5%); }
-  /* The lifted sheet still covers its resting outline, so the pointer never
-     falls off an edge and makes it flicker. */
-  .paper[data-raised] .sheet {
-    transform: translateY(-2%) scale(1.04);
-    animation: raise .42s cubic-bezier(.3,.7,.3,1);
-    box-shadow: 1px 1px #d6cbb3, 2px 2px #b9b09a, 3px 3px #d8cfba,
-      0 4px 10px #0006, 0 calc(.045 * var(--height)) calc(.09 * var(--height)) #05070ca6;
-  }
-}
-@keyframes raise {
-  28% { transform: translate(var(--aside), -1%) scale(1.02); }
-}
-@keyframes lift {
-  28% { transform: translateY(-4%) scale(1.04); }
 }
 @media (max-width: 799px) {
   /* A narrow crop exposes the foreground outside the edge of the plate.
@@ -472,11 +506,15 @@
   .desk { --height: min(90vw, (100vw - 104px) / .83, 63svh, (100svh - 174px) / 1.65); }
   .desk[data-desk="stack"] .paper:nth-child(4) h3 { text-align: left; }
   .paper { transform: var(--mobile-pose); }
+  /* The side sheets already reach the screen edge. A shorter pull keeps the
+     chosen one in view as it comes out. */
+  .paper[data-lift] .sheet { transform: translate(calc(.5 * var(--pull, 0%)), -2.5%) scale(1.05); }
+  .paper:is([data-hover="out"], [data-hover="away"]) .sheet { transform: translate(calc(.5 * var(--aside)), -2.5%) scale(1.04); }
 }
 .paper[data-right="true"] h3 { text-align: right; }
 .journal [inert] :is(.paper, .sheet) { transition: none; animation: none; }
-.journal [inert] .paper[data-raised] { z-index: var(--order); }
-.journal [inert] .paper[data-raised] .sheet { transform: none; }
+.journal [inert] .paper[data-hover] { z-index: var(--z); }
+.journal [inert] .paper[data-hover] .sheet { transform: none; }
 @container (max-width: 290px) {
   .print p { -webkit-line-clamp: 1; }
   .print h3 { -webkit-line-clamp: 2; }
