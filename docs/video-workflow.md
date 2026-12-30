@@ -104,12 +104,12 @@ The backend stores the source file under `media/<slug>/source/`, generates or co
 
 The generated HLS root playlist is `master.m3u8`; the media playlist for API-generated packages is `media.m3u8`. The root playlist must include `VIDEO-RANGE=SDR|PQ|HLG`.
 
-Generated HDR fMP4 uses the HLS playlist to index the fragments. FFmpeg omits
-the local DASH sidx and preserves presentation timestamps across open-GOP
-boundaries, including iPhone variable-frame-rate captures with B-frame preroll.
-Custom-labeled Dolby Vision masters use the same timing policy. Profile 5
-preserves an explicit `colr` with unspecified 2/2/2 values through remuxing.
-An explicit matrix must agree with IPT-PQ-C2.
+In `mode=copy`, the HLS playlist indexes both SDR and HDR fMP4 fragments.
+FFmpeg omits the local DASH `sidx` to preserve relative presentation times
+across open-GOP boundaries. HDR masters, including custom-labeled Dolby Vision,
+also retain the initial B-frame preroll found in variable-frame-rate iPhone
+captures. Profile 5 preserves an explicit `colr` with unspecified 2/2/2
+values through remuxing. An explicit matrix must agree with IPT-PQ-C2.
 
 HLS declarations are derived from the packaged streams: AVC/HEVC profile, constraints, tier and level come from their decoder configuration/SPS; AAC object types come from AudioSpecificConfig or a recognized probe profile. Video-only masters do not declare audio. Generated HLS includes the first video stream and all source audio tracks. Multiple tracks become separate HLS audio renditions. When the player exposes two or more compatible tracks, viewers can choose **音轨** in the playback bar. Switching audio keeps the current master and playback position. Prepackaged HLS retains its rendition groups and rebases their local URIs when the root playlist moves. Every variant and referenced rendition must have nonempty local media files and valid groups before the master becomes ready; unsupported or incomplete codec configurations fail verification. The verification report records each variant's resulting declarations.
 

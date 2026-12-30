@@ -870,6 +870,36 @@ async function videoPackets(file) {
   return JSON.parse(stdout).packets;
 }
 
+test("SDR copy preserves open-GOP timing through direct worker verification", async t => {
+  const { api, root } = await fixture(t);
+  const source = path.join(root, "open-gop-sdr.mp4");
+  const metadata = { mode: "copy", masterType: "sdr" };
+  // An extra frame of decode preroll exposes a rewritten keyframe PTS in the
+  // decoded timeline as well as the packets at the first four-second cut.
+  await execFile(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=24", "-t", "9",
+    "-bsf:v", "setts=pts=PTS:dts=DTS-1", "-video_track_timescale", "600",
+    "-c:v", "libx265", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-x265-params",
+    "log-level=error:pools=1:keyint=24:min-keyint=24:scenecut=0:open-gop=1:bframes=3:b-adapt=0:colorprim=bt709:transfer=bt709:colormatrix=bt709", source]);
+  const probe = await api.probeVideo(source, metadata.masterType);
+  const packaged = await api.generateHls(source, root, metadata, probe);
+  const packets = await videoPackets(packaged.mediaPlaylistPath);
+  const finalized = await api.finalizeHlsOutput(packaged, metadata, api.buildColorContract(probe, metadata), {}, probe);
+  assert.ok(finalized.verification.hlsVariants[0].segmentCount > 1);
+  await api.mediaContext.run({ workerRoot: root, signal: AbortSignal.timeout(30000) }, () =>
+    api.verifyDirectRendition(source, probe, finalized));
+  assert.equal(finalized.verification.content.video[0].frames, 216);
+
+  // SDR muxing may shift the entire track to avoid negative decoding times.
+  // ffprobe rounds each pts_time to microseconds.
+  const original = await videoPackets(source);
+  assert.equal(packets.length, original.length);
+  const offset = packets[0].pts_time - original[0].pts_time;
+  for (const [i, packet] of packets.entries()) {
+    assert.equal(packet.data_hash, original[i].data_hash, `Video changed at packet ${i}`);
+    assert.ok(Math.abs(packet.pts_time - original[i].pts_time - offset) < 2e-6, `PTS changed at packet ${i}`);
+  }
+});
+
 test("HDR copy preserves open-GOP packet presentation times across HLS segment boundaries", async t => {
   const { api, root } = await fixture(t);
   const source = path.join(root, "open-gop.mp4");

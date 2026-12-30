@@ -2269,15 +2269,14 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
       args.push("-tag:v", Number(dovi.profile) === 5 && dovi.rpuPresent ? "dvh1" : "hvc1");
     }
 
-    if (HDR_MASTER_TYPES.has(metadata.masterType) || dovi.profile || ["arib-std-b67", "smpte2084"].includes(probe.color_transfer)) {
-      // HLS indexes these standalone fragments via the playlist. A local DASH
-      // sidx makes movenc rewrite the first PTS of open-GOP fragments. Keep the
-      // source presentation timeline, including the initial B-frame preroll.
-      // movenc otherwise omits an explicit P5 colr when its CICP values are all 2.
-      const movflags = probe.color_evidence?.container.some(entry => entry.colr) ? "+skip_sidx+write_colr" : "+skip_sidx";
-      args.push("-hls_segment_options", `movflags=${movflags}`);
-      if (!separate) args.push("-avoid_negative_ts", "disabled");
-    }
+    const isHdr = HDR_MASTER_TYPES.has(metadata.masterType) || Boolean(dovi.profile) ||
+      ["arib-std-b67", "smpte2084"].includes(probe.color_transfer);
+    // movenc otherwise omits an explicit P5 colr when its CICP values are all 2.
+    const writeColr = isHdr && probe.color_evidence?.container.some(entry => entry.colr);
+    // The HLS playlist indexes the fragments. A local DASH sidx can rewrite
+    // the first PTS of an open GOP in both SDR and HDR copies.
+    args.push("-hls_segment_options", `movflags=+skip_sidx${writeColr ? "+write_colr" : ""}`);
+    if (isHdr && !separate) args.push("-avoid_negative_ts", "disabled");
 
     args.push("-c:a", "aac", "-b:a", "192k", "-strict", "unofficial", ...mux);
     await runProcess(FFMPEG_PATH, args, { cwd: outputDir, stage: "packaging", duration: probe.duration });
