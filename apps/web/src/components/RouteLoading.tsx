@@ -1,9 +1,12 @@
 type RouteLoadingVariant = "grid" | "grid-wide" | "article" | "player" | "form";
 
 export function RouteLoading({ variant }: { variant: RouteLoadingVariant }) {
+  // The video page sizes its column by the window. The skeleton stands in the same column,
+  // so the picture stays where it is when the page arrives.
+  const column = variant === "player" ? "shell shell-with-back-link video-detail" : "shell";
   return (
     <main
-      className={`shell page-stack route-loading route-loading-${variant}`}
+      className={`${column} page-stack route-loading route-loading-${variant}`}
       aria-busy="true"
       aria-label="正在加载页面内容"
       data-route-loading=""
@@ -12,7 +15,7 @@ export function RouteLoading({ variant }: { variant: RouteLoadingVariant }) {
       <header className="page-header route-loading-header">
         <span className="skeleton skeleton-title" />
         <span className="skeleton skeleton-line skeleton-line-short" />
-        {variant !== "grid" && variant !== "grid-wide" ? (
+        {variant === "article" || variant === "form" ? (
           <span className="skeleton skeleton-line skeleton-line-wide" />
         ) : null}
       </header>
@@ -57,16 +60,7 @@ function ArticleSkeleton() {
 }
 
 function PlayerSkeleton() {
-  return (
-    <div className="route-loading-player" aria-hidden="true">
-      <span className="skeleton skeleton-player" />
-      <div className="route-loading-pills">
-        <span className="skeleton" />
-        <span className="skeleton" />
-        <span className="skeleton" />
-      </div>
-    </div>
-  );
+  return <span className="skeleton skeleton-player" aria-hidden="true" />;
 }
 
 function FormSkeleton() {

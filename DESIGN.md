@@ -709,8 +709,13 @@ readout controls and the em-relative station signs use the `support*` radii.
   date), then the frame. The description and tags follow the player like a wall label
   and fade with the other chrome while watching. On desktop the player is sized by the
   window height (less the ~274px above the frame) so the title and the whole frame fit
-  the first screen together. Very short desktop windows allow vertical scrolling to
-  keep enough width for the full bar, including the expanded volume slider.
+  the first screen together. The page's column takes the player's width and stays
+  centred: both side margins match, and title, picture and notes share one left edge.
+  A long title keeps its 880px measure and may run past the picture's right edge, since
+  wrapping early would push the frame down. The loading skeleton stands in the same
+  column, so the picture does not move when the page arrives. Very short desktop windows
+  allow vertical scrolling to keep enough width for the full bar, including the expanded
+  volume slider.
   The player draws its own controls (`PlayerControls`), as video sites do: a bar over
   the bottom of the picture with the progress strip on top (buffered and played parts,
   the time under the pointer), then play, volume and time on the left, and the master

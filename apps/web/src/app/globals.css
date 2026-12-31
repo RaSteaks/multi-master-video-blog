@@ -878,6 +878,8 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
   .back-link {
     left: auto;
     right: calc(100% + 20px);
+    /* Beyond the shell's edge no width is available, which would squeeze the arrow to 0. */
+    width: max-content;
   }
 }
 
@@ -2237,27 +2239,11 @@ h3 {
   gap: 16px;
 }
 
-.route-loading-player {
-  display: grid;
-  gap: 18px;
-}
-
 .skeleton-player {
   display: block;
   width: 100%;
   aspect-ratio: 16 / 9;
   border-radius: var(--radius-lg);
-}
-
-.route-loading-pills {
-  display: flex;
-  gap: 10px;
-}
-
-.route-loading-pills .skeleton {
-  width: 96px;
-  height: 38px;
-  border-radius: 999px;
 }
 
 .route-loading-form {
@@ -4627,12 +4613,20 @@ h3 {
 
 /* Short desktop windows: size the picture by the window's height so everything above
    it (site header, back link, one-line title, meta: about 274px) and the whole frame
-   fit on the first screen together. In very short windows the full desktop bar,
-   including its expanded volume slider, takes precedence over fitting the height. */
+   fit on the first screen together. The whole column takes that width and stays centred,
+   so title, picture and notes share one left edge; svh keeps it still when a tablet's
+   toolbars hide on scroll. In very short windows the full desktop bar, including its
+   expanded volume slider, takes precedence over fitting the height. */
 @media (min-width: 901px) {
-  .video-detail .player-shell:not([data-player-fullscreen="true"]) {
-    width: min(100%, clamp(30rem, calc((100dvh - 274px) * 16 / 9), 1120px));
-    margin: 0;
+  .shell.video-detail {
+    width: min(100% - 40px, clamp(30rem, calc((100svh - 274px) * 16 / 9), 1120px));
+  }
+
+  /* The title keeps its own measure and may run past the picture's right edge, up to the
+     window's: wrapping early would push the frame off the first screen. */
+  .video-detail > .video-title {
+    width: min(880px, calc(50vw + 50% - 20px));
+    max-width: none;
   }
 }
 

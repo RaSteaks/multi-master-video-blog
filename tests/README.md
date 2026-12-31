@@ -69,7 +69,7 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 | 首页五段定位转场、双舞台吸顶、接力图对位、全帧差与近黑带、正反向滚动、导航与吸附、0–4 份报纸的叠放与扇形、键盘与触摸选读、返回恢复、回光与大图、监看器跨域网页与窄屏排版、0–3 项切换与键盘焦点、静帧像素差、WebGL 投影和工作室四角对位、空闲绘制、减少动态效果、模型中断与无 WebGL、滚轮下镜头连续、按滚动方向落定、十种窗口尺寸下文字和按钮不挤到悬浮工具 | `home-exhibition-browser.cjs`（无头 Firefox、WebKit，支持时验证上下文丢失与恢复。截图和报告在 `test-results/home-exhibition/`。用 `HOME_ENGINE=firefox` 与 `HOME_ENGINE=webkit` 各开一个终端可以并行，端口和目录互不影响） |
 | 首页选片、头像切换、轮播、撤展、断网恢复、转屏与减少动态效果 | `home-portfolio-browser.cjs`（无头 Firefox、WebKit） |
 | 作者登录、任务托盘、创建菜单 | `author-session-browser.cjs`、`author-tray-browser.cjs`、`create-menu-browser.cjs` |
-| 旧浏览器详情页、列表卡片、布局说明及 3D 场景全屏 | `browser-compatibility.cjs`（无头 Firefox 和 WebKit，桌面和触屏窄视口；在系统临时目录构建并自动清理，失败日志输出到终端，无截图） |
+| 旧浏览器详情页、视频页播放器居中、列表卡片、布局说明及 3D 场景全屏 | `browser-compatibility.cjs`（无头 Firefox 和 WebKit，桌面和触屏窄视口；在系统临时目录构建并自动清理，失败日志输出到终端，无截图） |
 | 相簿首屏、水合及站内跳转的照片布局一致性 | `album-initial-layout-browser.cjs`（无头 WebKit、Firefox，各测桌面和触屏窄视口，以几何断言验证，不生成截图） |
 | 相簿（含管理工作区的拖动即存与撤销）、文章目录、视频上传与播放 | `album-lightbox-browser.cjs`、`article-toc-follow-browser.cjs`、`video-upload-browser.cjs`、`media-player-browser.cjs` |
 | 文章行长、宽表格、并排图片、双语段落和页边脚注 | `article-layout-browser.cjs`，使用脚本生成的长文和仓库内的双语样稿，在无头 WebKit 验证三种屏宽 |

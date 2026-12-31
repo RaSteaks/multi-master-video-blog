@@ -33,6 +33,22 @@ async function checkLayout(page, fixture, phone) {
     assert.ok(first.y >= back.y + back.height, `${slug}: back link overlaps the first content row`);
   }
 
+  if (!phone) {
+    // The player's width follows the window's height, so in a laptop window it is narrower
+    // than the site's column, and the back link sits in the side gutter.
+    const size = page.viewportSize();
+    await page.setViewportSize({ width: 1512, height: 812 });
+    await openWithoutHas(page, fixture.url + "/videos/fixture-video");
+    const player = await page.locator(".player-shell").boundingBox();
+    const title = await page.locator(".video-title").boundingBox();
+    const right = await page.evaluate(() => document.documentElement.clientWidth) - player.x - player.width;
+    assert.ok(player.width < 1000, "this window must narrow the player");
+    assert.ok(Math.abs(player.x - right) <= 1, `the player is off centre: ${player.x}px left, ${right}px right`);
+    assert.ok(Math.abs(title.x - player.x) <= 1, "the title starts on the player's left edge");
+    assert.ok((await page.locator("main > .back-link svg").boundingBox()).width >= 14, "the back arrow keeps its size in the gutter");
+    await page.setViewportSize(size);
+  }
+
   for (const section of ["posts", "videos"]) {
     await openWithoutHas(page, fixture.url + "/" + section);
     const bare = page.locator(`main a[href="/${section}/fixture-${section === "posts" ? "post" : "video"}"]`);
