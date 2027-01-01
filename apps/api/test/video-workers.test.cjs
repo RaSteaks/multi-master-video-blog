@@ -86,8 +86,10 @@ test("content checks catch a replaced middle segment with unchanged timestamps a
   await assert.rejects(check(wrongAudio.file), /audio content/);
   const contract = api.buildColorContract(source.probe, meta);
   const good = await api.finalizeHlsOutput(source.packageInfo, meta, contract, {}, source.probe);
-  await api.mediaContext.run({ workerRoot: root, signal }, () => api.verifyDirectRendition(source.file, source.probe, good));
   const part = { ...good, probe: source.probe, sourceContract: contract };
+  assert.equal(good.verification.content.video[0].frames, 288);
+  const incomplete = { ...part, verification: { ...part.verification, content: undefined } };
+  await assert.rejects(api.importWorkerRendition(source.dir, incomplete, meta, []), /校验报告/);
   const recorded = good.verification.hlsVariants[0];
   const count = recorded.segmentCount;
   recorded.segmentCount = count + 1;
@@ -97,9 +99,8 @@ test("content checks catch a replaced middle segment with unchanged timestamps a
   await assert.rejects(api.importWorkerRendition(source.dir, part, meta, []), /播放列表路径/);
   const middle = "segment_001.m4s";
   await fs.copyFile(path.join(altered.dir, middle), path.join(source.dir, middle));
-  const verified = await api.finalizeHlsOutput(source.packageInfo, meta, api.buildColorContract(source.probe, meta), {}, source.probe);
   await assert.rejects(api.mediaContext.run({ workerRoot: root, signal }, () =>
-    api.verifyDirectRendition(source.file, source.probe, verified)), /frame 96/);
+    api.finalizeHlsOutput(source.packageInfo, meta, contract, {}, source.probe)), /frame 96/);
 });
 
 test("a repeated GPU reference needs two clean observations at the original PTS and cannot excuse a changed output", async t => {
@@ -281,12 +282,22 @@ test("diagnostics separate runtime revisions, code features, delivery and actual
   health.features = { multiAudio: true, directUpload: true, contentVerification: true, imf: true,
     sdrTranscode: true, dolbyVision: true, hdrToSdr: true, batchTransfer: true, longPolling: true, secret: input.token };
   Object.assign(health.capabilities, { jpeg2000: true, zscale: true, vulkan: true, libplacebo: true,
-    libx264: true, libx265: true, hevc: true, aac: true });
+    libx264: true, libx265: true, hevc: true, aac: true, ffmpegVersion: "9.0.2", ffprobeVersion: "9.0.2", hlsTiming: true });
   const { id, capabilities } = await manager.manage("POST", "", input);
   assert.equal(capabilities.compatibility, "full");
+  assert.equal(capabilities.ffmpegVersion, "9.0.2");
+  assert.equal(capabilities.ffprobeVersion, "9.0.2");
+  assert.equal(capabilities.hlsTiming, true);
   assert.deepEqual(capabilities.build, { commit: health.build.commit, version: "1.2.3", modified: false });
   assert.ok(!JSON.stringify(capabilities).includes(input.token));
   const worker = manager.resolve(id);
+  health.capabilities.ffprobeVersion = input.token;
+  health.capabilities.hlsTiming = false;
+  const timing = await manager.check(worker);
+  assert.equal(timing.compatibility, "partial");
+  assert.equal(timing.ffprobeVersion, null);
+  assert.equal(timing.hlsTiming, false);
+  health.capabilities.hlsTiming = true;
   const fields = { uploadPath: "direct", sourceKind: "embedded", masterType: "hdr10" };
   const files = [{ field: "video", name: "source.mp4", size: 2000 }, { field: "cover", size: 1 }];
   assert.equal((await manager.preflight(worker, fields, files)).directChunkBytes, 1024 ** 2);
@@ -664,8 +675,12 @@ test("failed imports roll back only this attempt's package, sources and renditio
           : { color_primaries: "bt709", color_transfer: "bt709", color_space: "bt709", pix_fmt: "yuv420p" };
         Object.assign(probe, { color_range: "tv", chroma_location: "left" });
         const contract = api.buildColorContract(probe, { masterType: type });
+        const video = { uri: "media.m3u8", method: "decoded-sha256", frames: 1, maxSkew: 0,
+          sequenceSha256: crypto.createHash("sha256").update("frame").digest("hex") };
         return { type, probe, sourceContract: contract, outputContract: contract, outputProbe: probe,
-          verification: { status: "ready", errors: [], playlistSha256: crypto.createHash("sha256").update(master).digest("hex") } };
+          verification: { status: "ready", errors: [], playlistSha256: crypto.createHash("sha256").update(master).digest("hex"),
+            hlsVariants: [{ uri: "media.m3u8", audioTracks: 0, segmentCount: 1 }],
+            content: { status: "passed", video: [video], audio: [] } } };
       }
       const primary = await rendition("primary", "hlg");
       const secondary = { ...await rendition("secondary", "sdr"), kind: "companion" };
@@ -709,6 +724,81 @@ async function directCompute(t, kind, type, mode, source, tools) {
     () => api.computeVideoJob({ id, folder, files, direct: true, generateSdr: true,
       fields: { sourceKind: kind, masterType: type, mode } }, tools));
 }
+
+test("local, relay and direct copies keep VFR packets and verify the closed-GOP playback alternative", async t => {
+  const root = await directory(t);
+  const api = loadServer(root, ffmpeg, ffprobe);
+  const source = path.join(root, "vfr.mp4");
+  await promisify(execFile)(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=24:duration=9",
+    "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=9", "-f", "lavfi", "-i", "sine=frequency=720:sample_rate=44100:duration=9",
+    "-map", "0:v", "-map", "1:a", "-map", "2:a", "-vf", "select='lt(n,60)+not(mod(n,2))'", "-fps_mode", "passthrough",
+    "-video_track_timescale", "600", "-c:a", "aac", "-c:v", "libx265", "-preset", "ultrafast", "-x265-params",
+    "log-level=error:pools=1:keyint=24:min-keyint=24:scenecut=0:open-gop=1:bframes=3:b-adapt=0:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+    "-tag:v", "hvc1", source]);
+  const fields = { mode: "copy", masterType: "sdr", sourceKind: "embedded" };
+  for (const route of ["local", "relay", "direct"]) {
+    const id = crypto.randomUUID();
+    const folder = path.join(root, id);
+    await fs.mkdir(folder);
+    const tempPath = path.join(folder, "input");
+    await fs.copyFile(source, tempPath);
+    const file = { field: "video", filename: "take.mp4", originalName: "take.mp4", tempPath, size: (await fs.stat(source)).size };
+    const metadata = { ...fields, slug: id, storageTargetId: "local" };
+    const result = await api.mediaContext.run({ signal: AbortSignal.timeout(30000), workerRoot: route === "local" ? undefined : folder }, async () => {
+      if (route === "local") {
+        const prepared = await api.prepareVideoPrimary({ fields, files: { videos: [file] }, file }, metadata);
+        return prepared.finalized;
+      }
+      const job = await api.computeVideoJob({ id, folder, files: [file], fields, direct: route === "direct", generateSdr: false });
+      return api.importWorkerRendition(job.primary.directory, job.primary, { ...metadata, slug: "import-" + id }, []);
+    });
+    const report = result.verification.content;
+    assert.equal(report.status, "passed");
+    assert.deepEqual(Array.from(report.video, track => [track.method, track.frames]), [["decoded-sha256", 138], ["reference", 138]]);
+    assert.equal(report.audio.length, 2);
+    const targets = new Set();
+    for (const uri of ["media_0.m3u8", "media_1.m3u8", "media_2.m3u8", "avc/media.m3u8"]) {
+      const text = await fs.readFile(path.join(path.dirname(result.playlistPath), uri), "utf8");
+      targets.add(text.match(/#EXT-X-TARGETDURATION:(\d+)/)[1]);
+    }
+    assert.equal(targets.size, 1);
+  }
+});
+
+test("a low-rate track keeps its sync after AAC priming but a real audio shift fails", async t => {
+  const root = await directory(t);
+  const api = loadServer(root, ffmpeg, ffprobe);
+  for (const rate of [8000, 16000, 22050, 44100]) {
+    const folder = path.join(root, String(rate));
+    await fs.mkdir(folder);
+    const source = path.join(folder, "markers.mov");
+    await promisify(execFile)(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=24:duration=3",
+      "-f", "lavfi", "-i", `aevalsrc='if(eq(mod(n,${2 * rate}),${rate / 2}),0.8,0)':s=${rate}:d=3`,
+      "-c:v", "libx264", "-c:a", "pcm_s16le", source]);
+    const before = await api.probeVideo(source);
+    const hls = await api.generateHls(source, folder, { mode: "copy", masterType: "sdr" }, before);
+    const after = await api.probeVideo(hls.mediaPlaylistPath);
+    assert.equal(Number(after.audio_streams[0].sample_rate), rate === 44100 ? rate : 48000);
+    const options = { ffmpeg, before, source, signal: AbortSignal.timeout(30000) };
+    const result = await checkMediaContent({ ...options, after, output: hls.mediaPlaylistPath });
+    assert.equal(result.audio[0].discontinuities, 0);
+    if (rate !== 16000) continue;
+    // Also exercise a pre-existing HLS rendition without the new resampler.
+    // The audio clock starts 64 ms early but the markers are exactly in sync.
+    const legacy = path.join(folder, "legacy.m3u8");
+    await promisify(execFile)(ffmpeg, ["-v", "error", "-i", source, "-c:v", "copy", "-c:a", "aac",
+      "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "legacy-init.mp4", "-hls_playlist_type", "vod", legacy],
+    { cwd: folder });
+    const primed = await api.probeVideo(legacy);
+    assert.ok(primed.start_time - primed.audio_streams[0].start_time > 0.06);
+    const aligned = await checkMediaContent({ ...options, output: legacy, after: primed });
+    assert.ok(Math.abs(aligned.audio[0].offsetSamples - 512) <= 1);
+    const delayed = path.join(folder, "delayed.mov");
+    await promisify(execFile)(ffmpeg, ["-v", "error", "-i", source, "-itsoffset", "0.2", "-i", source,
+      "-map", "0:v", "-map", "1:a", "-c", "copy", delayed]);
+    await assert.rejects(checkMediaContent({ ...options, output: delayed, after: await api.probeVideo(delayed) }), /audio\/video sync/);
+  }
+});
 
 test("a direct job stops before packaging if the actual media requires an unavailable HDR conversion", async t => {
   let work;

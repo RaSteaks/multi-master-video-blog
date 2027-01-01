@@ -92,11 +92,15 @@ async function inspectWorker(worker, diagnose, canProbeAudio) {
   }
   const features = supportedFeatures(status.features, status.capabilities);
   const direct = status.delivery === DELIVERY && features.directUpload === true && features.contentVerification === true;
-  const compatibility = direct && Object.values(features).every(Boolean) && status.capabilities.aac === true ? "full" : "partial";
+  const hlsTiming = typeof status.capabilities.hlsTiming === "boolean" ? status.capabilities.hlsTiming : null;
+  const release = value => typeof value === "string" && /^\d{1,3}\.\d{1,3}(?:\.\d{1,3})?$/.test(value) ? value : null;
+  const compatibility = direct && Object.values(features).every(Boolean) && status.capabilities.aac === true &&
+    hlsTiming !== false ? "full" : "partial";
   // A primary without FFprobe can still use modern workers. Probe locally
   // only for older nodes that cannot attest to preserving every audio track.
   const primaryProbe = !features.multiAudio && Boolean(await canProbeAudio?.());
   return { ...versions, compatibility, features, direct, primaryProbe, latencyMs,
+    ffmpegVersion: release(status.capabilities.ffmpegVersion), ffprobeVersion: release(status.capabilities.ffprobeVersion), hlsTiming,
     directChunkBytes: status.directChunkBytes === DIRECT_CHUNK ? DIRECT_CHUNK : LEGACY_CHUNK,
     aac: typeof status.capabilities.aac === "boolean" ? status.capabilities.aac : null,
     vulkan: typeof status.capabilities.vulkan === "boolean" ? status.capabilities.vulkan : null,
@@ -508,7 +512,7 @@ async function processRemoteVideo(worker, { files, metadata, clip, generateSdr, 
     const progress = await runWorkerJob(request, job, jobSignal, created.wait === true,
       messages, messages && ["processing", "ready", "failed"].includes(created.state));
     if (progress?.state !== "ready" || !Array.isArray(progress.result?.outputs)) {
-      if (progress?.code === "encoder") throw workerFailure("encoder");
+      if (["encoder", "rotation"].includes(progress?.code)) throw workerFailure(progress.code);
       const reason = progress?.code === "verification" ? "素材未通过媒体校验，请核对母版类型和色彩信息。" : "节点处理未完成，请检查该服务器上的 FFmpeg 和素材。";
       throw fail(502, `${reason} 任务 ${created.id}`);
     }

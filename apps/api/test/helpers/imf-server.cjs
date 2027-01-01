@@ -10,6 +10,7 @@ function loadServer(root, ffmpeg, ffprobe) {
     ...require("../../../../shared/video-source-format.cjs"),
     ...require("../../src/video-integrity.cjs"), ...require("../../src/hls-metadata.cjs"),
     ...require("../../src/video-content-check.cjs"),
+    ...require("../../src/hls-timing.cjs"), ...require("../../src/video-delivery.cjs"),
     ...require("../../src/video-worker-protocol.cjs"),
     ...require("../../src/video-task-events.cjs"),
     ...require("../../src/video-color-evidence.cjs"),
@@ -21,7 +22,7 @@ function loadServer(root, ffmpeg, ffprobe) {
     resourceLimits: require("../../../../config/resource-profile.cjs").resolveResourceProfile({}),
     videoProcessingSlots: require("../../src/task-limiter.cjs").createTaskLimiter(),
     fs, fsp: fs.promises, path, crypto: require("node:crypto"), spawn: require("node:child_process").spawn,
-    setTimeout, clearTimeout, URLSearchParams, Buffer,
+    setTimeout, clearTimeout, URLSearchParams, Buffer, AbortSignal, os: require("node:os"),
     ROOT: root, REPO_ROOT: root, MEDIA_ROOT: root, FFMPEG_PATH: ffmpeg, FFPROBE_PATH: ffprobe,
     MAX_UPLOAD_BYTES: 10 * 1024 * 1024, MAX_LEGACY_UPLOAD_BYTES: 20 * 1024 * 1024,
     // Shared storage/admission has its own focused suite; retain real media processing here.

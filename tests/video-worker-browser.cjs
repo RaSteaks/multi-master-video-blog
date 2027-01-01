@@ -10,6 +10,35 @@ const path = require("node:path");
 const { webkit, firefox } = require("playwright");
 const { startFixture } = require("./helpers/video-upload-fixture.cjs");
 
+async function checkOpenGopSeek(browser, fixture, slug) {
+  const viewer = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: "reduce" });
+  try {
+    const requests = [];
+    viewer.on("response", response => {
+      if (response.ok()) requests.push(new URL(response.url()).pathname);
+    });
+    await viewer.goto(new URL("/videos/" + slug + "?t=4.75", fixture.url).href);
+    await viewer.waitForFunction(() => {
+      const video = document.querySelector("video");
+      return video?.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - 4.75) < 0.25;
+    });
+    // A seeked event alone is not proof of success. A decoder reset can emit
+    // that event at zero after the requested position was briefly visible.
+    const bar = await viewer.getByRole("slider", { name: "播放进度" }).boundingBox();
+    await viewer.mouse.click(bar.x + bar.width * 0.8, bar.y + bar.height / 2);
+    await viewer.waitForFunction(() => {
+      const video = document.querySelector("video");
+      return video?.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - 7.2) < 0.25;
+    });
+    await viewer.locator("video").evaluate(video => { video.muted = true; });
+    await viewer.locator(".player-play").click();
+    await viewer.waitForFunction(() => document.querySelector("video")?.ended, null, { timeout: 8000 });
+    if (browser.browserType().name() === "firefox") {
+      assert.ok(requests.some(uri => uri.includes("/avc/segment_")), "Firefox received the verified AVC alternative");
+    }
+  } finally { await viewer.close(); }
+}
+
 async function checkAudioPicker(browser, fixture, slug) {
   const viewer = await browser.newPage({ viewport: { width: 390, height: 844 } });
   try {
@@ -622,9 +651,22 @@ async function main() {
     assert.deepEqual(multi.result.verification.content.audio.map(track => track.alternate), audioPaths);
     for (const member of audioPaths) assert.match(await (await fetch(new URL(member, masterUrl))).text(), /^#EXTM3U/);
     await checkAudioPicker(browser, fixture, multi.result.project.slug);
+    const openGop = path.join(fixture.temp, "open-gop.mp4");
+    execFileSync(process.env.FFMPEG_PATH || "ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=24:duration=9",
+      "-c:v", "libx265", "-preset", "ultrafast", "-x265-params",
+      "log-level=error:pools=1:keyint=24:min-keyint=24:scenecut=0:open-gop=1:bframes=3:b-adapt=0:colorprim=bt709:transfer=bt709:colormatrix=bt709",
+      "-tag:v", "hvc1", openGop]);
+    const seek = await post({ title: "Open GOP", slug: "remote-open-gop", sourceKind: "embedded", masterType: "sdr" },
+      [{ path: openGop, name: "take.mp4" }]);
+    assert.deepEqual(seek.verification.content.video.map(item => item.method), ["decoded-sha256", "reference"]);
+    await checkOpenGopSeek(browser, fixture, seek.project.slug);
     const safari = await webkit.launch({ headless: true });
-    try { await checkAudioPicker(safari, fixture, multi.result.project.slug); }
+    try {
+      await checkAudioPicker(safari, fixture, multi.result.project.slug);
+      await checkOpenGopSeek(safari, fixture, seek.project.slug);
+    }
     finally { await safari.close(); }
+    pass("Open-GOP relay output opens at a linked time, seeks across a cut and plays to the end in both browsers");
     pass("Both verified audio renditions are selectable without reloading the master");
 
     const hlgDual = path.join(fixture.temp, "hdr-two-tracks.mov");

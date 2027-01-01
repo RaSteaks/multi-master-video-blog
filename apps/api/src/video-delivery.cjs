@@ -31,8 +31,10 @@ function verifyReport(part, transcode) {
     const index = i - Number(intermediate);
     const variant = variants[index];
     const count = index < 0 ? (part.imfProbe || part.probe)?.audio_streams?.length ?? 0 : variant?.audioTracks;
-    if ((index >= 0 && (!variant?.uri || videos[i]?.uri !== variant.uri)) ||
-        !Number.isSafeInteger(count) || count < 0 || (index === 0 && count !== tracks) || count > audio.length - cursor) {
+    if (index >= 0 && (!variant?.uri || videos[i]?.uri !== variant.uri)) {
+      throw fail(502, "播放列表路径与节点校验记录不符。");
+    }
+    if (!Number.isSafeInteger(count) || count < 0 || (index === 0 && count !== tracks) || count > audio.length - cursor) {
       throw fail(502, "节点校验记录缺少交付的音视频轨道。");
     }
     for (let track = 0; track < count; track++) {
@@ -46,7 +48,16 @@ function verifyReport(part, transcode) {
         !Number.isFinite(check.maxSkew) || check.maxSkew < 0 || check.maxSkew > CONTENT_LIMITS.maxSkew + 1e-7) {
       throw fail(502, "视频帧数或时间轴校验不合格。");
     }
-    if (transcode || (intermediate && i === 0)) {
+    const variant = variants[i - Number(intermediate)];
+    // Only the generated secondary AVC variant can use a reference comparison
+    // beside an exact copy. A conversion field cannot downgrade the original.
+    const compatibility = Boolean(variant?.conversion);
+    if (compatibility && (i !== 1 || intermediate || transcode || variant.conversion.intent !== "sdr_to_bt709" ||
+        variant.uri !== "avc/media.m3u8" || !/^avc1\./.test(variant.attributes?.CODECS) ||
+        check.uri !== variant.uri || check.frames !== videos[0].frames || variant.audioTracks !== tracks)) {
+      throw fail(502, "H.264 兼容流与原始视频的校验记录不一致。");
+    }
+    if (transcode || (intermediate && i === 0) || compatibility) {
       if (check.method !== "reference" || !Number.isFinite(check.minPsnr) || check.minPsnr < CONTENT_LIMITS.minPsnr) {
         throw fail(502, "缺少有效的转码参考画面校验。");
       }
@@ -234,7 +245,7 @@ async function retrieveDirect({ direct, events, messages, reporter, inputs, file
   // drain reattaches to the same sealed inbox with the same attempt ID.
   if (progress?.state === "sealed") throw Object.assign(fail(503, "节点正在恢复。"), { workerTemporary: true });
   if (progress?.state !== "ready") {
-    if (progress?.code === "encoder") throw workerFailure("encoder");
+    if (["encoder", "rotation"].includes(progress?.code)) throw workerFailure(progress.code);
     if (progress?.code === "journal") throw fail(507, "节点无法保存任务日志。请检查工作盘空间和权限，再重试处理。");
     throw fail(422, progress?.code === "verification" ? "节点内容校验未通过，未发布。请检查原片及节点报告。" : "节点处理失败，原片已保留。");
   }
@@ -247,4 +258,4 @@ async function retrieveDirect({ direct, events, messages, reporter, inputs, file
   return result;
 }
 
-module.exports = { retrieveDirect };
+module.exports = { retrieveDirect, verifyReport };

@@ -102,7 +102,9 @@ POST /api/uploads/videos
 
 The backend stores the source file under `media/<slug>/source/`, generates or copies HLS under `media/<slug>/<master-type>/`, verifies the output, and writes `video_projects` plus `video_masters` records to Directus.
 
-The generated HLS root playlist is `master.m3u8`; the media playlist for API-generated packages is `media.m3u8`. The root playlist must include `VIDEO-RANGE=SDR|PQ|HLG`.
+The generated HLS root playlist is `master.m3u8`. The primary video playlist is
+`media.m3u8` or `media_0.m3u8` for separate audio renditions. The root playlist
+must include `VIDEO-RANGE=SDR|PQ|HLG`.
 
 In `mode=copy`, the HLS playlist indexes both SDR and HDR fMP4 fragments.
 FFmpeg omits the local DASH `sidx` to preserve relative presentation times
@@ -110,6 +112,29 @@ across open-GOP boundaries. HDR masters, including custom-labeled Dolby Vision,
 also retain the initial B-frame preroll found in variable-frame-rate iPhone
 captures. Profile 5 preserves an explicit `colr` with unspecified 2/2/2
 values through remuxing. An explicit matrix must agree with IPT-PQ-C2.
+
+For newly packaged fMP4 video the muxer derives sample durations from successive
+decode times. The API checks relative packet presentation times against the
+source before decoding every copied frame. It measures segment durations from
+the presentation timeline and shares one positive target duration across the
+video and audio playlists. It marks copied segments independent only after
+confirming IDR starts and checking for leading pictures. See
+[RFC 8216 §4.3.5.1](https://www.rfc-editor.org/rfc/rfc8216.html#section-4.3.5.1).
+
+For SDR HEVC with leading pictures the first variant remains the original
+video stream. The same master also offers a closed-GOP H.264 variant under
+`avc/media.m3u8` for clients that lose their position when seeking. This adds
+an encode, a reference comparison and more storage. It requires libx264 and
+the appropriate SDR conversion filter. The player prefers AVC on MSE-only
+clients and HEVC on devices with native HLS and HEVC support.
+Separate audio renditions are shared. Existing published files are unchanged.
+
+Before computing delivery checksums, the packager replaces only empty video
+`sdtp` tables with equal-size padding in newly generated init files and restores
+the source display matrix on stream copies. It rejects copies that expose
+frames hidden by the source edit list. HLS audio inputs below 24 kHz use
+48 kHz AAC output. The sync check only compensates for AAC priming when the
+measured waveform delay agrees.
 
 HLS declarations are derived from the packaged streams: AVC/HEVC profile, constraints, tier and level come from their decoder configuration/SPS; AAC object types come from AudioSpecificConfig or a recognized probe profile. Video-only masters do not declare audio. Generated HLS includes the first video stream and all source audio tracks. Multiple tracks become separate HLS audio renditions. When the player exposes two or more compatible tracks, viewers can choose **音轨** in the playback bar. Switching audio keeps the current master and playback position. Prepackaged HLS retains its rendition groups and rebases their local URIs when the root playlist moves. Every variant and referenced rendition must have nonempty local media files and valid groups before the master becomes ready; unsupported or incomplete codec configurations fail verification. The verification report records each variant's resulting declarations.
 

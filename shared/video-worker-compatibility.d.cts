@@ -7,10 +7,13 @@ export type WorkerCheck = { compatibility: "incompatible"; direct: false } | {
   busy: boolean;
   vulkan: boolean | null;
   zscale: boolean | null;
+  ffmpegVersion?: string | null;
+  ffprobeVersion?: string | null;
+  hlsTiming?: boolean | null;
 };
 
 export type WorkerIssue = "protocol" | "size" | "direct" | "imf" | "dolbyVision" | "transcode" | "hdrToSdr" | "audioUnknown"
-  | "multiAudio" | "audioProbe" | "encoder" | "resumeDirect" | "retryAudio";
+  | "multiAudio" | "audioProbe" | "encoder" | "rotation" | "resumeDirect" | "retryAudio";
 type JobFields = { sourceKind: string; masterType: string; mode: string; uploadPath?: string; projectId?: string };
 type JobFile = { field: string; size: number; name: string };
 export function workerJobRequirements(

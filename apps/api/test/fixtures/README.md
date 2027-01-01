@@ -25,6 +25,13 @@ Production never injects configuration boxes or sidecar RPU into uploads; this
 construction is exclusively a test fixture. Its decoded frames expose actual
 Dolby Vision Metadata, and the integrity tests compare the full RPU NAL sequence.
 
+The legacy P5 and P8.1 synthetic MP4 wrappers assign presentation times in
+decode order and hide two pictures with an edit list. The lifecycle tests
+derive the intended 24 fps presentation order from the decoder in a temporary
+copy and check every encoded packet digest against the fixture. This step
+is limited to these test inputs. Uploads retain their original edit lists and
+reject copies that would expose discarded pictures.
+
 `dolby-p84-amve.mp4` is a synthetic 12-frame, 160×90 testsrc2 pattern at 24 fps
 encoded with x265 4.3, Main10, BT.2020/HLG, limited range. Each access unit
 contains one type-62 NAL with the MIT-licensed `assets/tests/profile84.bin` RPU

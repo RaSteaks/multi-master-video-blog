@@ -157,6 +157,11 @@ Authenticated `GET /v1/health` reports `protocol`, `delivery`, `build`, code
 `build` contain the respective runtime commit, modification flag and package
 version. Unknown values are null. Git identity has no effect on admission.
 
+Connection checks also return numeric `ffmpegVersion` and `ffprobeVersion`
+strings when available. The nullable `hlsTiming` field reports a short fMP4
+packaging test across a segment boundary. A failed probe results in partial
+compatibility. Each upload is still checked against its actual media.
+
 The baseline is `video-blog/1` with working FFmpeg and FFprobe. An incomplete
 feature set is `partial`. A `full` report covers the advertised checks, subject
 to the source and job limits. The API returns effective support for
@@ -173,7 +178,10 @@ probes. Without FFprobe these jobs are blocked at session creation. A current
 worker can handle files without media tools on the primary. The worker checks
 the actual streams, conversion filters and encoders before generating HLS.
 Existing direct sessions retain their original node and delivery contract.
-The primary still validates returned reports, hashes and playlists.
+Local, relay and direct jobs all verify decoded media before returning a
+ready rendition. The primary validates the hashes, content report and playlist
+paths for both remote routes. Upgrade processing nodes before the primary.
+A relay that omits the per-track report cannot publish through the updated primary.
 
 ### Task events and command recovery
 

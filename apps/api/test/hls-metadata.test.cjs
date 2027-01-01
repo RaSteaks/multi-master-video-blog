@@ -1,6 +1,37 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const os = require("node:os");
+const { prepareVideoInit } = require("../src/hls-timing.cjs");
 const { videoCodecFromProbe, audioCodecFromProbe, codecStringFromProbe, hlsAttributesFromProbe } = require("../src/hls-metadata.cjs");
+
+test("only the empty video sample dependency table becomes equal-sized padding", async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "hls-init-"));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "init.mp4");
+  function box(type, ...payload) {
+    const bytes = Buffer.concat([Buffer.alloc(8), ...payload]);
+    bytes.writeUInt32BE(bytes.length);
+    bytes.write(type, 4, "ascii");
+    return bytes;
+  }
+  const empty = box("sdtp", Buffer.alloc(4));
+  function track(handler, table) {
+    return box("trak", box("tkhd", Buffer.alloc(84)), box("mdia",
+      box("hdlr", Buffer.alloc(8), Buffer.from(handler)), box("minf", box("stbl", table))));
+  }
+  const init = table => box("moov", track("soun", empty), track("vide", table), box("udta", empty));
+  await fs.writeFile(file, init(empty));
+  await prepareVideoInit(file);
+  assert.deepEqual(await fs.readFile(file), init(box("free", Buffer.alloc(4))));
+  const populated = init(box("sdtp", Buffer.from([0, 0, 0, 0, 0x20, 0x10])));
+  await fs.writeFile(file, populated);
+  await prepareVideoInit(file);
+  assert.deepEqual(await fs.readFile(file), populated);
+  await fs.writeFile(file, populated.subarray(0, -2));
+  await assert.rejects(prepareVideoInit(file), /box size/);
+});
 
 test("AVC uses configuration/SPS bytes, including constraint flags and the actual level", () => {
   assert.equal(videoCodecFromProbe({ codec_name: "h264", extradata: Buffer.from("0164001eff", "hex") }), "avc1.64001E");

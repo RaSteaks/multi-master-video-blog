@@ -447,6 +447,7 @@ async function main() {
     assert.equal(await links.locator(".link-report summary").filter({ hasText: /完全兼容.*bbbbbbbb/ }).count(), 2);
     await row.locator(".link-report summary").click();
     await row.locator("dl").filter({ hasText: /video-blog\/1.*多音轨保留支持.*内容校验支持/ }).waitFor();
+    await row.locator("dl").filter({ hasText: /FFmpeg \/ FFprobe\d+\.\d+.*fMP4 分片时间戳通过/ }).waitFor();
     pass("All nodes report the running package revision and verified media capabilities after a disk-only update");
     const publicData = await (await page.request.get(url + "/api/worker/connections")).text();
     const history = await fs.readFile(path.join(root, "logs/service-operation.json"), "utf8");

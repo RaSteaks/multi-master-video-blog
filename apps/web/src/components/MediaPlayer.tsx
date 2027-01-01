@@ -61,6 +61,7 @@ type ShakaPlayer = {
   configure(config: unknown): void;
   load(source: string, startTime?: number | null): Promise<void>;
   getLoadMode(): number;
+  getVariantTracks(): shaka.extern.TrackList;
   getAudioTracks(): shaka.extern.AudioTrack[];
   selectAudioTrack(track: shaka.extern.AudioTrack): void;
   destroy(): Promise<void>;
@@ -498,8 +499,17 @@ function HlsPlayer({ masters, poster, videoProjectId, addMaster, versions, playa
           playerVideoRef.current = video;
         }
 
+        const device = detectCapabilities();
+        // An HEVC decoder can pass canPlayType yet fail when seeking into an
+        // open GOP. Prefer the closed-GOP variant on MSE-only platforms.
+        // This is a preference, so single-variant masters remain playable.
+        const hevcSdr = isSdrMaster(activeMaster) &&
+          (activeMaster.source_format?.codec === "hevc" || /hevc|h\.?265/i.test(activeMaster.codec ?? ""));
         playerRef.current.configure({
-          streaming: { preferNativeHls: isHdrVideo(activeMaster) && detectCapabilities().nativeHls },
+          preferredVideo: hevcSdr ? [{
+            codec: device.nativeHls && device.hevc ? "hvc1" : "avc1", hdrLevel: "SDR", label: "", role: "", layout: ""
+          }] : undefined,
+          streaming: { preferNativeHls: isHdrVideo(activeMaster) && device.nativeHls },
           // Dolby fMP4 carries presentation timestamps. In MSE sequence mode a
           // muxed audio/video fragment can land one segment past the requested time.
           // Shaka restores its platform default on the next non-Dolby master.
@@ -529,7 +539,11 @@ function HlsPlayer({ masters, poster, videoProjectId, addMaster, versions, playa
         // Read the path Shaka actually loaded; preferNativeHls is only a request.
         const mode = playerRef.current.getLoadMode();
         if (mode === shaka.Player.LoadMode.SRC_EQUALS) setLoadPath("原生 HLS");
-        if (mode === shaka.Player.LoadMode.MEDIA_SOURCE) setLoadPath("Shaka / MSE");
+        if (mode === shaka.Player.LoadMode.MEDIA_SOURCE) {
+          const playing = playerRef.current.getVariantTracks().find(track => track.active);
+          const compatible = hevcSdr && activeMaster.processing_mode === "copy" && playing?.videoCodec?.startsWith("avc1");
+          setLoadPath(compatible ? "Shaka / MSE · H.264 兼容播放" : "Shaka / MSE");
+        }
 
         let correctedPosition = false;
         if (snapshot.time > 0 && Number.isFinite(snapshot.time)) {

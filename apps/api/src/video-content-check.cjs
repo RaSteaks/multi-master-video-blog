@@ -4,8 +4,10 @@ const { spawn } = require("node:child_process");
 const { mediaInputArgs, mediaThreadArgs } = require("./resource-io.cjs");
 const { CONTENT_LIMITS, fail } = require("./video-worker-protocol.cjs");
 
-function mismatch(message) {
-  throw fail(422, "Media content check failed: " + message);
+function mismatch(message, workerIssue) {
+  const error = fail(422, "Media content check failed: " + message);
+  if (workerIssue) error.workerIssue = workerIssue;
+  throw error;
 }
 
 // A verifier can run for hours. Backpressure keeps only a few frames or
@@ -106,13 +108,18 @@ async function compareStreams(left, right, compare) {
   return count;
 }
 
+function displayMatrix(stream) {
+  const matrix = stream.side_data_list?.find(item => /display matrix/i.test(item.side_data_type));
+  return matrix?.displaymatrix?.replace(/^\s*\d+:/gm, "").match(/-?\d+/g)?.map(Number);
+}
+
 // Raw frame hashes deliberately disable autorotation. Verify the display
 // transform separately, including mirroring and non-square source pixels.
 function checkCopiedDisplay(before, after) {
   function geometry(stream) {
     const matrix = stream.side_data_list?.find(item => /display matrix/i.test(item.side_data_type));
     const angle = Number(matrix?.rotation ?? stream.tags?.rotate ?? 0);
-    const values = matrix?.displaymatrix?.replace(/^\s*\d+:/gm, "").match(/-?\d+/g)?.map(Number);
+    const values = displayMatrix(stream);
     const [x, y] = String(stream.sample_aspect_ratio || "").split(":").map(Number);
     return {
       rotation: (angle % 360 + 360) % 360,
@@ -122,7 +129,7 @@ function checkCopiedDisplay(before, after) {
   }
   const a = geometry(before), b = geometry(after);
   if (a.rotation !== b.rotation || a.matrix.length !== 9 || b.matrix.length !== 9 ||
-      a.matrix.some((v, i) => v !== b.matrix[i])) mismatch("display matrix or rotation");
+      a.matrix.some((v, i) => v !== b.matrix[i])) mismatch("display matrix or rotation", "rotation");
   if (a.aspect !== b.aspect) mismatch("sample aspect ratio");
 }
 
@@ -339,10 +346,18 @@ async function checkMediaContent({ source, output, before, after, conversion, au
   for (const [index, stream] of sourceAudio.entries()) {
     const next = outputAudio[index];
     const skew = (Number(stream.start_time) - Number(before.start_time)) - (Number(next.start_time) - Number(after.start_time));
-    if (!audioClip && Number.isFinite(skew) && Math.abs(skew) > .06) mismatch("audio/video sync");
-    audio.push(await audioTrack(context, audioSource || source, output, stream, next, audioClip, sourceTrack ?? index, index, skew));
+    const checked = await audioTrack(context, audioSource || source, output, stream, next, audioClip, sourceTrack ?? index, index, skew);
+    // At 16 kHz a single AAC priming frame is already 64 ms. Account for
+    // padding only when the waveform independently confirms the same lag.
+    if (!audioClip && Number.isFinite(skew)) {
+      const priming = next.codec_name === "aac" ? 1024 / Number(next.sample_rate) : 0;
+      const measured = checked.offsetSamples / checked.rate;
+      const compensation = priming && Math.abs(measured - priming) <= CONTENT_LIMITS.maxSkew ? measured : 0;
+      if (Math.abs(skew - compensation) > .06) mismatch("audio/video sync");
+    }
+    audio.push(checked);
   }
   return { video, audio };
 }
 
-module.exports = { checkMediaContent, checkCopiedDisplay };
+module.exports = { checkMediaContent, checkCopiedDisplay, displayMatrix };

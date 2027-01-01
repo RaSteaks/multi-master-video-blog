@@ -8,8 +8,8 @@ function invalidMetadata(message) {
 
 // ffprobe's demuxed stream can combine container and codec metadata. Keep the
 // actual ISO video sample description separate from elementary and decoded data.
-async function readVideoSampleEntries(filePath, streamId, byteRange) {
-  const file = await fs.open(filePath, "r");
+async function withVideoTrack(filePath, streamId, byteRange, mode, visit) {
+  const file = await fs.open(filePath, mode);
   try {
     const { size } = await file.stat();
     const start = byteRange?.start ?? 0;
@@ -25,7 +25,7 @@ async function readVideoSampleEntries(filePath, streamId, byteRange) {
     const tsPacketSize = 188;
     if (end - start >= 2 * tsPacketSize && (end - start) % tsPacketSize === 0) {
       const prefix = await read(start, tsPacketSize + 1);
-      if (prefix[0] === 0x47 && prefix[tsPacketSize] === 0x47) return [];
+      if (prefix[0] === 0x47 && prefix[tsPacketSize] === 0x47) return null;
     }
     // Seek past mdat and sample tables. Even a multi-gigabyte master needs
     // only small fixed-size reads at the boxes belonging to the video track.
@@ -42,7 +42,7 @@ async function readVideoSampleEntries(filePath, streamId, byteRange) {
         if (!Number.isSafeInteger(length) || length < headerSize || length > to - at) {
           throw invalidMetadata(`Invalid MP4 box size for ${type}.`);
         }
-        yield { type, data: at + headerSize, end: at + length };
+        yield { type, start: at, data: at + headerSize, end: at + length };
         at += length;
       }
     }
@@ -50,7 +50,7 @@ async function readVideoSampleEntries(filePath, streamId, byteRange) {
       for await (const box of boxes(parent.data, parent.end)) if (box.type === type) return box;
     }
     const moov = await child({ data: start, end }, "moov");
-    if (!moov) return [];
+    if (!moov) return null;
     for await (const trak of boxes(moov.data, moov.end)) {
       if (trak.type !== "trak") continue;
       const mdia = await child(trak, "mdia");
@@ -63,34 +63,41 @@ async function readVideoSampleEntries(filePath, streamId, byteRange) {
       if (streamId > 0 && trackId !== streamId) continue;
       const minf = await child(mdia, "minf");
       const stbl = minf && await child(minf, "stbl");
-      const stsd = stbl && await child(stbl, "stsd");
-      if (!stsd) return [];
-      const entries = [];
-      for await (const sample of boxes(stsd.data + 8, stsd.end)) {
-        const entry = { trackId, sampleEntry: sample.type, colr: null, amve: null };
-        // VisualSampleEntry has a fixed 78-byte header before its child boxes.
-        for await (const box of boxes(sample.data + 78, sample.end)) {
-          const bytes = box.end - box.data;
-          if (box.type === "amve") {
-            if (bytes !== 8) throw invalidMetadata("Invalid ambient viewing environment (amve) box.");
-            const data = await read(box.data, 8);
-            entry.amve = { illuminanceLux: data.readUInt32BE() / 10000,
-              x: data.readUInt16BE(4) / 50000, y: data.readUInt16BE(6) / 50000 };
-          } else if (box.type === "colr" && bytes >= 4) {
-            const data = await read(box.data, Math.min(bytes, 11));
-            const type = data.toString("latin1", 0, 4);
-            if (!["nclc", "nclx"].includes(type)) continue;
-            if (bytes < (type === "nclx" ? 11 : 10)) throw invalidMetadata("Incomplete MP4 colr box.");
-            entry.colr = { type, primaries: data.readUInt16BE(4), transfer: data.readUInt16BE(6),
-              matrix: data.readUInt16BE(8), fullRange: type === "nclx" ? Boolean(data[10] & 128) : null };
-          }
-        }
-        entries.push(entry);
-      }
-      return entries;
+      if (!stbl) return null;
+      return await visit({ file, trackId, tkhd, stbl, read, boxes, child });
     }
-    return [];
+    return null;
   } finally { await file.close(); }
+}
+
+async function readVideoSampleEntries(filePath, streamId, byteRange) {
+  return await withVideoTrack(filePath, streamId, byteRange, "r", async ({ trackId, stbl, read, boxes, child }) => {
+    const stsd = await child(stbl, "stsd");
+    if (!stsd) return [];
+    const entries = [];
+    for await (const sample of boxes(stsd.data + 8, stsd.end)) {
+      const entry = { trackId, sampleEntry: sample.type, colr: null, amve: null };
+      // VisualSampleEntry has a fixed 78-byte header before its child boxes.
+      for await (const box of boxes(sample.data + 78, sample.end)) {
+        const bytes = box.end - box.data;
+        if (box.type === "amve") {
+          if (bytes !== 8) throw invalidMetadata("Invalid ambient viewing environment (amve) box.");
+          const data = await read(box.data, 8);
+          entry.amve = { illuminanceLux: data.readUInt32BE() / 10000,
+            x: data.readUInt16BE(4) / 50000, y: data.readUInt16BE(6) / 50000 };
+        } else if (box.type === "colr" && bytes >= 4) {
+          const data = await read(box.data, Math.min(bytes, 11));
+          const type = data.toString("latin1", 0, 4);
+          if (!["nclc", "nclx"].includes(type)) continue;
+          if (bytes < (type === "nclx" ? 11 : 10)) throw invalidMetadata("Incomplete MP4 colr box.");
+          entry.colr = { type, primaries: data.readUInt16BE(4), transfer: data.readUInt16BE(6),
+            matrix: data.readUInt16BE(8), fullRange: type === "nclx" ? Boolean(data[10] & 128) : null };
+        }
+      }
+      entries.push(entry);
+    }
+    return entries;
+  }) ?? [];
 }
 
 function videoBitDepth(stream) {
@@ -178,4 +185,4 @@ function colorEvidence(video, frames, container, elementary) {
   return { container, elementary, demuxedStream, decodedFrames, conflicts: [...conflicts] };
 }
 
-module.exports = { readVideoSampleEntries, videoBitDepth, probeElementaryColor, colorEvidence };
+module.exports = { withVideoTrack, readVideoSampleEntries, videoBitDepth, probeElementaryColor, colorEvidence };

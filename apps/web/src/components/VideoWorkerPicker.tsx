@@ -22,6 +22,7 @@ const text = {
     set: "设为默认", remove: "移除节点", confirm: "确认移除", cancel: "取消", working: "正在连接…",
     failed: "无法连接处理服务器，请核对地址和令牌。", removed: "已移除节点，已发布视频保持不变。", saved: "已保存默认处理服务器。",
     ready: "连接正常", busy: "节点忙", cpu: "未通过 Vulkan 滤镜检测，HDR 转 SDR 可能失败。", max: "单任务上限",
+    timing: "fMP4 分片时间戳检测失败，请核对节点的 FFmpeg 和 FFprobe。",
     useDefault: "设为默认处理服务器", lost: "原节点已不可用，请重新选择。", allowed: "只能添加 Manager 已允许的地址。",
     restore: "此任务已绑定原节点。请在 Manager 恢复允许的地址，重启 API 后刷新本页。",
     upgrade: "主站尚未提供兼容性检查。请升级 API 后重新检查，或使用主服务器处理。",
@@ -36,6 +37,7 @@ const text = {
     set: "Set as default", remove: "Remove server", confirm: "Confirm removal", cancel: "Cancel", working: "Connecting…",
     failed: "Could not reach the worker. Check the URL and token.", removed: "Worker removed. Published videos are unchanged.", saved: "Default processing server saved.",
     ready: "Connected", busy: "Busy", cpu: "The Vulkan filter check failed. HDR to SDR conversion may fail.", max: "Job limit",
+    timing: "The fMP4 timing check failed. Check the worker’s FFmpeg and FFprobe.",
     useDefault: "Use as the default processing server", lost: "This worker is unavailable. Choose another server.", allowed: "Only addresses allowed in Manager can be added.",
     restore: "This job is tied to its original worker. Restore its allowed address in Manager, restart the API and reload.",
     upgrade: "Update the primary API to check compatibility, or choose the primary for processing.",
@@ -132,6 +134,8 @@ export function VideoWorkerPicker({ token, lang, workers, selected, onSelect, on
       if (check?.compatibility === "incompatible") { setError(t.incompatible); return; }
       if (check) {
         const report = [check.busy ? t.busy : t.ready, t[check.compatibility],
+          check.ffmpegVersion && `FFmpeg ${check.ffmpegVersion}`, check.ffprobeVersion && `FFprobe ${check.ffprobeVersion}`,
+          check.hlsTiming === false && t.timing,
           check.vulkan != null && (check.vulkan ? "Vulkan + libplacebo" : t.cpu),
           check.zscale ? "zscale" : "", `${t.max} ${Number((check.maxBytes / 1024 ** 3).toFixed(2))} GiB`];
         setMessage(report.filter(Boolean).join(" · "));

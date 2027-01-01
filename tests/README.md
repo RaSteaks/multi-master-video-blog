@@ -36,7 +36,8 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 
 - 在 `apps/api` 运行 `node --test test/video-workers.test.cjs`，验证协议冲突、未上报能力、旧节点中转前的真实音轨检查、编码器及交付恢复。媒体工具要求同上。
 - 在仓库根目录运行 `node --test tests/manager-repo.test.cjs`，使用临时本地 Git 仓库验证节点更新提示，覆盖纯 Web 变更、节点更新、未知提交和工作区修改。
-- 依次运行下方的 `node tests/manager-worker-browser.cjs` 和 `node tests/video-worker-browser.cjs`，两者使用相同的本机测试端口。前者检查多节点版本和仅更新磁盘后的运行版本，后者验证无本地 FFprobe 时的旧节点拦截、升级后的原任务重试及双音轨交付。
+- 依次运行下方的 `node tests/manager-worker-browser.cjs` 和 `node tests/video-worker-browser.cjs`，两者使用相同的本机测试端口。前者检查多节点版本、媒体工具版本和 fMP4 分片检测，后者验证无本地 FFprobe 时的旧节点拦截、升级后的原任务重试、双音轨交付及开放式 GOP 视频的带时间链接、进度条跳转和播完事件。
+- 在 `apps/api` 运行 `node --test test/hls-metadata.test.cjs test/video-sdr-lifecycle.test.cjs test/video-workers.test.cjs`，覆盖空依赖表、显示矩阵、拷贝与兼容流、分片时间、音频初始填充和三条处理路径的内容验收。测试会拒绝暴露剪辑前隐藏帧的输出，并断言真实音画偏移仍会被拦截。
 
 ## 单元与服务测试归属
 
@@ -69,7 +70,7 @@ Compose 解析检查需要 Docker CLI，镜像构建另行执行。
 | 首页五段定位转场、双舞台吸顶、接力图对位、全帧差与近黑带、正反向滚动、导航与吸附、0–4 份报纸的叠放与扇形、键盘与触摸选读、返回恢复、回光与大图、监看器跨域网页与窄屏排版、0–3 项切换与键盘焦点、静帧像素差、WebGL 投影和工作室四角对位、空闲绘制、减少动态效果、模型中断与无 WebGL、滚轮下镜头连续、按滚动方向落定、十种窗口尺寸下文字和按钮不挤到悬浮工具 | `home-exhibition-browser.cjs`（无头 Firefox、WebKit，支持时验证上下文丢失与恢复。截图和报告在 `test-results/home-exhibition/`。用 `HOME_ENGINE=firefox` 与 `HOME_ENGINE=webkit` 各开一个终端可以并行，端口和目录互不影响） |
 | 首页选片、头像切换、轮播、撤展、断网恢复、转屏与减少动态效果 | `home-portfolio-browser.cjs`（无头 Firefox、WebKit） |
 | 作者登录、任务托盘、创建菜单 | `author-session-browser.cjs`、`author-tray-browser.cjs`、`create-menu-browser.cjs` |
-| 旧浏览器详情页、视频页播放器居中、列表卡片、布局说明及 3D 场景全屏 | `browser-compatibility.cjs`（无头 Firefox 和 WebKit，桌面和触屏窄视口；在系统临时目录构建并自动清理，失败日志输出到终端，无截图） |
+| 旧浏览器详情页、视频页长标签换行与播放器居中、列表卡片、布局说明及 3D 场景全屏 | `browser-compatibility.cjs`（无头 Firefox 和 WebKit，桌面和触屏窄视口；在系统临时目录构建并自动清理，失败日志输出到终端，无截图） |
 | 相簿首屏、水合及站内跳转的照片布局一致性 | `album-initial-layout-browser.cjs`（无头 WebKit、Firefox，各测桌面和触屏窄视口，以几何断言验证，不生成截图） |
 | 相簿（含管理工作区的拖动即存与撤销）、文章目录、视频上传与播放 | `album-lightbox-browser.cjs`、`article-toc-follow-browser.cjs`、`video-upload-browser.cjs`、`media-player-browser.cjs` |
 | 文章行长、宽表格、并排图片、双语段落和页边脚注 | `article-layout-browser.cjs`，使用脚本生成的长文和仓库内的双语样稿，在无头 WebKit 验证三种屏宽 |

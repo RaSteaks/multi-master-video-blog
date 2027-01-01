@@ -32,6 +32,7 @@ function workerJobIssue(status, fields, files, generateSdr = !fields.projectId) 
 
 const workerMessages = {
   zh: {
+    rotation: "封装后视频的旋转或镜像信息发生变化，已停止发布。请更新节点的 FFmpeg 并重试，SDR 素材也可选择转码。",
     protocol: "节点协议不匹配或缺少 FFmpeg / FFprobe。请升级节点或检查媒体工具。",
     size: "本次上传超过处理服务器的容量限制。请换用容量更大的节点。",
     direct: "节点未确认支持直收及内容校验。请改用主服务器中转，或升级节点并检查直收配置。",
@@ -47,6 +48,7 @@ const workerMessages = {
     encoder: "节点缺少该素材所需的编码器或滤镜。请检查 FFmpeg 和 GPU 后重试处理。"
   },
   en: {
+    rotation: "The packaged video lost its rotation or reflection. Update the worker's FFmpeg and retry, or transcode the SDR source.",
     protocol: "Worker protocol mismatch or missing FFmpeg / FFprobe. Update the worker or check the media tools.",
     size: "These files exceed the worker’s job limit. Choose a worker with a higher limit.",
     direct: "Verified direct uploads are unavailable. Use the primary relay or update the worker and check its upload URL.",

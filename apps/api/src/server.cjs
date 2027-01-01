@@ -4,6 +4,7 @@ const { createAuthorSessions } = require("./author-session.cjs");
 const fs = require("node:fs");
 const fsp = require("node:fs/promises");
 const http = require("node:http");
+const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { Readable } = require("node:stream");
@@ -89,6 +90,8 @@ const {
 } = require("./video-sdr.cjs");
 const { hashDolbyRpu, compareHdrMetadata } = require("./video-integrity.cjs");
 const { checkMediaContent, checkCopiedDisplay } = require("./video-content-check.cjs");
+const { normalizeGeneratedHls, alignTargetDurations } = require("./hls-timing.cjs");
+const { verifyReport } = require("./video-delivery.cjs");
 const { validateHlsPaths, supportedFeatures, WORKER_FEATURES, workerFailure } = require("./video-worker-protocol.cjs");
 const { readVideoSampleEntries, videoBitDepth, probeElementaryColor, colorEvidence } = require("./video-color-evidence.cjs");
 const { audioCodecFromProbe, hlsAttributesFromProbe, hlsResourceType, videoCodecFromProbe } = require("./hls-metadata.cjs");
@@ -2220,13 +2223,19 @@ async function probeVideo(sourcePath, masterType) {
   });
 }
 
-async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
+async function generateHls(sourcePath, outputDir, metadata, probe = {}, videoOnly = false) {
   const masterPlaylistPath = path.join(outputDir, "master.m3u8");
-  const tracks = probe.audio_streams || [];
+  const tracks = videoOnly ? [] : probe.audio_streams || [];
   const separate = tracks.length > 1;
+  const timing = { ffprobe: FFPROBE_PATH, threads: resourceLimits.ffmpegThreads,
+    signal: mediaContext.getStore()?.signal, timeout: VIDEO_SDR_PROCESS_TIMEOUT_MS };
+  // At low rates a single AAC priming frame can exceed the sync budget.
+  // Resample only affected tracks, preserving all channel layouts and ordering.
+  const sampleRates = tracks.flatMap((track, i) =>
+    Number(track.sample_rate) < 24000 ? ["-ar:a:" + i, "48000"] : []);
   const videoName = separate ? "media_0.m3u8" : "media.m3u8";
   const mediaPlaylistPath = path.join(outputDir, videoName);
-  const output = { masterPlaylistPath, mediaPlaylistPath };
+  const output = { masterPlaylistPath, mediaPlaylistPath, sourcePath };
   const mux = [];
   if (separate) {
     // One mux operation keeps all streams on the same clock. HLS clients
@@ -2235,7 +2244,7 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
     const audioPlaylists = tracks.map((_, i) => "media_" + (i + 1) + ".m3u8");
     output.audioPlaylists = audioPlaylists;
     output.variants = [{ uri: videoName, attributes: { AUDIO: "audio" } }];
-    output.masterTags = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS"];
+    output.masterTags = ["#EXTM3U", "#EXT-X-VERSION:7"];
     tracks.forEach((track, i) => {
       const code = track.tags?.language;
       const language = code && code !== "und" && /^[a-z]{2,3}(-[a-z0-9]+)*$/i.test(code) ? ',LANGUAGE="' + code + '"' : "";
@@ -2244,8 +2253,15 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
     });
     mux.push("-var_stream_map", ["v:0", ...tracks.map((_, i) => "a:" + i)].join(" "), "-avoid_negative_ts", "disabled");
   }
-  const fragmented = metadata.mode === "copy" || separate;
-  if (fragmented) mux.push("-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", separate ? "init_%v.mp4" : "init.mp4");
+  if (videoOnly) mux.push("-avoid_negative_ts", "disabled");
+  const fragmented = metadata.mode === "copy" || separate || videoOnly;
+  if (fragmented) {
+    // Older FFmpeg builds sometimes substitute a single tick for a video
+    // sample's duration. At a fragment cut this changes the following DTS/PTS.
+    // Keep both timestamps and use the decode interval, even for VFR.
+    mux.push("-bsf:v", "setts=pts=PTS:dts=DTS:duration='if(gt(NEXT_DTS,DTS),NEXT_DTS-DTS,if(eq(DURATION,1)*gt(N,0),DTS-PREV_INDTS,DURATION))'",
+      "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", separate ? "init_%v.mp4" : "init.mp4");
+  }
   const stem = separate ? "segment_%v_%03d" : "segment_%03d";
   mux.push("-hls_time", "4", "-hls_playlist_type", "vod", "-hls_flags", "independent_segments",
     "-hls_segment_filename", path.join(outputDir, stem + (fragmented ? ".m4s" : ".ts")),
@@ -2278,8 +2294,21 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
     args.push("-hls_segment_options", `movflags=+skip_sidx${writeColr ? "+write_colr" : ""}`);
     if (isHdr && !separate) args.push("-avoid_negative_ts", "disabled");
 
-    args.push("-c:a", "aac", "-b:a", "192k", "-strict", "unofficial", ...mux);
+    args.push("-c:a", "aac", "-b:a", "192k", ...sampleRates, "-strict", "unofficial", ...mux);
     await runProcess(FFMPEG_PATH, args, { cwd: outputDir, stage: "packaging", duration: probe.duration });
+    const timeline = await normalizeGeneratedHls(output, sourcePath, probe, timing);
+    if (timeline.leading && !isHdr && isHevcCodec(probe.codec_name)) {
+      // A seek into HEVC leading pictures can reset the decoder even when
+      // sequential playback is perfect. Retain the bit-exact copy as the first
+      // variant and supply a closed-GOP AVC option, sharing alternate audio.
+      const dir = path.join(outputDir, "avc");
+      await fsp.mkdir(dir, { recursive: true });
+      const avc = await generateHls(sourcePath, dir, { ...metadata, mode: "transcode" }, probe, separate);
+      output.variants ??= [{ uri: videoName, attributes: {} }];
+      output.variants.push({ uri: "avc/media.m3u8", attributes: separate ? { AUDIO: "audio" } : {},
+        conversion: avc.conversion });
+    }
+    await alignTargetDurations(output);
     return output;
   }
 
@@ -2302,8 +2331,7 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
     sourcePath,
     "-map",
     "0:v:0",
-    "-map",
-    "0:a?",
+    ...(videoOnly ? ["-an"] : ["-map", "0:a?"]),
     "-vf",
     transcodeFilter,
     // Use a 90 kHz clock for variable frame intervals. Numeric ratios
@@ -2311,6 +2339,7 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
     "-fps_mode", "passthrough", "-enc_time_base:v", "1:90000",
     "-c:v",
     "libx264",
+    "-x264-params", "open-gop=0",
     "-preset",
     "medium",
     "-crf",
@@ -2330,15 +2359,14 @@ async function generateHls(sourcePath, outputDir, metadata, probe = {}) {
     "expr:gte(t,n_forced*4)",
     "-sc_threshold",
     "0",
-    "-c:a",
-    "aac",
-    "-b:a",
-    "128k",
+    ...(videoOnly ? [] : ["-c:a", "aac", "-b:a", "128k", ...sampleRates]),
     ...mux
   ];
 
   if (TRANSCODE_TYPES.has(metadata.masterType)) {
     await runProcess(FFMPEG_PATH, args, { cwd: outputDir, stage: "transcoding", duration: probe.duration });
+    await normalizeGeneratedHls(output, null, probe, timing);
+    await alignTargetDurations(output);
     return { ...output, conversion: { engine: transcodeEngine, intent: "sdr_to_bt709", filter: transcodeFilter } };
   }
 
@@ -2429,7 +2457,10 @@ async function prepareSdrRendition(metadata, sourcePath, probe, sourceContract, 
     if (errors.length) throwColorContractError(errors);
 
     const hlsOutput = await generateHls(sdrPath, outputDir, { ...sdrMetadata, mode: "copy" }, sdrProbe);
-    const finalized = await finalizeHlsOutput(hlsOutput, sdrMetadata, sdrContract, {}, sdrProbe);
+    const before = path.extname(sourcePath).toLowerCase() === ".m3u8" ? await probeVideo(sourcePath) : probe;
+    const finalized = await finalizeHlsOutput(hlsOutput, sdrMetadata, sdrContract, {}, sdrProbe, {
+      reference: { path: sourcePath, probe: before, conversion }
+    });
     finalized.verification.conversion = {
       intent: conversionIntent,
       engine: conversion.engine,
@@ -2530,6 +2561,7 @@ async function prepareHlsPackageOutput(packageInfo, outputDir, sourceProbes) {
     const fallbackMediaPath = path.join(outputDir, "media.m3u8");
     await fsp.copyFile(mediaPlaylistPath, fallbackMediaPath);
     return {
+      sourcePath: sourcePlaylistPath,
       masterPlaylistPath,
       mediaPlaylistPath: fallbackMediaPath,
       variants,
@@ -2538,6 +2570,7 @@ async function prepareHlsPackageOutput(packageInfo, outputDir, sourceProbes) {
   }
 
   return {
+    sourcePath: sourcePlaylistPath,
     masterPlaylistPath,
     mediaPlaylistPath,
     variants,
@@ -2801,7 +2834,7 @@ async function stampHlsPlaylist(playlistPath) {
   await fsp.writeFile(playlistPath, stamped);
 }
 
-async function finalizeHlsOutput(output, metadata, sourceContract, sidecar = {}, sourceProbe = {}) {
+async function finalizeHlsOutput(output, metadata, sourceContract, sidecar = {}, sourceProbe = {}, checks = {}) {
   await mediaContext.getStore()?.reporter?.stage("checking_media");
   const outputProbe = await probeVideo(output.mediaPlaylistPath, metadata.masterType);
   if (metadata.mode === "copy" && sourceProbe.codec_name) checkCopiedDisplay(sourceProbe, outputProbe);
@@ -2824,6 +2857,9 @@ async function finalizeHlsOutput(output, metadata, sourceContract, sidecar = {},
     output.variants, output.masterTags
   );
   await stampHlsPlaylist(output.mediaPlaylistPath);
+  for (const variant of output.variants || []) {
+    if (variant.conversion) await stampHlsPlaylist(path.join(path.dirname(output.masterPlaylistPath), variant.uri));
+  }
   await stampHlsPlaylist(output.masterPlaylistPath);
 
   const verification = {
@@ -2838,19 +2874,23 @@ async function finalizeHlsOutput(output, metadata, sourceContract, sidecar = {},
   };
   // Report the filter actually executed, separately from user-supplied provenance notes.
   if (output.conversion) verification.conversion = output.conversion;
-  await writeVerificationReport(path.dirname(output.masterPlaylistPath), {
-    verification,
-    sourceContract,
-    outputContract
-  });
 
-  return {
+  const finalized = {
     playlistPath: output.masterPlaylistPath,
     outputProbe,
     outputContract,
     audioPlaylists: output.audioPlaylists,
     verification
   };
+  // Every local, relay and direct rendition crosses this boundary before a
+  // ready report is written. A converted intermediate also needs its reference.
+  await verifyDirectRendition(output.sourcePath, sourceProbe, finalized, {
+    ...checks, transcode: metadata.mode === "transcode" ? output.conversion : undefined
+  });
+  if (!checks.reference) {
+    await writeVerificationReport(path.dirname(output.masterPlaylistPath), { verification, sourceContract, outputContract });
+  }
+  return finalized;
 }
 
 async function inspectHlsMediaFiles(playlistPath, rootDir) {
@@ -2904,7 +2944,7 @@ async function inspectHlsMediaFiles(playlistPath, rootDir) {
 async function writeMultivariantPlaylist(masterPlaylistPath, mediaPlaylistPath, contract, probe, variants = [], masterTags) {
   const rootDir = path.dirname(masterPlaylistPath);
   const copied = variants.length > 0;
-  const lines = masterTags ? [...masterTags] : ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS"];
+  const lines = masterTags ? [...masterTags] : ["#EXTM3U", "#EXT-X-VERSION:7"];
   if (lines[0] !== "#EXTM3U") throw httpError(422, "HLS master playlist is missing its EXTM3U header.");
   const renditions = lines.filter(line => line.startsWith("#EXT-X-MEDIA:"))
     .map(line => parseHlsAttributeList(line.slice(13)));
@@ -2917,6 +2957,11 @@ async function writeMultivariantPlaylist(masterPlaylistPath, mediaPlaylistPath, 
   for (const variant of entries) {
     const variantPath = localHlsPath(masterPlaylistPath, variant.uri, rootDir);
     const variantProbe = path.resolve(variantPath) === path.resolve(mediaPlaylistPath) ? probe : await probeVideo(variantPath);
+    if (variant.conversion) {
+      const converted = buildColorContract(variantProbe, { masterType: "sdr" }, {}, { hlsVideoRange: "SDR" });
+      const errors = validateSdrDerivative(converted, contract, probe);
+      if (errors.length) throwColorContractError(errors);
+    }
     if (variant.sourceContract) {
       const actual = buildColorContract(variantProbe, {}, {}, { hlsVideoRange: contract.hlsVideoRange });
       const errors = [...(actual.colorEvidence?.conflicts || []), ...compareColorContracts(variant.sourceContract, actual)];
@@ -2977,6 +3022,7 @@ async function writeMultivariantPlaylist(masterPlaylistPath, mediaPlaylistPath, 
     attributes["AVERAGE-BANDWIDTH"] = measuredAverage;
     lines.push(`#EXT-X-STREAM-INF:${serializeHlsAttributeList(attributes)}`, variant.uri);
     inspections.push({ uri: variant.uri, attributes, segmentCount: media.segmentCount,
+      ...(variant.conversion && { conversion: variant.conversion }),
       ...(variantProbe.color_evidence ? { colorEvidence: variantProbe.color_evidence } : {}) });
   }
   await fsp.writeFile(masterPlaylistPath, [...lines, ""].join("\n"), "utf8");
@@ -8350,7 +8396,9 @@ async function prepareImfPlayback(imf, metadata, sourceProbe, outputDir) {
       notice: "RGB IMF was converted to HDR10. Dolby Vision dynamic metadata remains in the source package and is not applied to playback."
     };
     // HLS must preserve the encoded delivery contract, not match the RGB archive.
-    const finalized = await finalizeHlsOutput(output, { ...metadata, mode: "copy" }, contract, {}, probe);
+    const finalized = await finalizeHlsOutput(output, { ...metadata, mode: "copy" }, contract, {}, probe, {
+      reference: { path: imf.video.path, probe: sourceProbe, imf, conversion: { ...output.conversion, clip: imf.video } }
+    });
     finalized.verification.sourceProbeSummary = summarizeProbe(sourceProbe);
     await writeVerificationReport(outputDir, {
       verification: finalized.verification, sourceContract, convertedContract: contract,
@@ -8462,7 +8510,8 @@ async function prepareVideoPrimary(parsed, metadata, { onFormat = () => {}, tool
     metadata,
     sourceContract,
     dolbySidecar,
-    probe
+    probe,
+    hlsInspection ? { packageDir: packageInfo.packageDir, probes: hlsInspection.probes } : {}
   );
   return { packageInfo, imf, imfPlayback, hlsInspection, sourcePath, rawProbe, probe,
     sourceContract, dolbySidecar, finalized, companionInput };
@@ -8471,7 +8520,15 @@ async function prepareVideoPrimary(parsed, metadata, { onFormat = () => {}, tool
 // Only the dedicated worker runs these probes. Test a real tone-map filter:
 // listing a compiled Vulkan backend alone says nothing about the installed driver.
 async function workerCapabilities() {
-  const [ffmpeg, ffprobe] = await Promise.all([commandAvailable(FFMPEG_PATH), commandAvailable(FFPROBE_PATH)]);
+  async function toolVersion(command) {
+    try {
+      const { stdout } = await runProcess(command, ["-version"], { timeoutMs: 5000 });
+      // Build banners can contain private paths. Only advertise numeric releases.
+      return /^(?:ffmpeg|ffprobe) version n?(\d{1,3}\.\d{1,3}(?:\.\d{1,3})?)/.exec(stdout)?.[1] || "";
+    } catch { return null; }
+  }
+  const [ffmpegVersion, ffprobeVersion] = await Promise.all([toolVersion(FFMPEG_PATH), toolVersion(FFPROBE_PATH)]);
+  const ffmpeg = ffmpegVersion !== null, ffprobe = ffprobeVersion !== null;
   // An operator may have replaced FFmpeg before requesting another probe.
   videoSdrFiltersPromise = null;
   const filters = ffmpeg ? await availableVideoSdrFilters() : new Set();
@@ -8494,7 +8551,28 @@ async function workerCapabilities() {
       software = /llvmpipe|lavapipe|swiftshader|software rasterizer/i.test(device) || /Device \d+ selected: [^\r\n]+\(cpu\)/i.test(stderr);
     } catch (error) { console.warn("[worker] Vulkan/libplacebo unavailable:", error.message.slice(0, 500)); }
   }
-  return { ffmpeg, ffprobe, ...codecs, vulkan, device, software, libplacebo: filters.has("libplacebo"), zscale: filters.has("zscale") };
+  let hlsTiming = null;
+  if (ffmpeg && ffprobe && codecs.libx264) {
+    const folder = await fsp.mkdtemp(path.join(os.tmpdir(), "worker-fmp4-"));
+    try {
+      // Cross a real four-second cut with a coarse source clock. Listing
+      // setts or checking a version number cannot prove the packaged PTS.
+      await mediaContext.run({ workerRoot: folder, signal: AbortSignal.timeout(10000) }, async () => {
+        const source = path.join(folder, "clock.mp4");
+        await runProcess(FFMPEG_PATH, ["-v", "error", "-nostdin", "-f", "lavfi", "-i",
+          "testsrc2=size=96x64:rate=24:duration=4.25", "-c:v", "libx264", "-preset", "veryfast",
+          "-g", "96", "-sc_threshold", "0", "-video_track_timescale", "600", source]);
+        const probe = await probeVideo(source);
+        hlsTiming = false;
+        const result = await generateHls(source, folder, { masterType: "sdr", mode: "copy" }, probe);
+        hlsTiming = (await inspectHlsMediaFiles(result.mediaPlaylistPath, folder)).segmentCount > 1;
+      });
+    } catch (error) {
+      console.warn("[worker] fMP4 timing probe:", error.message.slice(0, 300));
+    } finally { await fsp.rm(folder, { recursive: true, force: true }); }
+  }
+  return { ffmpeg, ffprobe, ffmpegVersion, ffprobeVersion, hlsTiming, ...codecs,
+    vulkan, device, software, libplacebo: filters.has("libplacebo"), zscale: filters.has("zscale") };
 }
 
 function workerRendition(probe, sourceContract, finalized) {
@@ -8508,7 +8586,7 @@ function workerRendition(probe, sourceContract, finalized) {
 async function verifyDirectRendition(source, probe, finalized, options = {}) {
   await mediaContext.getStore()?.reporter?.stage("checking_media");
   const report = { status: "passed", video: [], audio: [] };
-  const signal = mediaContext.getStore().signal;
+  const signal = mediaContext.getStore()?.signal || AbortSignal.timeout(VIDEO_SDR_PROCESS_TIMEOUT_MS);
   async function compare(from, to, before, after, conversion, imf, alternate, variant) {
     const result = await withLocalHlsInput(from, input => withLocalHlsInput(to, target =>
       checkMediaContent({ ffmpeg: FFMPEG_PATH, threads: resourceLimits.ffmpegThreads, signal,
@@ -8535,7 +8613,7 @@ async function verifyDirectRendition(source, probe, finalized, options = {}) {
     const before = options.probes?.get(input) ?? probe;
     const after = index ? await probeVideo(output) : finalized.outputProbe;
     const videoInput = finalized.audioPlaylists ? { ...before, audio_streams: [] } : before;
-    await compare(input, output, videoInput, after, options.transcode, null, null, variant);
+    await compare(input, output, videoInput, after, variant.conversion || options.transcode, null, null, variant);
   }
   // Generated alternate playlists contain one audio stream each. Match
   // each with its own source index and the main video presentation clock.
@@ -8586,15 +8664,6 @@ async function computeVideoJob(job, tools) {
   if (job.durable) metadata.slug = job.id + "/work";
   metadata.storageTargetId = "local";
   const main = await prepareVideoPrimary(parsed, metadata, { tools, requireSdr: job.direct && job.generateSdr });
-  if (job.direct) {
-    await verifyDirectRendition(main.imfPlayback?.playbackPath || main.sourcePath, main.imfPlayback?.probe || main.probe,
-      main.finalized, {
-        reference: main.imf && { path: main.imf.video.path, probe: main.probe, imf: main.imf,
-          conversion: { ...main.finalized.verification.conversion, clip: main.imf.video } },
-        transcode: metadata.mode === "transcode" ? main.finalized.verification.conversion : undefined,
-        packageDir: main.hlsInspection && main.packageInfo.packageDir, probes: main.hlsInspection?.probes
-      });
-  }
   const primary = {
     ...workerRendition(main.probe, main.sourceContract, main.finalized),
     type: metadata.masterType, videoIndex: files.videos.indexOf(parsed.file),
@@ -8605,17 +8674,11 @@ async function computeVideoJob(job, tools) {
     if (main.companionInput) {
       const input = main.companionInput;
       const output = await prepareCompanion(input);
-      if (job.direct) await verifyDirectRendition(output.sourcePath, input.probe, output.finalized);
       secondary = { ...workerRendition(input.probe, input.contract, output.finalized), kind: "companion" };
     } else if (job.generateSdr && HDR_MASTER_TYPES.has(metadata.masterType)) {
       const input = main.imfPlayback?.playbackPath || main.hlsInspection?.playlistPath || main.sourcePath;
       const sdr = await prepareSdrRendition(metadata, input,
         main.imfPlayback?.probe || main.probe, main.imfPlayback?.contract || main.sourceContract, null);
-      if (job.direct) {
-        const before = main.hlsInspection ? await probeVideo(input) : main.imfPlayback?.probe || main.probe;
-        await verifyDirectRendition(sdr.sdrPath, sdr.sdrProbe, sdr.finalized,
-          { reference: { path: input, probe: before, conversion: sdr.finalized.verification.conversion } });
-      }
       secondary = { ...workerRendition(sdr.sdrProbe, sdr.sdrContract, sdr.finalized), kind: "derivative" };
     }
   } catch (error) {
@@ -8671,6 +8734,9 @@ async function importWorkerRendition(folder, part, metadata, pendingImports, imf
   if (!variants.length) throw httpError(502, "节点未返回可播放的 HLS 版本。");
   const inputProbe = part.imfProbe || probe;
   if (metadata.mode === "copy") checkCopiedDisplay(inputProbe, outputProbe);
+  // A relay has no direct delivery envelope. Require equivalent frame and
+  // audio evidence before admitting any rendition to the publication tree.
+  verifyReport(part, metadata.mode === "transcode");
   const report = verification.content;
   const members = masterText.split(/\r?\n/).map(line => line.trim())
     .filter(line => line.startsWith("#EXT-X-MEDIA:")).map(line => parseHlsAttributeList(line.slice(13)));
@@ -8679,24 +8745,20 @@ async function importWorkerRendition(folder, part, metadata, pendingImports, imf
     const external = members.filter(m => group && m.TYPE === "AUDIO" && m["GROUP-ID"] === group && m.URI);
     if ((inputProbe.audio_streams?.length || 0) !== (outputProbe.audio_streams?.length || 0) + external.length ||
         new Set(external.map(member => member.URI)).size !== external.length ||
-        (report && external.some((member, index) => !report.audio.some(item => item.alternate === member.URI && item.track === index)))) {
+        external.some((member, index) => !report.audio.some(item => item.alternate === member.URI && item.track === index))) {
       throw httpError(502, "节点回传的音轨与原片不一致，请检查节点版本和音轨配置。");
     }
   }
-  if (report) {
-    // A valid file digest proves transfer integrity, not which playlists
-    // the worker decoded. Match its report to the actual delivered master.
-    if (variants.length !== verification.hlsVariants.length) throw httpError(502, "播放列表与节点校验版本数不符。");
-    for (const member of members) {
-      if (!member.URI || !["AUDIO", "VIDEO"].includes(member.TYPE)) continue;
-      const tracks = member.TYPE === "AUDIO" ? report.audio : report.video;
-      if (!tracks.some(check => check.alternate === member.URI)) throw httpError(502, "缺少外部音视频轨道的校验记录。");
-    }
+  if (variants.length !== verification.hlsVariants.length) throw httpError(502, "播放列表与节点校验版本数不符。");
+  for (const member of members) {
+    if (!member.URI || !["AUDIO", "VIDEO"].includes(member.TYPE)) continue;
+    const tracks = member.TYPE === "AUDIO" ? report.audio : report.video;
+    if (!tracks.some(check => check.alternate === member.URI)) throw httpError(502, "缺少外部音视频轨道的校验记录。");
   }
   for (const [index, variant] of variants.entries()) {
     const media = await inspectHlsMediaFiles(localHlsPath(master, variant.uri, folder), folder);
     const checked = verification.hlsVariants?.[index];
-    if (report && (checked?.uri !== variant.uri || checked.segmentCount !== media.segmentCount)) {
+    if (checked?.uri !== variant.uri || checked.segmentCount !== media.segmentCount) {
       throw httpError(502, "播放列表路径或分片数量与节点校验报告不符。");
     }
   }

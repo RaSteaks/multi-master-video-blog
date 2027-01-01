@@ -214,6 +214,8 @@ function mountWorkerConnections(videoWorkerOrigin) {
       const support = value => value == null ? "未知" : value ? "支持" : "不支持";
       fact("往返耗时 / 任务占用", info.latencyMs + " ms · " + info.active + "/" + info.capacity);
       fact("Vulkan / zscale", support(info.vulkan) + " / " + support(info.zscale));
+      fact("FFmpeg / FFprobe", (info.ffmpegVersion || "未知") + " / " + (info.ffprobeVersion || "未知"));
+      fact("fMP4 分片时间戳", info.hlsTiming == null ? "未检测" : info.hlsTiming ? "通过" : "未通过");
       fact("AAC 编码", support(info.aac));
       fact("节点直收", support(info.direct));
       fact("多音轨保留", support(info.features.multiAudio));

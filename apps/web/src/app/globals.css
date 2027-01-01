@@ -1387,7 +1387,10 @@ html[data-vt-origin="frame"]::view-transition-image-pair(route-wipe-line) {
 }
 
 .video-notes {
+  /* An unbroken tag or link must not set the minimum width of the player column. */
+  min-width: 0;
   max-width: 880px;
+  overflow-wrap: anywhere;
 }
 
 .video-notes .summary {

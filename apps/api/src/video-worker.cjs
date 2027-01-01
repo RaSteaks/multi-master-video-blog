@@ -224,7 +224,7 @@ async function startVideoWorker({ env, compute, probe, readJsonBody, sendJson, s
       console.error(`[worker] ${job.id}: ${error.message.slice(0, 1500)}`);
       job.paths = [];
       job.result = undefined;
-      job.code = error.workerIssue || (error.statusCode === 422 && error.verificationErrors?.length ? "verification" : "processing");
+      job.code = error.workerIssue || (error.statusCode === 422 ? "verification" : "processing");
       try { await persist(job, "failed", "failed"); }
       catch (journalError) {
         job.state = "failed";

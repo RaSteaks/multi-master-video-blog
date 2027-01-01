@@ -33,6 +33,19 @@ async function checkLayout(page, fixture, phone) {
     assert.ok(first.y >= back.y + back.height, `${slug}: back link overlaps the first content row`);
   }
 
+  // A single unbroken tag used to widen the grid track beyond the player column.
+  const initial = page.viewportSize();
+  await page.setViewportSize(phone ? { width: 375, height: 812 } : { width: 901, height: 600 });
+  await openWithoutHas(page, fixture.url + "/videos/fixture-video");
+  assert.ok(await page.locator(".video-title-tags").isVisible());
+  const layout = await page.locator(".player-shell").evaluate(player => ({
+    column: player.closest("main").getBoundingClientRect().width,
+    width: player.getBoundingClientRect().width,
+    overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth
+  }));
+  assert.ok(layout.overflow <= 1 && Math.abs(layout.column - layout.width) <= 1, "long tags stay inside the player column");
+  await page.setViewportSize(initial);
+
   if (!phone) {
     // The player's width follows the window's height, so in a laptop window it is narrower
     // than the site's column, and the back link sits in the side gutter.
@@ -122,7 +135,7 @@ async function runChecks(root) {
     fixture.collections.posts.push({ ...post, id: 2, slug: "with-cover", cover_image: cover,
       content: '```3dgs\n{"src":"/compatibility.ply","title":"测试场景"}\n```' });
     fixture.collections.video_projects.push(
-      { id: 1, title: "无封面视频", slug: "fixture-video", published: true, masters: [] },
+      { id: 1, title: "无封面视频", slug: "fixture-video", tags: ["a".repeat(96)], published: true, masters: [] },
       { id: 2, title: "有封面视频", slug: "with-cover", published: true, masters: [], cover_image: cover },
     );
     for (const engine of [firefox, webkit]) {

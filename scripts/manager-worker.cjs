@@ -283,11 +283,11 @@ function createWorkerManager({ root, platform, files, processEnv, readUnit, wait
     if (["connect", "local", "check"].includes(action) && JOB_ID.test(result?.id) && result.capabilities &&
         (action !== "check" || result.id === input.id) && (!body.setDefault || result.defaultId === result.id)) {
       const { active, capacity, maxBytes, vulkan, zscale, aac, latencyMs, direct, build, primaryBuild,
-        compatibility, features, protocol, delivery, primaryProbe } = result.capabilities;
+        compatibility, features, protocol, delivery, primaryProbe, ffmpegVersion, ffprobeVersion, hlsTiming } = result.capabilities;
       let message = "已验证并配对节点。" + (body.setDefault ? "新上传默认使用此节点。" : "");
       if (action === "check") message = compatibility === "incompatible" ? "节点不兼容，请核对协议和媒体工具。" : "连接正常。";
       return { message, id: result.id, capabilities: { active, capacity, maxBytes, vulkan, zscale, aac, latencyMs, direct,
-        build, primaryBuild, compatibility, features, protocol, delivery, primaryProbe } };
+        build, primaryBuild, compatibility, features, protocol, delivery, primaryProbe, ffmpegVersion, ffprobeVersion, hlsTiming } };
     }
     throw conflict("未确认节点操作结果，请刷新连接列表后再试。");
   }

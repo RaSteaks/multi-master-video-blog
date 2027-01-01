@@ -150,6 +150,7 @@ const translations = {
     labelField: "Label",
     hlsMode: "HLS mode",
     copySourceStream: "Copy source stream",
+    copyCompatibility: "Open-GOP HEVC in SDR keeps its original video and adds an H.264 stream for reliable seeking. This takes extra processing time and storage.",
     transcodeSdr: "Transcode SDR derivative",
     notes: "Notes",
     published: "Published",
@@ -252,6 +253,7 @@ const translations = {
     labelField: "标签名",
     hlsMode: "HLS 模式",
     copySourceStream: "拷贝源流",
+    copyCompatibility: "遇到含前导帧的 SDR HEVC 视频，会保留原始视频流，并额外生成便于跳转的 H.264 兼容流，处理时间和存储占用会增加。",
     transcodeSdr: "转码 SDR 版本",
     notes: "备注",
     published: "发布",
@@ -1523,6 +1525,9 @@ export function UploadVideoForm({ lang = "zh", initialProjectId, initialSessionI
               <option value="transcode">{t.transcodeSdr}</option>
             </select>
           </label> : null}
+          {!linked && mode === "copy" && sourceKind !== "hls_package" && (!isHdr || embeddedPair) ? (
+            <p className="field-note upload-wide">{t.copyCompatibility}</p>
+          ) : null}
           {!replacement && <label className="upload-wide">
             {t.notes}
             <textarea

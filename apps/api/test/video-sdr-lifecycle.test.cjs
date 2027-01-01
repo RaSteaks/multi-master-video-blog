@@ -147,6 +147,7 @@ async function fixture(t) {
     ...require("../../../shared/video-source-format.cjs"),
     ...require("../src/video-color-evidence.cjs"),
     ...require("../src/video-content-check.cjs"),
+    ...require("../src/hls-timing.cjs"), AbortSignal,
     newVideoProject: require("../src/video-projects.cjs").newVideoProject,
     ...sdr, ...hls, ...integrity, moveUploadFile: require("../src/resource-io.cjs").moveUploadFile, fs, fsp, path, spawn, setTimeout, clearTimeout, crypto, URLSearchParams,
     ROOT: root, REPO_ROOT: root, MEDIA_ROOT: root, FFMPEG_PATH: ffmpeg, FFPROBE_PATH: ffprobe,
@@ -830,11 +831,33 @@ test("HDR10 pair inspection finds mastering and content-light SEI on decoded fra
   assert.deepEqual([...api.validateColorContract({ masterType: "hdr10" }, contract)], []);
 });
 
+// The original 12-frame synthetic elementary streams were wrapped with
+// PTS = DTS despite B frames, and a compensating edit hides two pictures.
+// Give the fixture its intended 24 fps presentation clock in a temporary
+// MP4. Use decoder order for display, preserving every encoded sample and RPU.
+async function timedDolbyFixture(root, profile) {
+  const input = path.join(__dirname, "fixtures", `dolby-p${profile}.mp4`);
+  const output = path.join(root, `dolby-p${profile}-24fps.mp4`);
+  const { stdout } = await execFile(ffprobe, ["-v", "error", "-ignore_editlist", "1", "-select_streams", "v:0",
+    "-show_entries", "frame=pkt_pos:packet=pos", "-of", "json", input]);
+  const entries = JSON.parse(stdout).packets_and_frames;
+  const frames = entries.filter(item => item.type === "frame").map(frame => frame.pkt_pos);
+  const order = entries.filter(item => item.type === "packet").map(packet => frames.indexOf(packet.pos));
+  assert.deepEqual(order.toSorted((a, b) => a - b), Array.from({ length: 12 }, (_, i) => i));
+  const pts = order.map((value, i) => `eq(N,${i})*${value}`).join("+");
+  await execFile(ffmpeg, ["-v", "error", "-ignore_editlist", "1", "-i", input, "-map", "0:v", "-c:v", "copy",
+    "-tag:v", profile === 5 ? "dvh1" : "hvc1", "-strict", "unofficial", "-bsf:v",
+    `setts=pts='(${pts})/(24*TB)':dts='(N-2)/(24*TB)':duration='1/(24*TB)'`, output]);
+  const hashes = async file => (await videoPackets(file)).map(packet => packet.data_hash);
+  assert.deepEqual(await hashes(output), await hashes(input));
+  return output;
+}
+
 test("Dolby publication rejects sidecar-only claims and preserves actual RPU through fMP4 HLS", async t => {
   const { api, root } = await fixture(t);
   const input = await makeHlgFixture(api, root, false);
   assert.throws(() => api.validateDolbyVisionUpload({ masterType: "dolby_vision" }, input.probe, { profile: "8.4" }), /decodable RPU/);
-  const source = path.join(__dirname, "fixtures/dolby-p8.mp4");
+  const source = await timedDolbyFixture(root, 8);
   const metadata = { masterType: "dolby_vision", mode: "copy" };
   const probe = await api.probeVideo(source);
   const contract = api.buildColorContract(probe, metadata);
@@ -844,6 +867,7 @@ test("Dolby publication rejects sidecar-only claims and preserves actual RPU thr
   const outDir = path.join(root, "dolby"); await fsp.mkdir(outDir);
   const output = await api.generateHls(source, outDir, metadata, probe);
   const final = await api.finalizeHlsOutput(output, metadata, contract, {}, probe);
+  assert.equal(final.verification.content.video[0].frames, 12);
   assert.equal(final.outputContract.dolbyMetadata.rpuSha256, contract.dolbyMetadata.rpuSha256);
   assert.match(await fsp.readFile(final.playlistPath, "utf8"), /SUPPLEMENTAL-CODECS="dvh1.08.01\/db1p"/);
   const stripped = path.join(root, "stripped.mp4");
@@ -884,10 +908,22 @@ test("SDR copy preserves open-GOP timing through direct worker verification", as
   const packaged = await api.generateHls(source, root, metadata, probe);
   const packets = await videoPackets(packaged.mediaPlaylistPath);
   const finalized = await api.finalizeHlsOutput(packaged, metadata, api.buildColorContract(probe, metadata), {}, probe);
+  const master = await fsp.readFile(finalized.playlistPath, "utf8");
+  const media = await fsp.readFile(packaged.mediaPlaylistPath, "utf8");
+  assert.doesNotMatch(master + media, /#EXT-X-INDEPENDENT-SEGMENTS/);
+  assert.match(master, /avc1\.[^\n]*\navc\/media\.m3u8/);
+  const compatibility = await fsp.readFile(path.join(root, "avc", "media.m3u8"), "utf8");
+  assert.match(compatibility, /#EXT-X-INDEPENDENT-SEGMENTS/);
+  for (const playlist of [media, compatibility]) {
+    const total = [...playlist.matchAll(/#EXTINF:([\d.]+)/g)].reduce((sum, match) => sum + Number(match[1]), 0);
+    assert.ok(Math.abs(total - 9) < 0.001, "leading pictures must not inflate playlist duration");
+  }
+  assert.ok(!(await fsp.readFile(path.join(root, "init.mp4"))).includes(Buffer.from("0000000c7364747000000000", "hex")));
   assert.ok(finalized.verification.hlsVariants[0].segmentCount > 1);
-  await api.mediaContext.run({ workerRoot: root, signal: AbortSignal.timeout(30000) }, () =>
-    api.verifyDirectRendition(source, probe, finalized));
   assert.equal(finalized.verification.content.video[0].frames, 216);
+  assert.equal(finalized.verification.content.video[0].method, "decoded-sha256");
+  assert.equal(finalized.verification.content.video[1].method, "reference");
+  assert.equal(finalized.verification.content.video[1].frames, 216);
 
   // SDR muxing may shift the entire track to avoid negative decoding times.
   // ffprobe rounds each pts_time to microseconds.
@@ -898,6 +934,47 @@ test("SDR copy preserves open-GOP timing through direct worker verification", as
     assert.equal(packet.data_hash, original[i].data_hash, `Video changed at packet ${i}`);
     assert.ok(Math.abs(packet.pts_time - original[i].pts_time - offset) < 2e-6, `PTS changed at packet ${i}`);
   }
+});
+
+test("an IDR-only copy keeps independent segments and a positive target even for a single frame", async t => {
+  const { api, root } = await fixture(t);
+  const source = path.join(root, "brief.mp4");
+  await execFile(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=24", "-frames:v", "1",
+    "-c:v", "libx264", "-g", "1", "-pix_fmt", "yuv420p", source]);
+  const probe = await api.probeVideo(source);
+  const packaged = await api.generateHls(source, root, { mode: "copy", masterType: "sdr" }, probe);
+  const playlist = await fsp.readFile(packaged.mediaPlaylistPath, "utf8");
+  assert.match(playlist, /#EXT-X-TARGETDURATION:1\b/);
+  assert.match(playlist, /#EXT-X-INDEPENDENT-SEGMENTS/);
+  assert.ok(Math.abs(Number(playlist.match(/#EXTINF:([\d.]+)/)[1]) - 1 / 24) < 0.000001);
+});
+
+test("copy verification refuses to expose preroll hidden by a source edit list", async t => {
+  const { api, root } = await fixture(t);
+  const file = path.join(root, "before.mp4");
+  const trimmed = path.join(root, "trimmed.mp4");
+  await execFile(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=24:duration=3",
+    "-c:v", "libx264", "-g", "48", "-sc_threshold", "0", file]);
+  await execFile(ffmpeg, ["-v", "error", "-ss", "0.2", "-i", file, "-map", "0:v", "-c", "copy", trimmed]);
+  const probe = await api.probeVideo(trimmed);
+  await assert.rejects(api.generateHls(trimmed, root, { mode: "copy", masterType: "sdr" }, probe), /trimmed frame/);
+});
+
+test("copy retains the complete display matrix without rotating the pixels", async t => {
+  const { api, root } = await fixture(t);
+  const file = path.join(root, "landscape.mp4");
+  const rotated = path.join(root, "portrait.mp4");
+  const metadata = { mode: "copy", masterType: "sdr" };
+  await execFile(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=24:duration=1",
+    "-c:v", "libx264", "-x264-params", "colorprim=bt709:transfer=bt709:colormatrix=bt709", file]);
+  await execFile(ffmpeg, ["-v", "error", "-display_rotation:v:0", "90", "-i", file, "-c", "copy", rotated]);
+  const before = await api.probeVideo(rotated);
+  const output = await api.generateHls(rotated, root, metadata, before);
+  const finalized = await api.finalizeHlsOutput(output, metadata, api.buildColorContract(before, metadata), {}, before);
+  const matrix = probe => probe.side_data_list.find(item => /display matrix/i.test(item.side_data_type));
+  assert.equal(Math.abs(matrix(before).rotation), 90);
+  assert.equal(matrix(finalized.outputProbe).displaymatrix, matrix(before).displaymatrix);
+  assert.equal(finalized.verification.content.video[0].frames, 24);
 });
 
 test("HDR copy preserves open-GOP packet presentation times across HLS segment boundaries", async t => {
@@ -1093,7 +1170,7 @@ test("SDR transcode changes codec/depth intentionally and converts full-range BT
 
 test("Profile 5 retains its Dolby sample entry and converts through embedded RPU", async t => {
   const { api, root } = await fixture(t);
-  const source = path.join(__dirname, "fixtures/dolby-p5.mp4");
+  const source = await timedDolbyFixture(root, 5);
   const probe = await api.probeVideo(source);
   const metadata = { masterType: "dolby_vision", mode: "copy" };
   const contract = api.buildColorContract(probe, metadata);
@@ -1107,6 +1184,7 @@ test("Profile 5 retains its Dolby sample entry and converts through embedded RPU
   const dir = path.join(root, "p5"); await fsp.mkdir(dir);
   const output = await api.generateHls(source, dir, metadata, probe);
   const final = await api.finalizeHlsOutput(output, metadata, contract, {}, probe);
+  assert.equal(final.verification.content.video[0].frames, 12);
   assert.match(await fsp.readFile(final.playlistPath, "utf8"), /CODECS="dvh1.05.01"/);
   const conversion = sdr.buildDolbySdrConversion(contract, new Set(["libplacebo"]));
   assert.equal(conversion.usesDolbyMetadata, true);
@@ -1118,7 +1196,8 @@ test("Profile 5 retains its Dolby sample entry and converts through embedded RPU
 test("P5 with unspecified VUI preserves its explicit colr and packet timing under either label", async t => {
   const { api, root } = await fixture(t);
   const source = path.join(root, "p5-unspecified.mp4");
-  await execFile(ffmpeg, ["-v", "error", "-i", path.join(__dirname, "fixtures/dolby-p5.mp4"),
+  const fixturePath = await timedDolbyFixture(root, 5);
+  await execFile(ffmpeg, ["-v", "error", "-i", fixturePath,
     "-map", "0:v:0", "-c:v", "copy", "-bsf:v", "hevc_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2",
     "-tag:v", "dvh1", "-strict", "unofficial", source]);
   // Stream copy retains the input container declaration independently of the rewritten VUI.

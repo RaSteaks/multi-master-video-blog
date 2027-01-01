@@ -4918,7 +4918,8 @@ ${envDialogs(serverRole, process.platform)}
           fact("运行版本", item.build?.commit ? item.build.commit.slice(0, 8) + (item.build.modified ? " · 有修改" : "") : "未报告"),
           fact("开机自启", item.startup?.enabled == null ? "未知" : item.startup.enabled ? "已开启" : "已关闭"),
           fact("GPU", device), fact("Vulkan + libplacebo", result(caps?.vulkan)), fact("zscale", result(caps?.zscale)),
-          fact("FFmpeg", result(caps?.ffmpeg)), fact("FFprobe", result(caps?.ffprobe))];
+          fact("FFmpeg", caps?.ffmpegVersion || result(caps?.ffmpeg)), fact("FFprobe", caps?.ffprobeVersion || result(caps?.ffprobe)),
+          fact("fMP4 分片时间戳", caps?.hlsTiming == null ? "未检测" : caps.hlsTiming ? "通过" : "未通过")];
     }
 
     function serviceCard(item) {
